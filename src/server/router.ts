@@ -66,6 +66,11 @@ import {
 import { withResponsesWebSocketDiagnosticContext } from '../oauth/responses-websocket.js';
 import { openCodeGoSessionHeaders } from '../data/opencode-go-models.js';
 import { listenTcpServer, tcpListenerUrlHost } from '../listener-ready.js';
+import {
+  CHATGPT_SIWC_OPENAI_GATEWAY_REFUSAL,
+  chatGptSiwcClientRefusal,
+  isChatGptSiwcRoute,
+} from '../chatgpt-terms.js';
 
 export interface ServerOptions {
   host: string;
@@ -240,7 +245,8 @@ async function routeRequest(req: IncomingMessage, res: ServerResponse, options: 
     }
 
     if (req.method === 'GET' && pathname === '/openai/v1/models') {
-      sendJson(res, 200, formatOpenAIModels(options.catalog.list()));
+      // Sign in with ChatGPT models are never offered on the OpenAI-format endpoint.
+      sendJson(res, 200, formatOpenAIModels(options.catalog.list().filter(model => !isChatGptSiwcRoute(model))));
       return;
     }
 
@@ -284,6 +290,7 @@ async function handleAnthropicMessages(
     plog(`model not found: ${body.model}`);
     return;
   }
+  if (refuseNonClaudeCodeSiwc(req, res, model, plog)) return;
   const requestId = randomUUID();
   const claudeSessionIdHeader = Array.isArray(req.headers['x-claude-code-session-id'])
     ? req.headers['x-claude-code-session-id'][0]
@@ -602,6 +609,7 @@ async function handleAnthropicCountTokens(
     plog(`model not found: ${body.model}`);
     return;
   }
+  if (refuseNonClaudeCodeSiwc(req, res, model, plog)) return;
 
   // Keep the sibling messages route's format contract: a catalog entry this
   // server cannot serve must not be answered with a token count either.
@@ -684,6 +692,13 @@ async function handleOpenAIChatCompletions(
 
   const model = lookupModel(res, options.catalog, body.model);
   if (!model) return;
+  // Checked on the RESOLVED model — raw, canonical, masked and alias ids alike — and
+  // before any credential is read or upstream contacted.
+  if (isChatGptSiwcRoute(model)) {
+    plog(`chatgpt model refused on the OpenAI-format endpoint: ${body.model}`);
+    sendJson(res, 403, { error: { message: CHATGPT_SIWC_OPENAI_GATEWAY_REFUSAL, type: 'permission_error' } });
+    return;
+  }
 
   // An OpenAI-format body carries no Claude metadata block, so the session id can
   // only come from the header Claude Code sends. Absent one, openCodeGoSessionHeaders
@@ -858,6 +873,20 @@ async function handleOpenAIChatCompletions(
   }
 }
 
+/** Anthropic-format half of the Claude-Code-only boundary; true when it answered. */
+function refuseNonClaudeCodeSiwc(
+  req: IncomingMessage,
+  res: ServerResponse,
+  model: ServerModelInfo,
+  plog: PLog,
+): boolean {
+  const refusal = chatGptSiwcClientRefusal(model, req.headers['user-agent']);
+  if (!refusal) return false;
+  plog(`chatgpt model refused: ${model.id} client is not Claude Code`);
+  sendJson(res, 403, { type: 'error', error: { type: 'permission_error', message: refusal } });
+  return true;
+}
+
 function lookupModel(res: ServerResponse, catalog: ModelCatalog, modelId: unknown): ServerModelInfo | null {
   if (typeof modelId !== 'string') {
     sendJson(res, 400, { error: { message: 'Request body must include a model string' } });
@@ -904,6 +933,7 @@ async function getOrInitLanguageModel(
       providerId: model.providerId ?? model.sourceBackend,
       authType: model.authType,
       oauthAccountId: model.oauthAccountId,
+      chatGptBackend: model.chatGptBackend,
       headers: model.headers,
       useResponsesLite: model.useResponsesLite,
       preferWebSockets: model.preferWebSockets,

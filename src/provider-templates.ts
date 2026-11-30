@@ -1,6 +1,6 @@
 // src/provider-templates.ts — builtin provider templates for clodex providers add
 
-import { TEST_TIMEOUT_MS } from './constants.js';
+import { CHATGPT_SIWC_API_BASE_URL, TEST_TIMEOUT_MS } from './constants.js';
 import type { CachedModel } from './registry/types.js';
 import {
   buildOpenCodeGoModels,
@@ -236,6 +236,21 @@ export const PROVIDER_TEMPLATES: ProviderTemplate[] = [
     supported: true,
   },
   {
+    // Sign in with ChatGPT (`clodex providers auth chatgpt`). Its registry record keeps
+    // this id as both id and templateId; it never shares a record or credential lineage
+    // with the Codex sign-in below.
+    id: 'chatgpt',
+    name: 'ChatGPT',
+    authType: 'oauth',
+    npm: '@ai-sdk/openai',
+    defaultBaseUrl: CHATGPT_SIWC_API_BASE_URL,
+    signupUrl: 'https://chatgpt.com',
+    modelSource: 'api-list',
+    supported: true,
+  },
+  {
+    // The Codex-client sign-in (`clodex providers auth openai`), deprecated in favour of
+    // `chatgpt` but still fully supported for existing and new users.
     id: 'openai-oauth',
     name: 'OpenAI (ChatGPT)',
     authType: 'oauth',

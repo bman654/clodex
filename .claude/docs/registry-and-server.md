@@ -4,17 +4,49 @@
 
 ## Provider registry
 
-`src/registry/`. The shipped registry has four provider templates in `src/provider-templates.ts`:
-`openai` (API key), `openai-oauth`, `opencode-go`, and `ollama-cloud`. `provider-auth.ts` implements the OpenAI
-OAuth sign-in (device code by default; browser PKCE via `--browser` for workspaces that disable
-device codes). Interactive entry points that don't take flags — the providers hub's auth and
-add-account actions, the provider detail menu, `providers add`'s OAuth path, and the first-run
-wizard — ask instead through `promptOAuthMethod` (`providers-command.ts`), a device-code/browser
-picker whose Enter default is device code; the chosen method is forwarded to
-`authenticateProvider`. `refresh-models.ts` fetches the model list; the 3-tier ChatGPT OAuth
-catalog fetch lives in `openai-oauth-catalog.ts`.
+`src/registry/`. The shipped registry has five provider templates in `src/provider-templates.ts`:
+`openai` (API key), `chatgpt`, `openai-oauth`, `opencode-go`, and `ollama-cloud`.
+
+Two templates sign in to a ChatGPT plan, and they never share a record or a credential lineage:
+
+- **`chatgpt` — Sign in with ChatGPT** (`clodex providers auth chatgpt`, `src/oauth/chatgpt-siwc.ts`),
+  OpenAI's flow for open-source apps and the recommended one. Browser PKCE only, on a
+  `http://127.0.0.1:<port>/auth/callback` redirect (1455, else any free port). A first sign-in
+  *registers* a client (`client_id=dynamic_agent_client`, `agent_name_hint=clodex`) and the callback
+  carries the issued id (`oaiapp_…`), which is saved in the credential's `providerData.clientId` and
+  used for the exchange, every refresh and revocation; a sign-in into a slot that already holds one
+  re-authorizes that slot's issued client instead. A per-host `ext_agent_host_id` lives in
+  `CLODEX_HOME/chatgpt-host-id`. A grant without `chatgpt.tokens.use.direct` is refused before
+  anything is saved. Its record is `{id: 'chatgpt', templateId: 'chatgpt'}`.
+- **`openai-oauth` — the Codex-client sign-in** (`clodex providers auth openai`), deprecated but
+  unchanged: device code by default, browser PKCE via `--browser`. Its record keeps
+  `templateId: 'openai'`.
+
+`registry/provider-kind.ts` holds the predicates: `isChatGptOAuthProvider` (Codex),
+`isChatGptSiwcProvider`, and `chatGptBackendOf`, which materialization stamps on every
+`LocalProvider` as `chatGptBackend: 'codex' | 'siwc'` and every route builder carries
+(`localModelToRoute`, `singleModelSdkRoute`, `localProvidersToServerModels`) to the provider
+factory and the Terms boundary below. Behaviour shared by both — streaming, service tier, Daybreak —
+keys on `isOpenAiOAuthRoute` (`@ai-sdk/openai` + OAuth); behaviour that differs keys on
+`chatGptBackend`, never on the provider id or `useResponsesLite`.
+
+Interactive entry points that don't take flags — the providers hub, the provider detail menu,
+`providers add`, and the first-run wizard — offer Sign in with ChatGPT first and sign in by browser
+with no method question; each sign-in is offered while its own provider is unconfigured. For the
+Codex sign-in they ask through `promptOAuthMethod` (`providers-command.ts`), a device-code/browser
+picker whose Enter default is device code. `refresh-models.ts` fetches the model list: the 3-tier
+Codex catalog and Sign in with ChatGPT's catalog both live in `openai-oauth-catalog.ts`. Sign in
+with ChatGPT reads `GET https://api.openai.com/v1/models` once with the plan token — the same JSON
+shape, the same parser and seed overlay, and no client-version query, second fetch, withheld marks
+or general-picker fallback, because it has no Codex client-version gate. Removing a `chatgpt`
+provider revokes each removed sign-in's refresh token (best effort, after the removal commits;
+`remoteSignOut` reports whether OpenAI confirmed it). Replacing a sign-in by signing in again does
+not revoke the old one; `captureSiwcSignOuts` in `crud.ts` says why.
 Materialization (`materialize.ts`) turns registry providers into `LocalProvider`s with per-model
-`npm`/`baseUrl`/`upstreamModelId`. For ChatGPT OAuth, projection fills absent minimums from seeds
+`npm`/`baseUrl`/`upstreamModelId`. For Sign in with ChatGPT, projection fills absent minimums from
+seeds and then drops `useResponsesLite`, `minimalClientVersion` and `withheldAtClientVersion`, so no
+route carries the Lite flag and no model is hidden for a Codex version. The rest of this paragraph
+is the Codex sign-in. For it, projection fills absent minimums from seeds
 and hides Responses-Lite models whose `minimalClientVersion` exceeds the bundled request version.
 The published minimum can understate the real gate (#298), so discovery fetches the Codex catalog a
 second time at the bundled request version and records `withheldAtClientVersion` on every row that
@@ -75,14 +107,34 @@ dead PIDs remain reclaimable. This live-owner rule is what makes the final owner
 `providers.json` publication meaningful — a concurrent process cannot invalidate a live writer
 between its check and its rename.
 
-**Named OAuth account slots:** `clodex providers auth openai --account <name>` stores an additional
-ChatGPT account under a named slot with its own credential-store lineage; the default sign-in is
-untouched. `CLODEX_OAUTH_ACCOUNT=<name>` selects a slot at launch — the swap happens once at
+**Named OAuth account slots:** `clodex providers auth chatgpt --account <name>` (or `openai` for the
+Codex sign-in) stores an additional ChatGPT account under a named slot with its own credential-store
+lineage — on `chatgpt`, also its own app registration; the default sign-in is untouched. `CLODEX_OAUTH_ACCOUNT=<name>` selects a slot at launch — the swap happens once at
 registry materialization (`applySelectedOAuthAccount`), so credential resolution, OAuth metadata,
 and refresh-token rotation transparently use the selected account, and the WebSocket cache partition
-(keyed on the token's account id) stays per-account. Naming a missing slot on a provider that has
+(keyed on the token's account id; on `chatgpt`, its `client_id` claim) stays per-account. Naming a missing slot on a provider that has
 slots is a hard error, never a silent fallback to the default identity. Removing the provider queues
 every slot credential for deletion.
+
+## Sign in with ChatGPT is Claude Code only
+
+OpenAI's Sign in with ChatGPT terms let clodex spend the plan inside its app — Claude Code — and do
+not allow offering it to other tools as general-purpose API access. `src/chatgpt-terms.ts` holds the
+boundary; every check runs on the **resolved** route or model (raw, canonical `clodex:`, masked and
+alias ids alike, plus the per-launch gateway's default-route fallback) and before any credential is
+read or upstream contacted:
+
+- `clodex server`'s OpenAI-format gateway refuses `chatgpt` models on `/openai/v1/chat/completions`
+  (403) and omits them from `/openai/v1/models`. The upstream `/chat/completions` answering 401 does
+  not enforce this, because the gateway translates Chat Completions to upstream Responses.
+- The Anthropic-format routes — `clodex server`'s `/anthropic/v1/messages` and `…/count_tokens`, and
+  the per-launch gateway in `src/proxy.ts`, which also serves the proxy-mode MITM (the MITM forwards
+  the client's `User-Agent` to it) — serve `chatgpt` models only to a request whose `User-Agent`
+  starts with `claude-cli/` (case-insensitive). Every Claude Code API request carries it, Agent-SDK
+  runs included (2.1.325 bundle). It is a good-faith client check, not security. Claude Desktop and
+  other Anthropic-format clients of the gateway therefore cannot use `chatgpt` models.
+
+The Codex sign-in and every other provider are untouched by this section.
 
 ## Server
 
@@ -116,8 +168,8 @@ request's response `model` field echoes the alias verbatim (even under masking),
 sees back is the one it sent (`aliasNames` in `ServerOptions`). Note the window lookup itself does
 not read the response body — see `.claude/docs/claude-code-internals.md`.
 
-**Daybreak aliases (`daybreak: true`, `src/daybreak.ts`).** The ChatGPT Codex catalog's
-per-account `available_access_programs.cyber` is stored as `cyberAccessPrograms` on the cached
+**Daybreak aliases (`daybreak: true`, `src/daybreak.ts`).** The ChatGPT-plan catalog's (Codex or
+Sign in with ChatGPT) per-account `available_access_programs.cyber` is stored as `cyberAccessPrograms` on the cached
 model and carried onto routes and server models; `resolveAliasDaybreak` turns an alias's opt-in into
 the program to send (Blue before Red, as Codex chooses) or a reason it cannot be met. Every alias
 resolver calls it — `buildHttpProxyRoutes` (proxy mode), `resolveCatalogModelAliases` (endpoint

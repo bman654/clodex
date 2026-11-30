@@ -4,7 +4,13 @@ import pc from 'picocolors';
 import * as p from '@clack/prompts';
 import { printWelcomePanel } from './ui.js';
 import { loadRegistry } from './registry/io.js';
-import { promptOAuthMethod, runProvidersAdd, runProvidersAuth } from './providers-command.js';
+import {
+  CHATGPT_SIGN_IN_LABEL,
+  CODEX_SIGN_IN_LABEL,
+  promptOAuthMethod,
+  runProvidersAdd,
+  runProvidersAuth,
+} from './providers-command.js';
 
 export type FirstRunResult = 'continue' | 'cancel';
 
@@ -20,11 +26,17 @@ export async function runFirstRunWizard(_trace = false): Promise<FirstRunResult>
 
   const choice = await p.select({
     message: 'How do you want to connect to OpenAI?',
+    initialValue: 'chatgpt',
     options: [
       {
+        value: 'chatgpt',
+        label: pc.cyan(CHATGPT_SIGN_IN_LABEL),
+        hint: 'recommended — browser sign-in, uses your ChatGPT plan',
+      },
+      {
         value: 'oauth',
-        label: pc.cyan('Sign in with ChatGPT (Plus/Pro plan)'),
-        hint: 'OAuth (device code or browser) — uses your ChatGPT/Codex plan',
+        label: pc.cyan(CODEX_SIGN_IN_LABEL),
+        hint: 'device code or browser — use Sign in with ChatGPT instead',
       },
       {
         value: 'apikey',
@@ -39,7 +51,9 @@ export async function runFirstRunWizard(_trace = false): Promise<FirstRunResult>
   }
 
   let code: number;
-  if (choice === 'oauth') {
+  if (choice === 'chatgpt') {
+    code = await runProvidersAuth('chatgpt', 'browser');
+  } else if (choice === 'oauth') {
     const method = await promptOAuthMethod();
     if (method === null) return 'cancel';
     code = await runProvidersAuth('openai', method);

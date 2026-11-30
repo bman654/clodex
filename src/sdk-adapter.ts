@@ -734,8 +734,9 @@ export function translateRequest(
 }
 
 /**
- * Whether a route is the ChatGPT-OAuth (Codex) backend — the only one that
- * carries a service tier.
+ * Whether a route spends a ChatGPT plan — the Codex sign-in or Sign in with
+ * ChatGPT, both `@ai-sdk/openai` + OAuth — the only routes that carry a service
+ * tier. Which of the two backends a route reaches is `chatGptBackend`.
  *
  * Exported so the request diagnostic reports the tier for exactly the routes
  * the adapter applies it to. Recomputing the predicate at each site is how a

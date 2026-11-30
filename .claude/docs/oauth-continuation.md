@@ -6,9 +6,18 @@
 
 `src/oauth/responses-websocket.ts`. **Do not restructure this file.**
 
-All ChatGPT/Codex OAuth Responses models use a persistent WebSocket transport. Connections are
-partitioned by provider, OAuth account, upstream model, normalized effort, hashed Claude
-session, and — for an in-process subagent — the Claude agent id. Completed responses become validated chain heads (exact text/tool/reasoning capture;
+All ChatGPT-plan OAuth Responses models use a persistent WebSocket transport — the Codex sign-in
+(`openai-oauth`, `wss://chatgpt.com/backend-api/codex/responses`) and Sign in with ChatGPT
+(`chatgpt`, `wss://api.openai.com/v1/responses`) alike. The two differ only in what
+`createLanguageModel` hands the transport: the URL, the headers (Sign in with ChatGPT sends a bearer
+token only — no `ChatGPT-Account-Id`, `originator` or Responses-Lite headers, so the Lite request
+shape, which this file applies only when that header is present, never applies), and the account
+partition value (Sign in with ChatGPT tokens carry no ChatGPT account id, so it is the token's
+`client_id` claim, falling back to `sub`; one registration is one user and workspace). The
+`OpenAI-Beta` and `session-id` handshake headers are shared; both were accepted on the public host
+in the 2026-11-30 spike. Connections are partitioned by URL, provider, OAuth account, upstream model,
+normalized effort, hashed Claude session, the bearer token's fingerprint, and — for an in-process
+subagent — the Claude agent id. Completed responses become validated chain heads (exact text/tool/reasoning capture;
 function-call args compared as canonical JSON). The next request picks the longest exact-prefix head
 and sends `previous_response_id` + incremental input; any mismatch, failure, or expiry falls back
 safely to full context. `previous_response_not_found` retries once with full context before anything

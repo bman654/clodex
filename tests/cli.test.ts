@@ -313,7 +313,7 @@ describe('help text', () => {
     const help = claudeHelpText();
     expect(help).toContain('--provider   Endpoint mode only');
     expect(help).toContain('--model      Endpoint mode only');
-    expect(help).toContain('clodex claude --endpoint --provider openai-oauth --model gpt-6-sol');
+    expect(help).toContain('clodex claude --endpoint --provider chatgpt --model gpt-6-sol');
   });
 
   it('no longer mentions the removed --http-proxy alias', () => {

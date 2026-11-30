@@ -4,7 +4,10 @@ import {
   queueCredentialDelete,
   reconcilePendingCredentialDeletes,
 } from './credential-lifecycle.js';
-import { loadRegistryStrict, saveRegistry } from './io.js';
+import { loadRegistry, loadRegistryStrict, saveRegistry } from './io.js';
+import { readStoredProviderOAuthCredential } from '../env.js';
+import { revokeSiwcRefreshToken, siwcClientIdFromCredential } from '../oauth/chatgpt-siwc.js';
+import { isChatGptSiwcProvider } from './provider-kind.js';
 import {
   withProviderMutationLock,
   withRegistryWriteLock,
@@ -27,6 +30,11 @@ export interface RemoveProviderResult {
   credentialDeleted: boolean;
   credentialCleanupPending?: boolean;
   credentialCleanupReconciled?: boolean;
+  /**
+   * Sign in with ChatGPT only: whether OpenAI confirmed revoking every removed sign-in.
+   * `unconfirmed` never blocks the removal; the user can disconnect clodex in ChatGPT.
+   */
+  remoteSignOut?: 'confirmed' | 'unconfirmed';
   error?: string;
 }
 
@@ -104,11 +112,59 @@ async function removeProviderWithinLifecycle(
   return removal.result;
 }
 
+interface SiwcSignOut {
+  refreshToken: string;
+  clientId: string;
+}
+
+/**
+ * Read every Sign in with ChatGPT sign-in a provider holds (default, parked default and
+ * named slots) so it can be revoked once the provider is gone. Read BEFORE removal,
+ * because removal deletes the stored credentials. Undefined for any other provider.
+ *
+ * Only removal revokes. Signing a slot in again re-authorizes the SAME issued client, and
+ * RFC 7009 lets a server revoke every token of a grant when one refresh token is revoked —
+ * so revoking the replaced token could sign out the sign-in that just replaced it. Whether
+ * OpenAI does that is unmeasured; until it is, a replaced token is left to expire.
+ */
+async function captureSiwcSignOuts(id: string): Promise<SiwcSignOut[] | undefined> {
+  const provider = loadRegistry().providers.find(candidate => candidate.id === id);
+  if (!provider || !isChatGptSiwcProvider(provider)) return undefined;
+  const refs = new Set<string>([
+    provider.authRef,
+    ...(provider.defaultAuthRef ? [provider.defaultAuthRef] : []),
+    ...Object.values(provider.authAccounts ?? {}).map(slot => slot.authRef),
+  ]);
+  const signOuts = new Map<string, SiwcSignOut>();
+  for (const authRef of refs) {
+    try {
+      const stored = await readStoredProviderOAuthCredential(authRef);
+      const clientId = stored ? siwcClientIdFromCredential(stored) : undefined;
+      if (stored?.refresh && clientId) {
+        signOuts.set(stored.refresh, { refreshToken: stored.refresh, clientId });
+      }
+    } catch {
+      // Unreadable: reported as an unconfirmed sign-out below.
+    }
+  }
+  return [...signOuts.values()];
+}
+
 export async function removeProviderFromRegistry(
   id: string,
   opts?: { deleteCredential?: boolean },
 ): Promise<RemoveProviderResult> {
-  return withProviderMutationLock(id, () => removeProviderWithinLifecycle(id, opts));
+  return withProviderMutationLock(id, async () => {
+    const signOuts = opts?.deleteCredential === false ? undefined : await captureSiwcSignOuts(id);
+    const result = await removeProviderWithinLifecycle(id, opts);
+    if (result.removed && signOuts !== undefined) {
+      // Best effort, after the removal is committed: a failure here never undoes it.
+      const revoked = await Promise.all(signOuts.map(signOut =>
+        revokeSiwcRefreshToken(signOut.refreshToken, signOut.clientId)));
+      result.remoteSignOut = revoked.length > 0 && revoked.every(Boolean) ? 'confirmed' : 'unconfirmed';
+    }
+    return result;
+  });
 }
 
 /**

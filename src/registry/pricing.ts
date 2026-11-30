@@ -66,6 +66,8 @@ export const TEMPLATE_TO_PRICING_PLATFORM: Record<string, string> = {
   perplexity: 'perplexity',
   cohere: 'cohere',
   openai: 'openai',
+  // Sign in with ChatGPT prices like the Codex sign-in, whose records carry templateId `openai`.
+  chatgpt: 'openai',
   google: 'google_ai_studio',
   alibaba: 'alibaba',
   openrouter: 'openrouter',

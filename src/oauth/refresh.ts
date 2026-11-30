@@ -1,6 +1,7 @@
 // oauth/refresh.ts — refresh OAuth tokens before inference
 
 import { refreshOpenAiAccessToken } from './openai.js';
+import { refreshSiwcAccessToken, SIWC_REAUTH_HINT, siwcClientIdFromCredential } from './chatgpt-siwc.js';
 import type { StoredOAuthCredential } from './types.js';
 import { accessTokenIsExpiring, NATIVE_OAUTH_PROVIDER_IDS, oauthCredentialNeedsRefresh, tokensToStoredCredential } from './types.js';
 
@@ -25,6 +26,13 @@ export async function refreshStoredOAuthCredential(
   let tokens;
   if (providerId === 'openai' || providerId === 'openai-oauth') {
     tokens = await refreshOpenAiAccessToken(cred.refresh);
+  } else if (providerId === 'chatgpt') {
+    // Sign in with ChatGPT refreshes as the client its sign-in registered, never Codex's.
+    const clientId = siwcClientIdFromCredential(cred);
+    if (!clientId) {
+      throw new Error(`chatgpt: the saved sign-in has no issued client id — ${SIWC_REAUTH_HINT}`);
+    }
+    tokens = await refreshSiwcAccessToken(cred.refresh, clientId);
   } else {
     throw new Error(`OAuth refresh not implemented for provider "${providerId}"`);
   }

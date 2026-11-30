@@ -21,6 +21,8 @@ export interface OAuthTokenResponse {
   refresh_token?: string;
   expires_in?: number;
   id_token?: string;
+  /** Space-separated granted scopes, when the token endpoint reports them. */
+  scope?: string;
 }
 
 export function tokensToStoredCredential(
@@ -83,6 +85,21 @@ export function parseStoredOAuthCredential(raw: string | null): StoredOAuthCrede
   return null;
 }
 
+/** Unverified JWT payload claims, or undefined for an opaque or malformed token. */
+export function decodeJwtClaims(token: string | undefined): Record<string, unknown> | undefined {
+  if (!token) return undefined;
+  const parts = token.split('.');
+  if (parts.length !== 3) return undefined;
+  try {
+    const claims = JSON.parse(Buffer.from(parts[1]!, 'base64url').toString('utf8')) as unknown;
+    return claims && typeof claims === 'object' && !Array.isArray(claims)
+      ? claims as Record<string, unknown>
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export const OAUTH_REFRESH_SKEW_MS = 120_000;
 
 export function oauthCredentialNeedsRefresh(
@@ -108,7 +125,12 @@ export function accessTokenIsExpiring(token: string | undefined, skewMs = OAUTH_
   }
 }
 
-export const NATIVE_OAUTH_PROVIDER_IDS = ['openai', 'openai-oauth'] as const;
+/**
+ * Providers with a built-in sign-in. `openai`/`openai-oauth` are the Codex-client
+ * sign-in (device code or browser); `chatgpt` is OpenAI's Sign in with ChatGPT for
+ * open-source apps (browser only). Native OAuth does not imply a device-code flow.
+ */
+export const NATIVE_OAUTH_PROVIDER_IDS = ['openai', 'openai-oauth', 'chatgpt'] as const;
 export type NativeOAuthProviderId = typeof NATIVE_OAUTH_PROVIDER_IDS[number];
 
 export function supportsNativeOAuth(providerId: string): providerId is NativeOAuthProviderId {

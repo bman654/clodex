@@ -9,7 +9,12 @@ import {
   selectContextStop,
 } from '../context-modes.js';
 import { applyOAuthSeedContextMetadata, openAiPricingMetadata } from '../data/openai-oauth-models.js';
-import { isChatGptOAuthProvider } from './provider-kind.js';
+import {
+  chatGptBackendOf,
+  isChatGptOAuthProvider,
+  isChatGptSiwcProvider,
+  providerAuthCommand,
+} from './provider-kind.js';
 import { lookupKnownContextWindow } from '../context-window.js';
 import { cyberAccessProgramList } from '../daybreak.js';
 import type { LocalProvider, LocalProviderModel } from '../types.js';
@@ -66,6 +71,21 @@ export { openCodeGoPinnedApiUrl } from './resolve-template.js';
  */
 export function projectProviderCachedModels(provider: RegistryProvider): CachedModel[] {
   const cached = provider.modelsCache?.models ?? [];
+  if (isChatGptSiwcProvider(provider)) {
+    // Sign in with ChatGPT has no Codex client-version gate and no Responses-Lite
+    // request shape, so the catalog's Lite/version fields describe nothing this route
+    // sends. Drop them after the seed backfill: a route must never carry
+    // `useResponsesLite`, and no model may be hidden for a Codex version.
+    return applyOAuthSeedContextMetadata(cached).map(model => {
+      const {
+        useResponsesLite: _lite,
+        minimalClientVersion: _minimum,
+        withheldAtClientVersion: _withheld,
+        ...rest
+      } = model;
+      return rest;
+    });
+  }
   if (isChatGptOAuthProvider(provider)) {
     // Preserve unavailable entries in storage so a newer clodex pin restores them
     // without another refresh. All picker, patch and runtime catalogs use this view.
@@ -239,7 +259,7 @@ export function applySelectedOAuthAccount(
     }
     throw new Error(
       `Provider "${provider.id}" is set to use account "${stored}", but it has no named accounts. `
-      + 'Re-add the account with: clodex providers auth openai --account ' + stored
+      + `Re-add the account with: ${providerAuthCommand(provider.id)} --account ` + stored
       + ', or clear the selection with: clodex providers',
     );
   }
@@ -252,7 +272,7 @@ export function applySelectedOAuthAccount(
     throw new Error(
       fromEnvironment
         ? `CLODEX_OAUTH_ACCOUNT=${name}: provider "${provider.id}" has no account named "${name}" (available: ${available}). `
-          + 'Add it with: clodex providers auth openai --account ' + name
+          + `Add it with: ${providerAuthCommand(provider.id)} --account ` + name
         : `Provider "${provider.id}" is set to use account "${name}", which no longer exists (available: ${available}). `
           + 'Choose another with: clodex providers',
     );
@@ -323,12 +343,14 @@ function materializeOne(
 
   if (!apiKey.trim() && !anonymous) return null;
 
+  const chatGptBackend = anonymous ? undefined : chatGptBackendOf(provider);
   return {
     id: provider.id,
     name: provider.name,
     apiKey,
     authRef: anonymous ? 'none:anonymous' : provider.authRef,
     authType: anonymous ? 'none' : provider.authType,
+    ...(chatGptBackend ? { chatGptBackend } : {}),
     headers: provider.api.headers,
     models,
   };

@@ -2,6 +2,7 @@ import type { LocalProvider } from './types.js';
 
 const OAUTH_FAVORITE_NAMES: Record<string, string> = {
   'openai-oauth': 'OpenAI OAuth (ChatGPT)',
+  chatgpt: 'ChatGPT',
 };
 
 export function favoriteProviderDisplayName(

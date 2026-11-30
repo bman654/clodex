@@ -8,6 +8,8 @@ import type { FreeStatus } from '../free-models.js';
 import type { ModelAlias } from '../types.js';
 import type { ModelRuntimeCompatibility } from '../model-runtime-compatibility.js';
 import { resolveAliasDaybreak, type AccessPrograms, type CyberAccessProgram } from '../daybreak.js';
+import type { ChatGptBackend } from '../registry/provider-kind.js';
+import { isChatGptSiwcRoute } from '../chatgpt-terms.js';
 
 export interface GatewayModelOptions {
   maskGatewayIds?: boolean;
@@ -41,6 +43,8 @@ export interface ServerModelInfo {
   authRef?: string;
   authType?: 'api' | 'oauth' | 'none';
   oauthAccountId?: string;
+  /** ChatGPT-plan backend for an OAuth model (Codex sign-in or Sign in with ChatGPT). */
+  chatGptBackend?: ChatGptBackend;
   supportedParameters?: string[];
   reasoning?: boolean;
   interleavedReasoningField?: string;
@@ -245,7 +249,8 @@ export function buildDedupedModelRows(models: ServerModelInfo[], opts?: GatewayM
     const row: ModelCatalogRow = {
       name: model.name,
       anthropicId: exposedGatewayAliasId(model, opts),
-      openaiId: model.id,
+      // Not served on /openai/v1 (chatgpt-terms.ts), so no id to advertise there.
+      openaiId: isChatGptSiwcRoute(model) ? '(Claude Code only)' : model.id,
     };
     const key = `${row.name}\u0000${row.anthropicId}\u0000${row.openaiId}`;
     if (seen.has(key)) continue;

@@ -2469,6 +2469,26 @@ export async function resolveProviderOAuthAccountId(
   return parseStoredOAuthCredential(raw)?.accountId;
 }
 
+/**
+ * The stored OAuth credential behind a reference, read as-is: no refresh, no rotation,
+ * no cache. For callers that need sign-in metadata (an issued client id) or the refresh
+ * token itself (revocation), never for dispatch — dispatch goes through
+ * `resolveProviderCredential`, which refreshes.
+ */
+export async function readStoredProviderOAuthCredential(
+  authRef: string,
+  diag?: (msg: string) => void,
+): Promise<StoredOAuthCredential | null> {
+  const parsed = parseAuthRef(authRef);
+  if (
+    !parsed
+    || parsed.kind === 'env'
+    || parsed.kind === 'none'
+    || !oauthProviderIdFromAccount(parsed.account)
+  ) return null;
+  return parseStoredOAuthCredential(await readStoredCredential(parsed, diag));
+}
+
 export async function resolveProviderOAuthProviderData(
   authRef: string,
   diag?: (msg: string) => void,

@@ -3,6 +3,7 @@
 import type { FreeStatus } from './free-models.js';
 import type { ModelRuntimeCompatibility } from './model-runtime-compatibility.js';
 import type { CyberAccessProgram } from './daybreak.js';
+import type { ChatGptBackend } from './registry/provider-kind.js';
 
 export type ModelFormat = 'anthropic' | 'openai' | 'unsupported';
 
@@ -67,6 +68,8 @@ export interface LocalProvider {
   authType?: 'api' | 'oauth' | 'none';
   oauthAccountId?: string;
   providerData?: Record<string, unknown>;
+  /** ChatGPT-plan backend (Codex sign-in or Sign in with ChatGPT); undefined for other providers. */
+  chatGptBackend?: ChatGptBackend;
   /** Static headers sent on every upstream request (e.g. a plan/auth-tracking header a custom endpoint requires). */
   headers?: Record<string, string>;
   models: LocalProviderModel[];

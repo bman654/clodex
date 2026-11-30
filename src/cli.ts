@@ -27,13 +27,15 @@ import { loadRegistry } from './registry/io.js';
 import { projectProviderCachedModels } from './registry/materialize.js';
 import { needsFirstRunSetup, runFirstRunWizard } from './first-run.js';
 import { MAX_MODEL_CATALOG } from './constants.js';
-import { singleModelProxyRoute, startProxy, startProxyCatalog } from './proxy.js';
+import { startProxy, startProxyCatalog } from './proxy.js';
 import type { ProxyHandle, ProxyModelAlias, ProxyRoute } from './proxy.js';
 import {
   buildCatalogRoutes,
   makeRouteResolver,
+  oauthRouteRefreshToken,
   resolveCatalogModelAliases,
   singleModelDaybreakAliases,
+  singleModelSdkRoute,
 } from './catalog.js';
 import { endpointServerAnswersModelId, runServerCommand } from './server/index.js';
 import { loadPreferences, savePreferences, recordLaunchSelection, resolveBridgeMode } from './config.js';
@@ -464,7 +466,7 @@ ${pc.bold('Options:')}
   --save-mode  With --endpoint/--proxy: save that mode as the claude default
   --dry-run    Run the wizard but show a preview instead of launching Claude Code
   --trace      Write debug logs to ~/.clodex/logs/ and show errors on exit
-  --fast       Request Codex fast mode (service_tier=priority) on ChatGPT-OAuth models
+  --fast       Request fast mode (service_tier=priority) on ChatGPT-plan models
                (equivalent to CLODEX_SERVICE_TIER=fast; warns if the SDK omits it)
   --provider   Endpoint mode only: boot provider id (skip wizard when paired with
                --model or in print mode)
@@ -480,8 +482,11 @@ ${pc.bold('Options:')}
   --version    Show version
 
 ${pc.bold('Providers:')}
+  chatgpt        ChatGPT plan, Sign in with ChatGPT — clodex providers auth chatgpt
+                 (recommended; Claude Code only, per OpenAI's terms)
   openai         OpenAI API key (platform.openai.com)
-  openai-oauth   ChatGPT/Codex plan OAuth — sign in with clodex providers auth openai
+  openai-oauth   ChatGPT plan through the Codex sign-in — clodex providers auth openai
+                 (deprecated: use chatgpt)
   opencode-go    OpenCode Go API key — add with clodex providers add
   ollama-cloud   Ollama Cloud API key — add with clodex providers add
   custom-<name>  Any OpenAI-compatible server (OpenRouter, LM Studio, …) — add with clodex providers add
@@ -511,7 +516,7 @@ ${pc.bold('Examples:')}
   clodex claude --trace --resume abc-123
   clodex claude --endpoint
   clodex claude --endpoint --save-mode
-  clodex claude --endpoint --provider openai-oauth --model gpt-6-sol
+  clodex claude --endpoint --provider chatgpt --model gpt-6-sol
   clodex claude -- --print "hello"
   clodex claude -- --dangerously-skip-permissions`;
 }
@@ -585,6 +590,8 @@ ${pc.bold('Gateway endpoints (endpoint mode):')}
   Anthropic-compatible:  ANTHROPIC_BASE_URL=http://127.0.0.1:17645/anthropic
   OpenAI-compatible:     OPENAI_BASE_URL=http://127.0.0.1:17645/openai/v1
   API key: use anything locally; use the server password in network mode.
+  ChatGPT (Sign in with ChatGPT) models answer Claude Code only, and never on
+  the OpenAI-compatible endpoint: OpenAI's terms for that sign-in require it.
 
 ${pc.bold('Examples:')}
   # Endpoint gateway serving only your favorites, no prompts, for a local client
@@ -601,8 +608,8 @@ Manage favorite models for mid-session switching.
 ${pc.bold('Usage:')}
   clodex favorites
   clodex models --list
-  clodex models --alias sol=clodex:openai-oauth:gpt-6-sol
-  clodex models --alias luna-blue=clodex:openai-oauth:gpt-6-luna --daybreak
+  clodex models --alias sol=clodex:chatgpt:gpt-6-sol
+  clodex models --alias luna-blue=clodex:chatgpt:gpt-6-luna --daybreak
   clodex models --unalias sol
   clodex models --context sol=max --save
   clodex models --json
@@ -620,7 +627,7 @@ ${pc.bold('Behavior:')}
   target is clodex:<provider-id>:<model-id> (the clodex: prefix is optional).
   Alias names are stored lowercase and cannot use client-reserved model names.
   --daybreak, with --alias, makes requests through that alias use OpenAI's
-  Daybreak cybersecurity access program. ChatGPT/Codex sign-in only; the
+  Daybreak cybersecurity access program. ChatGPT sign-in only; the
   program comes from your account's model catalog, and the alias is refused
   if the model doesn't offer Daybreak to your account. Saving the alias again
   without --daybreak turns it off.
@@ -641,9 +648,9 @@ ${pc.bold('How it works:')}
 
 ${pc.bold('Context stops and cost:')}
   Some providers price large prompts in bands: GPT-5.6 and GPT-6 bill the full request at
-  a higher rate above 272,000 input tokens. For ChatGPT/Codex-plan models whose
+  a higher rate above 272,000 input tokens. For ChatGPT-plan models whose
   catalog reports a 272,000-token window, standard stays at that line and a
-  larger window is opt-in. GPT-6.1 Sol on a ChatGPT/Codex sign-in is the
+  larger window is opt-in. GPT-6.1 Sol on a ChatGPT sign-in is the
   exception: OpenAI charges ChatGPT plans no long-context fee for its 500,000
   default, so its boundary sits at 500,000; API keys still pay the higher rate
   above 272,000. OpenAI API-key models retain their full window, so
@@ -652,7 +659,7 @@ ${pc.bold('Context stops and cost:')}
 
 ${pc.bold('Examples:')}
   clodex favorites
-  clodex models --alias sol=clodex:openai-oauth:gpt-6-sol
+  clodex models --alias sol=clodex:chatgpt:gpt-6-sol
   clodex models --context sol=max --save
   clodex claude    # switch menu active when favorites are set`;
 }
@@ -1662,6 +1669,7 @@ export async function runClaudeCommand(parsed: ParsedArgs): Promise<number> {
         {
           providerId: activeProvider.id,
           authType: activeProvider.authType,
+          refreshToken: oauthRouteRefreshToken(activeProvider),
           oauthAccountId: activeProvider.oauthAccountId,
           providerData: activeProvider.providerData,
           modelFormat: 'anthropic',
@@ -1693,29 +1701,7 @@ export async function runClaudeCommand(parsed: ParsedArgs): Promise<number> {
     );
   } else {
     try {
-      const route = singleModelProxyRoute(
-        selectedModel.completionsUrl ?? '',
-        selectedModel.id,
-        selectedModel.contextWindow,
-        {
-          npm: selectedModel.npm,
-          baseURL: selectedModel.apiBaseUrl,
-          upstreamModelId: selectedModel.upstreamModelId,
-          providerId: activeProvider.id,
-          authType: activeProvider.authType,
-          oauthAccountId: activeProvider.oauthAccountId,
-          supportedParameters: selectedModel.supportedParameters,
-          reasoning: selectedModel.reasoning,
-          interleavedReasoningField: selectedModel.interleavedReasoningField,
-          useResponsesLite: selectedModel.useResponsesLite,
-          preferWebSockets: selectedModel.preferWebSockets,
-          compatibility: selectedModel.compatibility,
-          headers: activeProvider.headers,
-          pricingBoundary: selectedModel.pricingBoundary,
-          cyberAccessPrograms: selectedModel.cyberAccessPrograms,
-        },
-        launchApiKey ?? '',
-      );
+      const route = singleModelSdkRoute(activeProvider, selectedModel, launchApiKey ?? '');
       proxyHandle = await startProxyCatalog(
         [route],
         route.aliasId,

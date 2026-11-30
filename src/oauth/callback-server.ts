@@ -1,8 +1,9 @@
 // src/oauth/callback-server.ts — loopback callback server for PKCE OAuth flows.
 // It serves the callback path the caller registered with the provider, on the loopback port the
-// caller supplies, and hands the authorization code back to the flow. Today its only caller is
-// browser sign-in (`clodex providers auth openai --browser`, or the Browser option in the
-// interactive picker), and nothing else in src/ receives an OAuth callback. The UI server that
+// caller supplies, and hands the authorization code back to the flow. Its callers are the two
+// browser sign-ins — `clodex providers auth openai --browser` (or the Browser option in the
+// interactive picker) and `clodex providers auth chatgpt` — and nothing else in src/ receives
+// an OAuth callback. The UI server that
 // used to own this module's job, for the since-removed Antigravity flow, went with the strip to
 // the Claude-to-OpenAI bridge (d01d0eb).
 
@@ -13,6 +14,10 @@ export interface CallbackParams {
   code: string;
   state: string;
   error?: string;
+  /** `client_id` the authorization server appended (Sign in with ChatGPT issues one per registration). */
+  clientId?: string;
+  /** Granted `scope` the authorization server appended, when it reports one. */
+  scope?: string;
 }
 
 export interface CallbackServerOptions {
@@ -84,7 +89,15 @@ export async function startCallbackServer(options: CallbackServerOptions): Promi
     const failed = Boolean(error) || !code;
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     res.end(failed ? FAILURE_HTML : SUCCESS_HTML);
-    const params: CallbackParams = { code, state, error: error || undefined };
+    const clientId = u.searchParams.get('client_id') ?? '';
+    const scope = u.searchParams.get('scope') ?? '';
+    const params: CallbackParams = {
+      code,
+      state,
+      error: error || undefined,
+      ...(clientId ? { clientId } : {}),
+      ...(scope ? { scope } : {}),
+    };
     if (codeResolve) codeResolve(params);
     else buffered ??= params;
   });

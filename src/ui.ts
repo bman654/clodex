@@ -89,6 +89,7 @@ function providerTagColor(providerId: string): (text: string) => string {
       return pc.yellow;
     case 'openai':
     case 'openai-oauth':
+    case 'chatgpt':
       return pc.white;
     default:
       return pc.yellow;
