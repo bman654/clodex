@@ -2,35 +2,35 @@
 
 [![npm version](https://img.shields.io/npm/v/%40bman654%2Fclodex.svg)](https://www.npmjs.com/package/@bman654/clodex)
 
-**clodex** lets you use your ChatGPT/Codex plan, OpenAI API models, OpenCode Go or Ollama Cloud models, or models from a custom OpenAI-compatible server with Claude Code as first-class model choices.
+**clodex** lets you use your ChatGPT plan, OpenAI API models, OpenCode Go or Ollama Cloud models, or models from a custom OpenAI-compatible server with Claude Code as first-class model choices.
 You can use them anywhere you use Anthropic models like Opus and Sonnet — as the main session model, and in subagents, workflows, and agent teams. Clodex integrates them directly into Claude Code, using Claude Code's system prompt.
-It works with your existing Claude Code plan as well as your Codex plans WITHOUT violating Anthropic's ToS.
+It works with your existing Claude Code plan WITHOUT violating Anthropic's ToS, and it signs in to your ChatGPT plan through OpenAI's official [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source) flow for open-source apps.
 No messing with CMUX or child codex processes or any of that stuff.
 You can finally have Fable and Sol work together to solve the hardest problems.
 
 ![Model picker](./docs/model-picker.png)
 
-You can also run clodex as a local OpenAI-compatible endpoint in front of your Codex plan, so any OpenAI-compatible client can use it.
+You can also run clodex as a local OpenAI-compatible endpoint in front of an OpenAI API key or another configured provider, so any OpenAI-compatible client can use it. Models from your ChatGPT plan are the exception: OpenAI's terms let clodex offer them to Claude Code only (see [ChatGPT plan: Claude Code only](#chatgpt-plan-claude-code-only)).
 
 > clodex is derived from the original [relay-ai](https://github.com/jacob-bd/relay-ai) project, heavily modified and streamlined for this one use case, with the full commit history preserved.
 
 Contributions are welcome — see [CONTRIBUTING.md](./CONTRIBUTING.md) for how to scope a PR and what the quality bar is.
 
-## Quick Start (ChatGPT/Codex plan)
+## Quick Start (ChatGPT plan)
 
 ```bash
 npm install -g @bman654/clodex          # 1. install the CLI (Node 22+)
-clodex providers auth openai   # 2. sign in with your ChatGPT/Codex plan (device-code OAuth)
+clodex providers auth chatgpt  # 2. sign in with your ChatGPT plan (Sign in with ChatGPT)
 clodex models                  # 3. pick favorite models and aliases
-clodex models --alias sol=clodex:openai-oauth:gpt-6-sol
-clodex models --alias luna=clodex:openai-oauth:gpt-6-luna
-clodex models --alias terra=clodex:openai-oauth:gpt-5.6-terra
+clodex models --alias sol=clodex:chatgpt:gpt-6.2-sol
+clodex models --alias luna=clodex:chatgpt:gpt-6-luna
+clodex models --alias terra=clodex:chatgpt:gpt-5.6-terra
 clodex patch                   # 4. (optional) patch Claude Code so those models are first-class
 clodex claude                  # 5. launch Claude Code on an OpenAI model
 ```
 
 1. **Install** — puts the `clodex` command on your PATH.
-2. **Sign in** — opens a device-code OAuth flow for your ChatGPT/Codex plan; the token is stored in your OS credential store. If your workspace admin has disabled device code authorization, add `--browser` to sign in through your browser instead. (API-key users: `clodex providers add` instead.)
+2. **Sign in** — opens ChatGPT in your browser and asks you to approve **clodex** as a connected app. clodex registers as its own app (not as the Codex CLI), so it shows up in your ChatGPT settings, where you can review its usage and disconnect it at any time. The token is stored in your OS credential store. The sign-in needs a browser on the same machine, because ChatGPT redirects back to `127.0.0.1`. (API-key users: `clodex providers add` instead. Already signed in with the older Codex sign-in? See [Moving from the Codex sign-in](#moving-from-the-codex-sign-in).)
 3. **Pick models** — an interactive manager for favorites (max 20) and short aliases like `sol` so you do not need to type the long names. Favorites drive the `/model` switch menu, proxy-mode routing, and the patcher.
 4. **Patch** *(optional but recommended for proxy mode)* — bakes your favorites and aliases into the Claude Code binary so they pass model validation, appear in `/model`, and report their real context windows. Re-run after each `claude` update; `clodex patch --restore` undoes it. This step is required if you want to use clodex-routed models as subagents via the Agent tool.
 5. **Launch** — starts Claude Code bridged to the model you choose.
@@ -40,7 +40,8 @@ clodex claude                  # 5. launch Claude Code on an OpenAI model
 | Provider | Auth | Support |
 |---|---|---|
 | OpenAI | API key | Fully supported by the clodex maintainer |
-| OpenAI (ChatGPT / Codex plan) | OAuth | Fully supported by the clodex maintainer |
+| ChatGPT plan (Sign in with ChatGPT, `chatgpt`) | OAuth | Fully supported by the clodex maintainer — **recommended** for ChatGPT plans |
+| ChatGPT plan through the Codex sign-in (`openai-oauth`) | OAuth | **Deprecated** — still works; use `chatgpt` for new setups |
 | OpenCode Go | API key | Community-supported — maintained by its contributor |
 | Custom OpenAI-compatible server (OpenRouter, vLLM, …) | API key, or none | Community-supported — maintained by its contributor |
 | Ollama Cloud | API key | Community-supported — maintained by its contributor |
@@ -77,11 +78,41 @@ Another way to tell: if a tool needs you to set `ANTHROPIC_BASE_URL` to a custom
 
 Clodex avoids this. In proxy mode it uses an HTTP proxy to intercept requests bound for `api.anthropic.com`: requests for an Anthropic model pass through unmodified, still carrying Claude Code's own auth token untouched — your plan credentials are never duplicated or replaced.
 
+### ChatGPT plans and OpenAI's terms
+
+`clodex providers auth chatgpt` uses OpenAI's [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source) flow for open-source apps. clodex registers itself as a connected app under its own name, you approve it in the browser, and its requests go to the public OpenAI API (`api.openai.com`) and count against your ChatGPT plan's usage. You can review that usage at [chatgpt.com/settings/usage](https://chatgpt.com/settings/usage) and disconnect clodex from your ChatGPT settings at any time. The access token lasts an hour and clodex renews it automatically; the sign-in stays valid as long as clodex is used at least once every 30 days.
+
+`clodex providers remove chatgpt` signs clodex out at OpenAI as well as deleting the local token. The "clodex" app registration itself stays in your ChatGPT settings until you remove it there, and signing in again after a removal registers clodex anew, so you may see more than one "clodex" entry; the older ones can be removed.
+
+#### ChatGPT plan: Claude Code only
+
+OpenAI's [Sign in with ChatGPT terms](https://openai.com/policies/sign-in-with-chatgpt-terms/) don't allow a connected app to offer general-purpose API access to other tools. clodex therefore serves `chatgpt` models to Claude Code only:
+
+- `clodex claude` works as usual, in proxy and endpoint mode.
+- `clodex server`'s OpenAI-compatible endpoint (`/openai/v1/…`) doesn't list `chatgpt` models and refuses requests for them.
+- The Anthropic-format endpoint (`/anthropic/v1/…`) serves `chatgpt` models only to requests from Claude Code, recognized by its `claude-cli/` user agent. Other clients get a 403 for these models. This is a good-faith check to honor the terms, not access control.
+
+Other providers, including the deprecated `openai-oauth` sign-in, are not affected.
+
+#### Moving from the Codex sign-in
+
+The older `openai-oauth` provider signs in with the Codex CLI's identity and talks to ChatGPT's Codex backend. It still works but is deprecated. To move to `chatgpt`:
+
+```bash
+clodex providers auth chatgpt                           # sign in once
+clodex models --alias sol=clodex:chatgpt:gpt-6.2-sol    # re-point each alias you use
+clodex models                                           # swap favorites to the "ChatGPT" provider
+clodex patch                                            # if you patch Claude Code, re-run it
+clodex providers remove openai-oauth                    # optional, once you no longer need it
+```
+
+Both providers can stay configured side by side; their models differ only in the provider part of the name (`clodex:openai-oauth:…` versus `clodex:chatgpt:…`). Additional ChatGPT accounts work the same way as before: `clodex providers auth chatgpt --account work`, selected at launch with `CLODEX_OAUTH_ACCOUNT=work`. That variable applies to both ChatGPT providers. If only one of them has an account with that name, the other is left out of that launch, with a warning naming it; a provider with no named accounts still runs on its own sign-in. clodex refuses to launch only when neither provider has the name.
+
 ## Bridge modes
 
 Both `clodex claude` and `clodex server` support two bridge modes. A mode flag applies to **that run only**; to change a command's default, add `--save-mode` (e.g. `clodex claude --endpoint --save-mode`). With no flag and nothing saved, both commands default to **proxy** mode, which works with your existing Claude auth.
 
-- **`--proxy`** (the default): a selective man-in-the-middle proxy for `api.anthropic.com`. Claude Code keeps its normal Anthropic login — Anthropic models work untouched — while models named `clodex:<provider-id>:<model-id>` (or their saved aliases) route to the selected configured provider. Switch with `/model clodex:openai-oauth:gpt-6-sol` or `/model sol` after patching.
+- **`--proxy`** (the default): a selective man-in-the-middle proxy for `api.anthropic.com`. Claude Code keeps its normal Anthropic login — Anthropic models work untouched — while models named `clodex:<provider-id>:<model-id>` (or their saved aliases) route to the selected configured provider. Switch with `/model clodex:chatgpt:gpt-6-sol` or `/model sol` after patching.
 - **`--endpoint`**: clodex runs a local Anthropic-format gateway and launches Claude Code with `ANTHROPIC_BASE_URL` pointed at it. All traffic goes through the gateway. With favorites saved, the gateway is multi-route and Claude Code's `/model` menu lists your starting model plus favorites for live switching.
 
 > [!TIP]
@@ -124,8 +155,8 @@ Launch Claude Code bridged to configured model providers. Unrecognized flags (an
 | `--save-mode` | With `--endpoint`/`--proxy`: save that mode as the `claude` default |
 | `--dry-run` | Run the wizard but print a launch preview instead of launching (never persists anything) |
 | `--trace` | Write debug logs to `~/.clodex/logs/` and show errors on exit |
-| `--fast` | Request Codex fast mode (`service_tier=priority`) for ChatGPT/Codex OAuth routes; equivalent to `CLODEX_SERVICE_TIER=fast` |
-| `--provider <id>` | Endpoint mode only: boot provider id of a configured provider (e.g. `openai`, `openai-oauth`, `opencode-go`, `ollama-cloud`, or `custom-<name>`); with `--model`, skips the wizard |
+| `--fast` | Request fast mode (`service_tier=priority`) on ChatGPT-plan routes (`chatgpt` or `openai-oauth`); equivalent to `CLODEX_SERVICE_TIER=fast` |
+| `--provider <id>` | Endpoint mode only: boot provider id of a configured provider (e.g. `chatgpt`, `openai`, `openai-oauth`, `opencode-go`, `ollama-cloud`, or `custom-<name>`); with `--model`, skips the wizard |
 | `--model <id>` | Endpoint mode only: boot model id; with `--provider`, skips the wizard |
 | `--context <model=stop>` | Use a different share of a model's context window for this launch only; never saved. Reaches Claude Code through the exported catalog, so a binary patched by `clodex patch` keeps its baked window until the stop is saved and the patch re-run |
 | `--help`, `--version` | Help / version |
@@ -241,7 +272,7 @@ Manage favorite models (max 20) and short aliases. Favorites feed the endpoint-m
 | --- | --- |
 | *(none)* | Interactive manager: search all providers or browse one at a time |
 | `--list` | Print the exact `clodex:<provider-id>:<model-id>` names (and aliases) without opening the manager |
-| `--alias <name=target>` | Save a short name for a favorite, e.g. `--alias sol=clodex:openai-oauth:gpt-6-sol` (the `clodex:` prefix is optional in the target) |
+| `--alias <name=target>` | Save a short name for a favorite, e.g. `--alias sol=clodex:chatgpt:gpt-6-sol` (the `clodex:` prefix is optional in the target) |
 | `--daybreak` | With `--alias`: send that alias's requests under OpenAI's Daybreak cybersecurity access program. See [Daybreak aliases](#daybreak-aliases) |
 | `--unalias <name>` | Remove a saved short name |
 | `--context <model=stop>` | Choose how much of a model's context window to use: `standard`, `max`, `default` to clear, or a token count such as `500k`. Applies to this run unless `--save` is given |
@@ -252,11 +283,11 @@ Manage favorite models (max 20) and short aliases. Favorites feed the endpoint-m
 #### Daybreak aliases
 
 OpenAI's [Daybreak](https://developers.openai.com/api/docs/guides/daybreak) cybersecurity access
-programs are selected request by request. On a ChatGPT/Codex sign-in (`openai-oauth`), an alias
-saved with `--daybreak` selects one on every request it sends:
+programs are selected request by request. On a ChatGPT-plan sign-in (`chatgpt`, or the deprecated
+`openai-oauth`), an alias saved with `--daybreak` selects one on every request it sends:
 
 ```bash
-clodex models --alias luna-blue=clodex:openai-oauth:gpt-6-luna --daybreak
+clodex models --alias luna-blue=clodex:chatgpt:gpt-6-luna --daybreak
 ```
 
 Requests through `luna-blue` then carry the Daybreak program; the same model under its `clodex:` id
@@ -291,9 +322,9 @@ A context window is a cost dial as much as a capacity number. OpenAI prices GPT-
 and later prompts above **272,000 input tokens at 2x input and 1.5x output for the
 full request**, which is why the Codex catalog reports a 272,000 window rather than
 the model's ceiling. Newer families inherit the same boundary, so a model released
-after this was written is covered without a clodex update. For ChatGPT/Codex-plan
+after this was written is covered without a clodex update. For ChatGPT-plan
 models whose catalog reports that window, the default `standard` stop stays at the
-line and a larger window is something you ask for. GPT-6.1 Sol through a ChatGPT/Codex
+line and a larger window is something you ask for. GPT-6.1 Sol through a ChatGPT-plan
 sign-in is the exception: its catalog reports a 500,000 window and OpenAI charges ChatGPT
 plans no long-context fee up to it, so clodex puts its boundary at 500,000 and warns only
 for a larger stop such as `max`. Through an API key it keeps the 272,000 boundary.
@@ -313,7 +344,7 @@ window a client should fill, and the account ceiling a larger stop can reach. A 
 above the ceiling is clamped and says so. When a request's own reported token count
 crosses the boundary, clodex warns once per model for the life of the process,
 because the client's token count and the provider's differ after translation and only
-the provider's settles it. This warning covers both OpenAI API keys and ChatGPT/Codex
+the provider's settles it. This warning covers both OpenAI API keys and ChatGPT
 plans, including model lists saved before pricing warnings were supported; no manual
 model refresh is needed.
 
@@ -346,12 +377,13 @@ Two things worth knowing about the numbers:
 | --- | --- |
 | *(none)* | Provider hub wizard |
 | `add` | Add OpenAI, OpenCode Go or Ollama Cloud with an API key, add a custom OpenAI-compatible server by base URL, or sign in with ChatGPT |
-| `auth openai` | Sign in with ChatGPT/Codex-plan OAuth (device code; `--browser` for workspaces that disable device codes) |
+| `auth chatgpt` | Sign in with your ChatGPT plan through Sign in with ChatGPT (browser; `--account <name>` for an additional account; `--new-registration` to register clodex anew after disconnecting it in ChatGPT's settings or switching ChatGPT accounts. clodex may then appear twice in those settings; remove the old entry there) |
+| `auth openai` | **Deprecated.** The older Codex sign-in for ChatGPT plans (device code; `--browser` for workspaces that disable device codes). Use `auth chatgpt` for new setups |
 | `list` | Show configured providers |
 | `remove <id>` | Remove a provider by id |
 | `refresh-models [id]` | Update cached model lists |
 
-For ChatGPT-plan models using Responses-Lite (the catalog's `use_responses_lite` flag), refresh
+For models of the deprecated `openai-oauth` provider that use Responses-Lite (the catalog's `use_responses_lite` flag), refresh
 warns when the catalog requires a newer Codex client version than clodex sends, including a
 model the catalog does not offer to clodex's version even though its published minimum is
 lower. Those models stay cached but are hidden from clodex's selectable catalog to avoid
@@ -363,9 +395,10 @@ clodex instead of reaching OpenAI ("model route … is unavailable" in the defau
 discovered models. Known built-in models use their seeded minimums when absent from the cache
 and their seeded flags when discovery omits them. Models not using Responses-Lite do not send
 this version header and are not hidden by this check. This check does not establish your
-account's model entitlement.
+account's model entitlement. The `chatgpt` provider has no client-version gate, so none of this
+applies to it.
 
-Providers supported: `openai` (API key, platform.openai.com), `openai-oauth` (ChatGPT/Codex plan), `opencode-go` (OpenCode Go API key), and `ollama-cloud` (Ollama Cloud API key). OpenCode Go exposes its Anthropic Messages, Chat Completions, and Responses models; only entries whose transport has been verified, live or against OpenCode's per-model endpoint table, are included. See [OpenCode Go provider](docs/opencode-go.md).
+Providers supported: `chatgpt` (ChatGPT plan, Sign in with ChatGPT), `openai` (API key, platform.openai.com), `openai-oauth` (ChatGPT plan through the deprecated Codex sign-in), `opencode-go` (OpenCode Go API key), and `ollama-cloud` (Ollama Cloud API key). OpenCode Go exposes its Anthropic Messages, Chat Completions, and Responses models; only entries whose transport has been verified, live or against OpenCode's per-model endpoint table, are included. See [OpenCode Go provider](docs/opencode-go.md).
 
 Ollama Cloud exposes a curated set of four Chat Completions models from `https://ollama.com/v1`; other models Ollama Cloud lists are hidden. See [Ollama Cloud provider](docs/ollama-cloud.md).
 
@@ -423,16 +456,16 @@ clodex --version    # version
   `clodex patch` writes to — set `TWEAKCC_CC_INSTALLATION_PATH` for that, and `clodex patch`
   says so when `CLODEX_CLAUDE_PATH` points somewhere else. The two are separate because a
   `CLODEX_CLAUDE_PATH` aimed at a wrapper script is right for launching and wrong for patching.
-- **Codex service tier:** `CLODEX_SERVICE_TIER` accepts `fast` (normalized to
+- **ChatGPT-plan service tier:** `CLODEX_SERVICE_TIER` accepts `fast` (normalized to
   `priority`), `priority`, `flex`, `auto`, or `default`. Clodex requests the
-  resolved value only after selecting a ChatGPT/Codex OAuth route; OpenAI
+  resolved value only after selecting a ChatGPT-plan route (`chatgpt` or `openai-oauth`); OpenAI
   API-key and non-OpenAI routes are unaffected. `clodex claude --fast` sets the
   value to `fast` for that invocation, overriding an ambient value, and composes
   the same environment before a dry-run preview. Request diagnostics record
   this pre-dispatch intent, not proof of wire serialization. If the provider
   SDK reports that it omitted the tier for a model, clodex warns once and the
   backend default remains in use.
-- **Outbound proxy:** when `HTTP_PROXY`/`HTTPS_PROXY` (and optionally `NO_PROXY`) are set in clodex's environment, all clodex-originated network calls honor them — OAuth sign-in and token refresh, model-list and models.dev refreshes, upstream OpenAI API calls, and the ChatGPT/Codex OAuth WebSocket transport (tunneled via HTTP CONNECT). In proxy mode this also covers the web traffic Claude Code itself makes through the clodex proxy, so web fetches and searches work behind a corporate proxy instead of failing on a blocked direct connection. clodex's CONNECT requests for passthrough tunnels and WebSockets to that proxy carry an `x-clodex-proxy-hop` header with a random per-process ID to detect proxy loops, and the header is never sent to the destination.
+- **Outbound proxy:** when `HTTP_PROXY`/`HTTPS_PROXY` (and optionally `NO_PROXY`) are set in clodex's environment, all clodex-originated network calls honor them — OAuth sign-in and token refresh, model-list and models.dev refreshes, upstream OpenAI API calls, and the ChatGPT-plan WebSocket transport (tunneled via HTTP CONNECT). In proxy mode this also covers the web traffic Claude Code itself makes through the clodex proxy, so web fetches and searches work behind a corporate proxy instead of failing on a blocked direct connection. clodex's CONNECT requests for passthrough tunnels and WebSockets to that proxy carry an `x-clodex-proxy-hop` header with a random per-process ID to detect proxy loops, and the header is never sent to the destination.
 - **Provider timeouts:** `CLODEX_UPSTREAM_IDLE_TIMEOUT_MS` controls how long an
   SDK-backed translated stream may produce no event (default `120000`; range
   `10000`–`3600000` ms). `CLODEX_UPSTREAM_TOTAL_TIMEOUT_MS` limits each call
@@ -570,7 +603,7 @@ clodex --version    # version
   that needs a new tunnel waits for the proxy's `CONNECT` reply and is not cut
   while it waits, so a proxy that never replies leaves that request with no
   response, and an error reply to it gets clodex's 502 instead of the proxy's.
-- **Connection pacing (ChatGPT/Codex plans):** when many agents run at once,
+- **Connection pacing (ChatGPT plans):** when many agents run at once,
   clodex spaces out the new connections it opens to OpenAI, which should make a
   burst of parallel work less likely to trip OpenAI's own rate limit. (In the
   traffic we sampled, the rejections clustered in the busiest minutes; that the
@@ -616,7 +649,10 @@ clodex --version    # version
 
 - Cost display inside Claude Code is inaccurate for routed third-party models (Claude Code applies its own pricing table).
 - In the endpoint-mode switch menu, the displayed context window reflects the launch model and does not update on live `/model` switches (Claude Code fetches window metadata once at startup). Proxy mode with `clodex patch` reports correct per-model windows.
-- ChatGPT/Codex OAuth requires `store:false` upstream; some OpenAI cache controls are intentionally omitted on OAuth routes because they returned empty responses during compatibility testing.
+- ChatGPT-plan routes require `store:false` upstream; some OpenAI cache controls are intentionally omitted on them because they returned empty responses (Codex sign-in) or are rejected (`chatgpt`) during compatibility testing.
+- `clodex providers auth chatgpt` needs a browser on the same machine as clodex, because ChatGPT redirects back to `127.0.0.1`; OpenAI offers no device-code sign-in for it. Over SSH, sign in on a machine with a browser, or use the deprecated `clodex providers auth openai` device-code sign-in.
+- `chatgpt` models are served to Claude Code only (see [ChatGPT plan: Claude Code only](#chatgpt-plan-claude-code-only)).
+- If you belong to more than one ChatGPT workspace, the workspace is chosen on OpenAI's consent screen when you sign in; clodex has not been tested with a multi-workspace account.
 
 ## License
 

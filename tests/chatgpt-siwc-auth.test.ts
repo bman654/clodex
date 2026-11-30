@@ -71,7 +71,8 @@ vi.mock('../src/registry/lock.js', () => ({
 import * as prompts from '@clack/prompts';
 import { runOpenAiDeviceCodeFlow } from '../src/oauth/openai.js';
 import { runSiwcBrowserFlow } from '../src/oauth/chatgpt-siwc.js';
-import { authenticateProvider } from '../src/registry/provider-auth.js';
+import { authenticateProvider, providerAuthHelpText } from '../src/registry/provider-auth.js';
+import { printOAuthBrowserPanel } from '../src/ui.js';
 
 const deprecationNote = () => vi.mocked(prompts.log.info).mock.calls
   .some(([message]) => String(message).includes('Codex sign-in (clodex providers auth openai) is deprecated'));
@@ -110,10 +111,10 @@ describe('clodex providers auth chatgpt', () => {
       clientId: 'oaiapp_work_registration',
     });
     await authenticateProvider('chatgpt', { account: 'work' });
-    expect(vi.mocked(runSiwcBrowserFlow).mock.calls[1]![1]).toEqual({ savedClientId: undefined });
+    expect(vi.mocked(runSiwcBrowserFlow).mock.calls[1]![1]).toEqual({ savedClientId: undefined, account: 'work' });
 
     await authenticateProvider('chatgpt', { account: 'work' });
-    expect(vi.mocked(runSiwcBrowserFlow).mock.calls[2]![1]).toEqual({ savedClientId: 'oaiapp_work_registration' });
+    expect(vi.mocked(runSiwcBrowserFlow).mock.calls[2]![1]).toEqual({ savedClientId: 'oaiapp_work_registration', account: 'work' });
     const entry = registryState.current.providers[0]!;
     expect(entry.authAccounts?.work?.authRef).not.toBe(entry.authRef);
   });
@@ -148,5 +149,61 @@ describe('clodex providers auth openai (deprecated)', () => {
     expect(runSiwcBrowserFlow).not.toHaveBeenCalled();
     expect(deprecationNote()).toBe(true);
     expect(registryState.current.providers[0]).toMatchObject({ id: 'openai-oauth', templateId: 'openai', name: 'OpenAI (ChatGPT)' });
+  });
+});
+
+describe('sign-in guidance', () => {
+  const infoLines = () => vi.mocked(prompts.log.info).mock.calls.map(([message]) => String(message));
+
+  it('asks the user to approve clodex, not ChatGPT, in the sign-in panel', async () => {
+    await authenticateProvider('chatgpt');
+    expect(vi.mocked(printOAuthBrowserPanel).mock.calls[0]![2]).toBe('Approve clodex in ChatGPT');
+  });
+
+  it('tells a remote user to forward the port the redirect actually uses', async () => {
+    vi.mocked(runSiwcBrowserFlow).mockImplementationOnce(async (onUrl, opts) => {
+      onUrl({ url: `https://auth.openai.com/oauth/authorize?redirect_uri=${encodeURIComponent('http://127.0.0.1:50123/auth/callback')}` });
+      return { tokens: { access_token: 'a', refresh_token: 'r', expires_in: 3600 }, clientId: opts?.savedClientId ?? 'oaiapp_new' };
+    });
+    await authenticateProvider('chatgpt');
+    const hint = infoLines().find(line => line.includes('ssh -L'));
+    expect(hint).toContain('ssh -L 50123:127.0.0.1:50123 <host>');
+    expect(hint).toContain('on this machine');
+  });
+
+  it('says where the browser must run when the device-code method is asked for', async () => {
+    await expect(authenticateProvider('chatgpt', { method: 'native' }))
+      .rejects.toThrow('ssh -L 1455:127.0.0.1:1455 <host>');
+  });
+
+  it('documents remote sign-in and --new-registration in the auth help', () => {
+    const help = providerAuthHelpText();
+    expect(help).toContain('ssh -L 1455:127.0.0.1:1455 <host>');
+    expect(help).toContain('clodex providers auth chatgpt [--account work] --new-registration');
+    expect(help).toContain('appear twice');
+  });
+});
+
+describe('--new-registration', () => {
+  it('registers anew instead of re-authorizing the saved client, for the default sign-in and a slot', async () => {
+    await authenticateProvider('chatgpt');
+    await authenticateProvider('chatgpt', { newRegistration: true });
+    expect(vi.mocked(runSiwcBrowserFlow).mock.calls[1]![1]).toEqual({ savedClientId: undefined });
+
+    vi.mocked(runSiwcBrowserFlow).mockResolvedValueOnce({
+      tokens: { access_token: 'w', refresh_token: 'w', expires_in: 3600 }, clientId: 'oaiapp_work',
+    });
+    await authenticateProvider('chatgpt', { account: 'work' });
+    await authenticateProvider('chatgpt', { account: 'work', newRegistration: true });
+    expect(vi.mocked(runSiwcBrowserFlow).mock.calls[3]![1]).toEqual({ savedClientId: undefined, account: 'work' });
+    // The new registration replaces the saved one.
+    const entry = registryState.current.providers[0]!;
+    expect(JSON.parse(stored.get(entry.authRef)!).providerData).toEqual({ clientId: 'oaiapp_new_registration' });
+  });
+
+  it('is refused for any provider other than chatgpt, before any sign-in', async () => {
+    await expect(authenticateProvider('openai', { newRegistration: true }))
+      .rejects.toThrow('--new-registration applies only to clodex providers auth chatgpt');
+    expect(runOpenAiDeviceCodeFlow).not.toHaveBeenCalled();
   });
 });

@@ -4,6 +4,7 @@ import type { ProviderRegistry, RegistryProvider } from '../src/registry/types.j
 const registryState = vi.hoisted(() => ({
   current: { schemaVersion: 1, providers: [] } as ProviderRegistry,
   locked: false,
+  providerLocked: false,
 }));
 const stored = vi.hoisted(() => new Map<string, string>());
 const pending = vi.hoisted(() => new Set<string>());
@@ -42,7 +43,10 @@ vi.mock('../src/registry/lock.js', () => ({
   }),
   withRegistryWriteLockSync: vi.fn(<T>(operation: () => T): T => operation()),
   withCredentialMutationLock: vi.fn(async <T>(_ref: string, operation: () => Promise<T> | T) => operation()),
-  withProviderMutationLock: vi.fn(async <T>(_slot: string, operation: () => Promise<T> | T) => operation()),
+  withProviderMutationLock: vi.fn(async <T>(_slot: string, operation: () => Promise<T> | T): Promise<T> => {
+    registryState.providerLocked = true;
+    try { return await operation(); } finally { registryState.providerLocked = false; }
+  }),
 }));
 
 import { revokeSiwcRefreshToken } from '../src/oauth/chatgpt-siwc.js';
@@ -69,6 +73,8 @@ beforeEach(() => {
   stored.clear();
   pending.clear();
   vi.clearAllMocks();
+  // clearAllMocks keeps implementations: a test's refused revocation must not leak into the next.
+  vi.mocked(revokeSiwcRefreshToken).mockReset().mockResolvedValue(true);
 });
 
 describe('removing a Sign in with ChatGPT provider', () => {
@@ -118,5 +124,57 @@ describe('removing a Sign in with ChatGPT provider', () => {
     stored.set('keyring:oauth:provider:chatgpt', credential('r1', 'oaiapp_1'));
     await removeProviderFromRegistry('chatgpt', { deleteCredential: false });
     expect(revokeSiwcRefreshToken).not.toHaveBeenCalled();
+  });
+});
+
+describe('what a removal reports about the remote sign-out', () => {
+  it('reports unconfirmed when one of two sign-ins could not be read, still revoking the other', async () => {
+    registryState.current.providers.push(provider('chatgpt', 'chatgpt', true));
+    stored.set('keyring:oauth:provider:chatgpt', credential('r-default', 'oaiapp_default'));
+    const result = await removeProviderFromRegistry('chatgpt');
+    expect(vi.mocked(revokeSiwcRefreshToken).mock.calls).toEqual([['r-default', 'oaiapp_default']]);
+    expect(result).toMatchObject({ removed: true, remoteSignOut: 'unconfirmed' });
+  });
+
+  it('reports unconfirmed when a sign-in has no issued client id to revoke as', async () => {
+    registryState.current.providers.push(provider('chatgpt', 'chatgpt', true));
+    stored.set('keyring:oauth:provider:chatgpt', credential('r-default', 'oaiapp_default'));
+    stored.set('keyring:oauth:provider:chatgpt:account:work', credential('r-work'));
+    const result = await removeProviderFromRegistry('chatgpt');
+    expect(vi.mocked(revokeSiwcRefreshToken).mock.calls).toEqual([['r-default', 'oaiapp_default']]);
+    expect(result).toMatchObject({ removed: true, remoteSignOut: 'unconfirmed' });
+  });
+
+  it('reports unconfirmed when reading a credential throws', async () => {
+    const { readStoredProviderOAuthCredential } = await import('../src/env.js');
+    registryState.current.providers.push(provider('chatgpt', 'chatgpt'));
+    vi.mocked(readStoredProviderOAuthCredential).mockRejectedValueOnce(new Error('keychain locked'));
+    const result = await removeProviderFromRegistry('chatgpt');
+    expect(result).toMatchObject({ removed: true, remoteSignOut: 'unconfirmed' });
+  });
+
+  it('reports nothing to sign out, and says nothing, when no sign-in holds a refresh token', async () => {
+    registryState.current.providers.push(provider('chatgpt', 'chatgpt'));
+    stored.set('keyring:oauth:provider:chatgpt', credential('', 'oaiapp_1'));
+    const onSigningOut = vi.fn();
+    const result = await removeProviderFromRegistry('chatgpt', { onSigningOut });
+    expect(result).toMatchObject({ removed: true, remoteSignOut: 'none' });
+    expect(revokeSiwcRefreshToken).not.toHaveBeenCalled();
+    expect(onSigningOut).not.toHaveBeenCalled();
+  });
+
+  it('announces the sign-out once before it starts, and revokes with the provider lock released', async () => {
+    registryState.current.providers.push(provider('chatgpt', 'chatgpt', true));
+    stored.set('keyring:oauth:provider:chatgpt', credential('r-default', 'oaiapp_default'));
+    stored.set('keyring:oauth:provider:chatgpt:account:work', credential('r-work', 'oaiapp_work'));
+    const order: string[] = [];
+    const onSigningOut = vi.fn(() => { order.push('announce'); });
+    vi.mocked(revokeSiwcRefreshToken).mockImplementation(async () => {
+      order.push(registryState.providerLocked ? 'revoke-locked' : 'revoke');
+      return true;
+    });
+    const result = await removeProviderFromRegistry('chatgpt', { onSigningOut });
+    expect(order).toEqual(['announce', 'revoke', 'revoke']);
+    expect(result.remoteSignOut).toBe('confirmed');
   });
 });

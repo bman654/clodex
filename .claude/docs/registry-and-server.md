@@ -15,9 +15,12 @@ Two templates sign in to a ChatGPT plan, and they never share a record or a cred
   *registers* a client (`client_id=dynamic_agent_client`, `agent_name_hint=clodex`) and the callback
   carries the issued id (`oaiapp_…`), which is saved in the credential's `providerData.clientId` and
   used for the exchange, every refresh and revocation; a sign-in into a slot that already holds one
-  re-authorizes that slot's issued client instead. A per-host `ext_agent_host_id` lives in
+  re-authorizes that slot's issued client instead, unless `--new-registration` asks for a new
+  registration (after clodex was disconnected in ChatGPT's settings, or for another ChatGPT account;
+  a failed re-authorization points there, a refused refresh does not). A per-host `ext_agent_host_id` lives in
   `CLODEX_HOME/chatgpt-host-id`. A grant without `chatgpt.tokens.use.direct` is refused before
-  anything is saved. Its record is `{id: 'chatgpt', templateId: 'chatgpt'}`.
+  anything is saved, and that grant is revoked best effort. Its record is
+  `{id: 'chatgpt', templateId: 'chatgpt'}`.
 - **`openai-oauth` — the Codex-client sign-in** (`clodex providers auth openai`), deprecated but
   unchanged: device code by default, browser PKCE via `--browser`. Its record keeps
   `templateId: 'openai'`.
@@ -38,9 +41,12 @@ picker whose Enter default is device code. `refresh-models.ts` fetches the model
 Codex catalog and Sign in with ChatGPT's catalog both live in `openai-oauth-catalog.ts`. Sign in
 with ChatGPT reads `GET https://api.openai.com/v1/models` once with the plan token — the same JSON
 shape, the same parser and seed overlay, and no client-version query, second fetch, withheld marks
-or general-picker fallback, because it has no Codex client-version gate. Removing a `chatgpt`
-provider revokes each removed sign-in's refresh token (best effort, after the removal commits;
-`remoteSignOut` reports whether OpenAI confirmed it). Replacing a sign-in by signing in again does
+or general-picker fallback, because it has no Codex client-version gate. Unlike the Codex catalog it
+drops rows marked `visibility: "hide"` (internal models); a row with no `visibility` is kept. Removing a
+`chatgpt` provider revokes each removed sign-in's refresh token (best effort, after the removal
+commits and the provider lock is released). `remoteSignOut` is `confirmed` only when every sign-in
+was read and revoked, `none` when no sign-in held a refresh token, and `unconfirmed` otherwise — a
+sign-in that could not be read or has no issued client id may still hold a live grant. Replacing a sign-in by signing in again does
 not revoke the old one; `captureSiwcSignOuts` in `crud.ts` says why.
 Materialization (`materialize.ts`) turns registry providers into `LocalProvider`s with per-model
 `npm`/`baseUrl`/`upstreamModelId`. For Sign in with ChatGPT, projection fills absent minimums from
@@ -112,8 +118,12 @@ Codex sign-in) stores an additional ChatGPT account under a named slot with its 
 lineage — on `chatgpt`, also its own app registration; the default sign-in is untouched. `CLODEX_OAUTH_ACCOUNT=<name>` selects a slot at launch — the swap happens once at
 registry materialization (`applySelectedOAuthAccount`), so credential resolution, OAuth metadata,
 and refresh-token rotation transparently use the selected account, and the WebSocket cache partition
-(keyed on the token's account id; on `chatgpt`, its `client_id` claim) stays per-account. Naming a missing slot on a provider that has
-slots is a hard error, never a silent fallback to the default identity. Removing the provider queues
+(keyed on the token's account id; on `chatgpt`, its `client_id` claim) stays per-account. The
+variable covers both ChatGPT sign-ins (`applySelectedOAuthAccounts`): when at least one provider has
+the slot, a provider with slots that lacks it is left out of the launch (disabled, listed in
+`blockedProviders`, its credential never read) with one warning naming it and the account; a
+provider with no slots keeps its default identity. When no provider has the slot it is a hard
+error. Neither case ever falls back silently to a default identity. Removing the provider queues
 every slot credential for deletion.
 
 ## Sign in with ChatGPT is Claude Code only
@@ -125,7 +135,8 @@ alias ids alike, plus the per-launch gateway's default-route fallback) and befor
 read or upstream contacted:
 
 - `clodex server`'s OpenAI-format gateway refuses `chatgpt` models on `/openai/v1/chat/completions`
-  (403) and omits them from `/openai/v1/models`. The upstream `/chat/completions` answering 401 does
+  (403) and omits them from `/openai/v1/models`. It resolves ids against the catalog's `openAi`
+  view, which leaves those models out, so a bare id both sign-ins publish reaches the Codex one. The upstream `/chat/completions` answering 401 does
   not enforce this, because the gateway translates Chat Completions to upstream Responses.
 - The Anthropic-format routes — `clodex server`'s `/anthropic/v1/messages` and `…/count_tokens`, and
   the per-launch gateway in `src/proxy.ts`, which also serves the proxy-mode MITM (the MITM forwards

@@ -24,6 +24,7 @@ import {
   estimateAnthropicInputTokens,
 } from '../anthropic-endpoints.js';
 import { resolveProviderCredential } from '../env.js';
+import { oauthRefreshFailureMessage } from '../oauth/refresh-http.js';
 import { reportPricingBoundaryCrossing } from '../pricing-boundary.js';
 import { routeUnavailableMessage } from '../route-unavailable.js';
 import {
@@ -139,8 +140,10 @@ async function resolveModelApiKey(
             { rejectedAccessToken },
           );
     } catch (cause) {
+      // A token-endpoint refusal carries a bounded reason and the command that fixes it.
+      const reason = oauthRefreshFailureMessage(cause);
       throw new Error(
-        `OAuth credential is unavailable for ${model.providerId}`,
+        `OAuth credential is unavailable for ${model.providerId}${reason ? `: ${reason}` : ''}`,
         { cause },
       );
     }
@@ -524,6 +527,7 @@ async function handleAnthropicMessages(
         const message = formatUpstreamError(err);
         const details = sdkUpstreamErrorDetails(err);
         const candidateStatus = details?.statusCode ?? upstreamHttpStatus(err, message);
+        let refreshFailure: string | undefined;
         const replacement = await resolveOAuthRetryReplacement(
           openAiOAuth,
           candidateStatus,
@@ -531,6 +535,7 @@ async function handleAnthropicMessages(
           res.headersSent,
           apiKey,
           rejectedAccessToken => resolveModelApiKey(model, options.apiKey, rejectedAccessToken),
+          error => { refreshFailure = oauthRefreshFailureMessage(error); },
         );
         if (replacement) {
           apiKey = replacement;
@@ -541,12 +546,14 @@ async function handleAnthropicMessages(
         const { statusCode: status, retryAfterSeconds } = auditSdkError(options, body.model, model, err, message);
         const contextLengthExceeded = status === 400
           && isContextLengthExceededError(err, message);
-        const clientMessage = contextLengthExceeded
-          ? anthropicPromptTooLongMessage(
-              body,
-              resolveContextWindow(upstreamModelId(model), model.contextWindow),
-            )
-          : message;
+        const clientMessage = refreshFailure
+          ? `${message} — OAuth credential is unavailable: ${refreshFailure}`
+          : contextLengthExceeded
+            ? anthropicPromptTooLongMessage(
+                body,
+                resolveContextWindow(upstreamModelId(model), model.contextWindow),
+              )
+            : message;
         plog(`sdk error npm=${model.npm} upstream=${upstreamModelId(model)}: ${message}`);
         if (!res.headersSent) {
           if (contextLengthExceeded) {
@@ -690,12 +697,23 @@ async function handleOpenAIChatCompletions(
     return;
   }
 
-  const model = lookupModel(res, options.catalog, body.model);
-  if (!model) return;
-  // Checked on the RESOLVED model — raw, canonical, masked and alias ids alike — and
-  // before any credential is read or upstream contacted.
-  if (isChatGptSiwcRoute(model)) {
+  // Resolved against the catalog without Sign in with ChatGPT models, so an id serves the
+  // model /openai/v1/models advertises for it. An id that only a Sign in with ChatGPT model
+  // answers to (raw, canonical, masked or alias) is refused, before any credential is read
+  // or upstream contacted.
+  const openAiCatalog = options.catalog.openAi ?? options.catalog;
+  const fullMatch = typeof body.model === 'string' && !openAiCatalog.get(body.model)
+    ? options.catalog.get(body.model)
+    : undefined;
+  if (isChatGptSiwcRoute(fullMatch)) {
     plog(`chatgpt model refused on the OpenAI-format endpoint: ${body.model}`);
+    sendJson(res, 403, { error: { message: CHATGPT_SIWC_OPENAI_GATEWAY_REFUSAL, type: 'permission_error' } });
+    return;
+  }
+  const model = lookupModel(res, openAiCatalog, body.model);
+  if (!model) return;
+  // Reached when the catalog has no OpenAI-side view (one built by createModelCatalog).
+  if (isChatGptSiwcRoute(model)) {
     sendJson(res, 403, { error: { message: CHATGPT_SIWC_OPENAI_GATEWAY_REFUSAL, type: 'permission_error' } });
     return;
   }
@@ -845,6 +863,7 @@ async function handleOpenAIChatCompletions(
       const message = formatUpstreamError(err);
       const details = sdkUpstreamErrorDetails(err);
       const candidateStatus = details?.statusCode ?? upstreamHttpStatus(err, message);
+      let refreshFailure: string | undefined;
       const replacement = await resolveOAuthRetryReplacement(
         openAiOAuth,
         candidateStatus,
@@ -852,6 +871,7 @@ async function handleOpenAIChatCompletions(
         res.headersSent,
         apiKey,
         rejectedAccessToken => resolveModelApiKey(model, options.apiKey, rejectedAccessToken),
+        error => { refreshFailure = oauthRefreshFailureMessage(error); },
       );
       if (replacement) {
         apiKey = replacement;
@@ -863,7 +883,9 @@ async function handleOpenAIChatCompletions(
       plog(`sdk error npm=${model.npm} upstream=${upstreamModelId(model)}: ${message}`);
       if (!res.headersSent) {
         if (retryAfterSeconds !== undefined) res.setHeader('retry-after', String(retryAfterSeconds));
-        sendJson(res, status === 500 ? 502 : status, { error: { message } });
+        sendJson(res, status === 500 ? 502 : status, {
+          error: { message: refreshFailure ? `${message} — OAuth credential is unavailable: ${refreshFailure}` : message },
+        });
       } else {
         res.write(`data: ${JSON.stringify({ error: { message, type: 'upstream_error', code: status } })}\n\n`);
         res.end();

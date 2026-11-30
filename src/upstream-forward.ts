@@ -72,11 +72,16 @@ export async function resolveOAuthRetryReplacement(
   headersSent: boolean,
   apiKey: string,
   refreshToken?: (rejectedAccessToken: string) => Promise<string | null>,
+  /** Sees a refresh that threw, so the caller can tell the client why; the retry is still skipped. */
+  onRefreshError?: (error: unknown) => void,
 ): Promise<string | null> {
   if (!enabled || status !== 401 || attempt !== 0 || headersSent || !refreshToken) {
     return null;
   }
-  const replacement = await refreshToken(apiKey).catch(() => null);
+  const replacement = await refreshToken(apiKey).catch(error => {
+    onRefreshError?.(error);
+    return null;
+  });
   return replacement && replacement !== apiKey ? replacement : null;
 }
 

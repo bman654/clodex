@@ -222,6 +222,7 @@ describe('proxy mode (MITM)', () => {
         expect(refused.status).toBe(403);
         expect(refused.body.error).toMatchObject({ type: 'permission_error' });
         expect(refused.body.error.message).toContain('Claude Code only');
+        expect(refused.body.error.message).toContain('ANTHROPIC_CUSTOM_HEADERS');
       }
       expect(servedCount()).toBe(0);
       expect(vi.mocked(createLanguageModel)).not.toHaveBeenCalled();
@@ -330,6 +331,65 @@ describe('the clodex server endpoint gateway', () => {
       expect(openai.body.data.map((entry: { id: string }) => entry.id)).toEqual(['gpt-6-luna']);
       const anthropic = await request(port, 'GET', '/anthropic/v1/models', {});
       expect(anthropic.body.data).toHaveLength(2);
+    });
+  });
+});
+
+describe('a model id both ChatGPT sign-ins serve', () => {
+  // Both providers list gpt-6-sol. The OpenAI-format route can only serve the Codex
+  // sign-in's copy, so the bare id must resolve there rather than to the refused one.
+  function sharedProviders(order: 'chatgpt-first' | 'codex-first') {
+    const records = [record('chatgpt', 'chatgpt', 'gpt-6-sol'), record('openai-oauth', 'openai', 'gpt-6-sol')];
+    return materializeRegistry({ schemaVersion: 1, providers: order === 'chatgpt-first' ? records : records.reverse() }, () => 'tok');
+  }
+
+  async function withSharedGateway(order: 'chatgpt-first' | 'codex-first', run: (port: number) => Promise<void>) {
+    const models = localProvidersToServerModels(sharedProviders(order));
+    const handle = await startServer({
+      host: '127.0.0.1', port: 0, apiKey: 'tok', serverPassword: null,
+      catalog: createGatewayModelCatalog(models, { maskGatewayIds: true }, []),
+      gateway: { maskGatewayIds: true },
+      aliasNames: new Set(),
+    });
+    try {
+      await run(handle.port);
+    } finally {
+      await handle.close();
+    }
+  }
+
+  const builtFor = () => vi.mocked(createLanguageModel).mock.calls
+    .map(([spec]) => (spec as { providerId?: string }).providerId);
+
+  it.each([['chatgpt-first' as const], ['codex-first' as const]])(
+    'serves the bare id from the Codex sign-in on the OpenAI-format route (%s)',
+    async order => {
+      await withSharedGateway(order, async port => {
+        const chat = (model: string) => request(port, 'POST', '/openai/v1/chat/completions', {}, {
+          model, messages: [{ role: 'user', content: 'hi' }],
+        });
+        expect((await chat('gpt-6-sol')).status).toBe(200);
+        expect(builtFor()).toEqual(['openai-oauth']);
+        // The explicit chatgpt id is still refused, and builds nothing.
+        const refused = await chat('clodex:chatgpt:gpt-6-sol');
+        expect(refused.status).toBe(403);
+        expect(refused.body.error.message).toContain('not served on the OpenAI-compatible endpoint');
+        expect(builtFor()).toEqual(['openai-oauth']);
+
+        const listed = await request(port, 'GET', '/openai/v1/models', {});
+        expect(listed.body.data.map((entry: { id: string }) => entry.id)).toEqual(['gpt-6-sol']);
+      });
+    },
+  );
+
+  // The Anthropic side keeps its existing resolution, where the last provider added wins.
+  it.each([
+    ['chatgpt-first' as const, 'openai-oauth'],
+    ['codex-first' as const, 'chatgpt'],
+  ])('leaves bare-id resolution on the Anthropic route unchanged (%s)', async (order, expected) => {
+    await withSharedGateway(order, async port => {
+      expect((await request(port, 'POST', '/anthropic/v1/messages', uaHeaders(CLAUDE_CODE_UA), messages('gpt-6-sol'))).status).toBe(200);
+      expect(builtFor()).toEqual([expected]);
     });
   });
 });

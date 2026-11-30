@@ -32,9 +32,11 @@ export interface RemoveProviderResult {
   credentialCleanupReconciled?: boolean;
   /**
    * Sign in with ChatGPT only: whether OpenAI confirmed revoking every removed sign-in.
-   * `unconfirmed` never blocks the removal; the user can disconnect clodex in ChatGPT.
+   * `none` — the provider held no sign-in to revoke. `unconfirmed` — at least one was not
+   * revoked, including one whose credential could not be read before removal. It never
+   * blocks the removal; the user can disconnect clodex in ChatGPT's settings.
    */
-  remoteSignOut?: 'confirmed' | 'unconfirmed';
+  remoteSignOut?: 'confirmed' | 'unconfirmed' | 'none';
   error?: string;
 }
 
@@ -127,7 +129,9 @@ interface SiwcSignOut {
  * so revoking the replaced token could sign out the sign-in that just replaced it. Whether
  * OpenAI does that is unmeasured; until it is, a replaced token is left to expire.
  */
-async function captureSiwcSignOuts(id: string): Promise<SiwcSignOut[] | undefined> {
+async function captureSiwcSignOuts(
+  id: string,
+): Promise<{ signOuts: SiwcSignOut[]; incomplete: boolean } | undefined> {
   const provider = loadRegistry().providers.find(candidate => candidate.id === id);
   if (!provider || !isChatGptSiwcProvider(provider)) return undefined;
   const refs = new Set<string>([
@@ -136,35 +140,57 @@ async function captureSiwcSignOuts(id: string): Promise<SiwcSignOut[] | undefine
     ...Object.values(provider.authAccounts ?? {}).map(slot => slot.authRef),
   ]);
   const signOuts = new Map<string, SiwcSignOut>();
+  // A reference that cannot be turned into a revocation — unreadable, missing, or with
+  // no issued client id — may still hold a live grant, so the sign-out cannot be
+  // reported as confirmed. Only a credential that holds no refresh token at all has
+  // nothing to revoke.
+  let incomplete = false;
   for (const authRef of refs) {
     try {
       const stored = await readStoredProviderOAuthCredential(authRef);
-      const clientId = stored ? siwcClientIdFromCredential(stored) : undefined;
-      if (stored?.refresh && clientId) {
-        signOuts.set(stored.refresh, { refreshToken: stored.refresh, clientId });
+      if (!stored) {
+        incomplete = true;
+        continue;
       }
+      if (!stored.refresh) continue;
+      const clientId = siwcClientIdFromCredential(stored);
+      if (!clientId) {
+        incomplete = true;
+        continue;
+      }
+      signOuts.set(stored.refresh, { refreshToken: stored.refresh, clientId });
     } catch {
-      // Unreadable: reported as an unconfirmed sign-out below.
+      incomplete = true;
     }
   }
-  return [...signOuts.values()];
+  return { signOuts: [...signOuts.values()], incomplete };
 }
 
 export async function removeProviderFromRegistry(
   id: string,
-  opts?: { deleteCredential?: boolean },
+  opts?: {
+    deleteCredential?: boolean;
+    /** Called once before the (up to a minute) remote sign-out starts, so it is not silent. */
+    onSigningOut?: () => void;
+  },
 ): Promise<RemoveProviderResult> {
-  return withProviderMutationLock(id, async () => {
-    const signOuts = opts?.deleteCredential === false ? undefined : await captureSiwcSignOuts(id);
-    const result = await removeProviderWithinLifecycle(id, opts);
-    if (result.removed && signOuts !== undefined) {
-      // Best effort, after the removal is committed: a failure here never undoes it.
-      const revoked = await Promise.all(signOuts.map(signOut =>
-        revokeSiwcRefreshToken(signOut.refreshToken, signOut.clientId)));
-      result.remoteSignOut = revoked.length > 0 && revoked.every(Boolean) ? 'confirmed' : 'unconfirmed';
-    }
-    return result;
+  const { result, capture } = await withProviderMutationLock(id, async () => {
+    const capture = opts?.deleteCredential === false ? undefined : await captureSiwcSignOuts(id);
+    return { result: await removeProviderWithinLifecycle(id, opts), capture };
   });
+  // After the removal is committed and the provider lock released: the network round
+  // trips must not hold other commands up, and a failure here never undoes the removal.
+  if (result.removed && capture !== undefined) {
+    if (capture.signOuts.length === 0 && !capture.incomplete) {
+      result.remoteSignOut = 'none';
+    } else {
+      if (capture.signOuts.length > 0) opts?.onSigningOut?.();
+      const revoked = await Promise.all(capture.signOuts.map(signOut =>
+        revokeSiwcRefreshToken(signOut.refreshToken, signOut.clientId)));
+      result.remoteSignOut = !capture.incomplete && revoked.every(Boolean) ? 'confirmed' : 'unconfirmed';
+    }
+  }
+  return result;
 }
 
 /**

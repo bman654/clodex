@@ -59,6 +59,7 @@ import {
 } from './favorites-picker.js';
 import { favoriteProviderDisplayName } from './favorite-provider-display.js';
 import { runProvidersCommand, providersHelpText } from './providers-command.js';
+import { providerAuthHelpText } from './registry/provider-auth.js';
 import { emitParentNotice } from './parent-notice.js';
 import {
   getInferenceSessionLogPath,
@@ -1848,7 +1849,8 @@ export async function main(args: string[] = process.argv.slice(2)): Promise<numb
       return 0;
     }
     if (parsed.showHelp) {
-      printHelp(providersHelpText());
+      // `providers auth --help` documents the sign-in flags, which the overview does not.
+      printHelp(parsed.claudeArgs[0] === 'auth' ? providerAuthHelpText() : providersHelpText());
       return 0;
     }
     if (parsed.trace) {

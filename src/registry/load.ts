@@ -7,7 +7,7 @@ import {
 } from '../env.js';
 import type { CompatibilityAgent } from '../model-compatibility.js';
 import type { LocalProvider } from '../types.js';
-import { applySelectedOAuthAccount, isAnonymousProvider, materializeRegistry } from './materialize.js';
+import { applySelectedOAuthAccounts, isAnonymousProvider, materializeRegistry } from './materialize.js';
 import { loadRegistry } from './io.js';
 
 export type LoadedRegistryProviders = LocalProvider[] & {
@@ -20,17 +20,16 @@ export async function loadRegistryProviders(
   opts?: { agent?: CompatibilityAgent; warn?: (msg: string) => void },
 ): Promise<LoadedRegistryProviders> {
   const registry = loadRegistry(undefined, diag);
-  const providers = registry.providers.map(provider => applySelectedOAuthAccount(
-    provider,
-    undefined,
-    opts?.warn,
-  ));
+  const selection = applySelectedOAuthAccounts(registry.providers, undefined, opts?.warn);
+  const providers = selection.providers;
   const selectedRegistry = { ...registry, providers };
   const keys = new Map<string, string>();
   const oauthAccountIds = new Map<string, string>();
   const oauthProviderData = new Map<string, Record<string, unknown>>();
-  const blockedProviders = new Map<string, string>();
+  const blockedProviders = new Map<string, string>(selection.excluded);
   await Promise.all(providers.map(async provider => {
+    // Left out of this launch by the account selection: never read its credential.
+    if (selection.excluded.has(provider.id)) return;
     if (
       isAnonymousProvider(provider)
       || provider.authType === 'none'
@@ -87,7 +86,7 @@ export function loadRegistryProvidersSync(
   const registry = loadRegistry();
   const selectedRegistry = {
     ...registry,
-    providers: registry.providers.map(provider => applySelectedOAuthAccount(provider)),
+    providers: applySelectedOAuthAccounts(registry.providers).providers,
   };
   return materializeRegistry(
     selectedRegistry,

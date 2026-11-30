@@ -288,6 +288,17 @@ describe('providers auth command', () => {
     logSuccessMock.mockReset();
   });
 
+  it('passes --new-registration through to Sign in with ChatGPT, and only when given', async () => {
+    authenticateProviderMock.mockResolvedValue({ registryProvider: { name: 'ChatGPT' }, credentialCleanupPending: false });
+    expect(parseProvidersArgs(['auth', 'chatgpt', '--account', 'work', '--new-registration'])).toMatchObject({
+      subcommand: 'auth', removeId: 'chatgpt', authAccount: 'work', newRegistration: true,
+    });
+    await expect(runProvidersCommand(['auth', 'chatgpt', '--new-registration'])).resolves.toBe(0);
+    expect(authenticateProviderMock).toHaveBeenLastCalledWith('chatgpt', expect.objectContaining({ newRegistration: true }));
+    await runProvidersCommand(['auth', 'chatgpt']);
+    expect(authenticateProviderMock.mock.lastCall![1]).not.toHaveProperty('newRegistration');
+  });
+
   it('does not report success when credential persistence rejects authentication', async () => {
     authenticateProviderMock.mockRejectedValueOnce(
       new Error('Could not save OAuth tokens to the credential store: credential write failed'),

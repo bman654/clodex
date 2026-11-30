@@ -67,7 +67,31 @@ const TERMINAL_REFRESH_ERRORS = new Set([
   'refresh_token_reused',
 ]);
 
-export const SIWC_REAUTH_HINT = 'run clodex providers auth chatgpt';
+/** The re-sign-in command for one slot (`account` undefined = the provider default). */
+export function siwcReauthHint(account?: string): string {
+  return `run clodex providers auth chatgpt${account ? ` --account ${account}` : ''}`;
+}
+
+/**
+ * What to do when re-authorizing a slot's saved registration fails: register that slot
+ * anew. Re-authorization can fail because clodex was disconnected in ChatGPT's settings
+ * or because the browser is signed in to another ChatGPT account.
+ */
+export function siwcNewRegistrationHint(account?: string): string {
+  return ' If clodex was disconnected in ChatGPT\'s settings, or this sign-in is for a different '
+    + `ChatGPT account, register it anew: ${siwcReauthHint(account)} --new-registration. clodex may `
+    + 'then appear twice in ChatGPT\'s settings; you can remove the old entry there.';
+}
+
+/**
+ * How to sign in from a remote shell: the redirect goes to 127.0.0.1 on the machine the
+ * browser runs on, so the callback port must be forwarded to this one.
+ */
+export function siwcRemoteSignInHint(port: number | string = 1455): string {
+  return `The browser must run on this machine (ChatGPT redirects to 127.0.0.1:${port}). Over SSH, `
+    + `forward that port first — ssh -L ${port}:127.0.0.1:${port} <host> — then open the URL in your `
+    + 'local browser.';
+}
 
 export function siwcHostIdPath(): string {
   return join(getAppHome(), HOST_ID_FILE);
@@ -170,10 +194,7 @@ export function resolveCallbackClientId(
     return callbackClientId;
   }
   if (callbackClientId !== undefined && callbackClientId !== savedClientId) {
-    throw new Error(
-      'ChatGPT sign-in returned a different app registration than the one being re-authorized — '
-      + 'try again, or remove the provider and sign in fresh.',
-    );
+    throw new Error('ChatGPT sign-in returned a different app registration than the one being re-authorized.');
   }
   return savedClientId;
 }
@@ -222,6 +243,7 @@ export async function exchangeSiwcAuthorizationCode(
       errorPrefix: 'ChatGPT token exchange failed',
       includeStatus: true,
       includeOAuthErrorCode: true,
+      refuseRedirects: true,
     },
   );
 }
@@ -233,6 +255,8 @@ export async function exchangeSiwcAuthorizationCode(
 export async function refreshSiwcAccessToken(
   refreshToken: string,
   clientId: string,
+  /** Named slot being refreshed, so the re-sign-in hint names it. */
+  account?: string,
 ): Promise<OAuthTokenResponse> {
   try {
     return await postOAuthRefresh(
@@ -248,6 +272,7 @@ export async function refreshSiwcAccessToken(
         errorPrefix: 'ChatGPT token refresh failed',
         includeStatus: true,
         includeOAuthErrorCode: true,
+        refuseRedirects: true,
       },
     );
   } catch (error) {
@@ -255,7 +280,7 @@ export async function refreshSiwcAccessToken(
     const code = error.oauthError;
     if (code && TERMINAL_REFRESH_ERRORS.has(code)) {
       throw new OAuthEndpointError(
-        `ChatGPT sign-in has expired or was revoked (${code}) — ${SIWC_REAUTH_HINT}`,
+        `ChatGPT sign-in has expired or was revoked (${code}) — ${siwcReauthHint(account)}`,
         error.status,
         code,
       );
@@ -263,7 +288,7 @@ export async function refreshSiwcAccessToken(
     if (code === 'invalid_client') {
       throw new OAuthEndpointError(
         'ChatGPT no longer recognizes clodex\'s app registration (invalid_client) — '
-        + `${SIWC_REAUTH_HINT}, or remove the provider and sign in fresh if that fails`,
+        + `${siwcReauthHint(account)} --new-registration`,
         error.status,
         code,
       );
@@ -315,6 +340,8 @@ async function startSiwcCallbackServer(
       // OpenAI accepts only 127.0.0.1 here, never `localhost`.
       redirectHost: '127.0.0.1',
       expectedState,
+      // The exchange and the plan-scope check still run after the browser gets its page.
+      successPage: 'received',
     });
   } catch (error) {
     throw new Error(
@@ -333,6 +360,8 @@ export async function runSiwcBrowserFlow(
   opts: {
     /** The slot's saved issued client id, to re-authorize instead of registering again. */
     savedClientId?: string;
+    /** Named slot being signed in, for the hints a failed re-authorization prints. */
+    account?: string;
     ports?: readonly number[];
     timeoutMs?: number;
   } = {},
@@ -353,25 +382,45 @@ export async function runSiwcBrowserFlow(
         clientId: opts.savedClientId,
       }),
     });
-    const params = await server.waitForCallback(opts.timeoutMs);
+    // Only a RE-authorization can fail because the saved registration is unusable.
+    const reauthHint = opts.savedClientId === undefined ? '' : siwcNewRegistrationHint(opts.account);
+    let params;
+    try {
+      params = await server.waitForCallback(opts.timeoutMs);
+    } catch (error) {
+      // An authorization server shows its own error page for a client it no longer knows
+      // and never redirects back, so a re-authorization can only end in this timeout.
+      if (reauthHint && error instanceof Error && error.message.startsWith('OAuth timeout')) {
+        throw new Error(`${error.message}.${reauthHint}`, { cause: error });
+      }
+      throw error;
+    }
     if (params.error === 'access_denied') {
-      throw new Error('ChatGPT sign-in was cancelled in the browser (access denied). Nothing was saved.');
+      throw new Error(`ChatGPT sign-in was cancelled in the browser (access denied). Nothing was saved.${reauthHint}`);
     }
     if (params.error) {
       // The callback query is browser-supplied text; strip control characters before printing.
-      throw new Error(`ChatGPT sign-in failed: ${printableServerText(params.error).slice(0, 200)}${opts.savedClientId === undefined ? '' : (
-        ' — if clodex was disconnected in ChatGPT\'s settings, its saved registration no longer works: '
-        + 'remove the provider (clodex providers remove chatgpt) and sign in again'
-      )}`);
+      throw new Error(`ChatGPT sign-in failed: ${printableServerText(params.error).slice(0, 200)}.${reauthHint}`);
     }
     if (!params.code) throw new Error('ChatGPT sign-in returned no authorization code');
     // Backstop only: the listener already refuses a callback carrying another state.
     if (params.state !== state) {
       throw new Error('ChatGPT sign-in returned a mismatched state — try again');
     }
-    const clientId = resolveCallbackClientId(params.clientId, opts.savedClientId);
+    let clientId: string;
+    try {
+      clientId = resolveCallbackClientId(params.clientId, opts.savedClientId);
+    } catch (error) {
+      throw new Error(`${(error as Error).message}${reauthHint}`, { cause: error });
+    }
     const tokens = await exchangeSiwcAuthorizationCode(params.code, server.redirectUri, verifier, clientId);
-    assertSiwcPlanScope(tokens, params.scope);
+    try {
+      assertSiwcPlanScope(tokens, params.scope);
+    } catch (error) {
+      // Nothing is saved, so do not leave the grant live behind the user's back.
+      if (tokens.refresh_token) await revokeSiwcRefreshToken(tokens.refresh_token, clientId);
+      throw error;
+    }
     return { tokens, clientId };
   } finally {
     server.close();
@@ -414,6 +463,8 @@ export async function revokeSiwcRefreshToken(refreshToken: string, clientId: str
     return await withOAuthRequestTimeout(async signal => {
       const response = await fetch(endpoint, {
         method: 'POST',
+        // A redirect would re-send the refresh token to wherever it points.
+        redirect: 'error',
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded',
           Accept: 'application/json',

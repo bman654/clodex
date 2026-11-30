@@ -62,3 +62,28 @@ describe('refresh of a stored Sign in with ChatGPT credential', () => {
     expect(vi.mocked(global.fetch).mock.calls[0]![0]).toBe('https://auth.openai.com/oauth/token');
   });
 });
+
+// A helper id of its own: the earlier refreshes left these accounts' tokens cached.
+const FRESH_HELPER = 'd'.repeat(64);
+
+describe('a refused refresh names the sign-in to repeat', () => {
+  it.each([
+    ['the default sign-in', 'oauth:provider:chatgpt', 'run clodex providers auth chatgpt'],
+    ['a named slot', 'oauth:provider:chatgpt:account:work', 'run clodex providers auth chatgpt --account work'],
+  ])('points %s at its own sign-in command', async (_label, account, hint) => {
+    store.set(account, stale({ clientId: 'oaiapp_slot' }));
+    vi.mocked(global.fetch).mockResolvedValueOnce(new Response(JSON.stringify({ error: 'invalid_grant' }), { status: 400 }));
+    const error = await resolveProviderCredential('chatgpt', `helper:v1:${FRESH_HELPER}:${account}`).catch(err => err as Error);
+    expect(error.message).toMatch(new RegExp(`${hint.replace(/[-]/g, '\\$&')}$`));
+    // A refresh refusal is fixed by signing in again, not by registering anew.
+    expect(error.message).not.toContain('--new-registration');
+  });
+
+  it('names the slot when its credential has no issued client id to refresh as', async () => {
+    const account = 'oauth:provider:chatgpt:account:work';
+    store.set(account, stale());
+    const error = await resolveProviderCredential('chatgpt', `helper:v1:${FRESH_HELPER}:${account}`).catch(err => err as Error);
+    expect(error.message).toContain('run clodex providers auth chatgpt --account work');
+    expect(global.fetch).not.toHaveBeenCalled();
+  });
+});

@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import http from 'node:http';
 import net from 'node:net';
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   assertSiwcPlanScope,
@@ -203,7 +203,8 @@ describe('runSiwcBrowserFlow', () => {
       void hitCallback(url, state => `error=${encodeURIComponent('invalid_client\n\u001b[31mspoof')}&state=${encodeURIComponent(state)}`);
     }, { savedClientId: ISSUED, ports: [0], timeoutMs: 2_000 }).catch(err => err as Error);
     expect(error.message).toContain('ChatGPT sign-in failed: invalid_client');
-    expect(error.message).toContain('clodex providers remove chatgpt');
+    expect(error.message).toContain('clodex providers auth chatgpt --new-registration');
+    expect(error.message).toContain('appear twice');
     expect(error.message).not.toMatch(/[\u0000-\u001f]/);
     expect(global.fetch).not.toHaveBeenCalled();
   });
@@ -392,6 +393,244 @@ describe('revocation', () => {
     // Nothing is ever sent to a host other than auth.openai.com.
     for (const [url] of vi.mocked(global.fetch).mock.calls) {
       expect(new URL(String(url)).host).toBe('auth.openai.com');
+    }
+  });
+});
+
+// ── Review round 2 ──────────────────────────────────────────────────────────
+
+/** Like hitCallback, but returns the page body too. */
+function hitCallbackPage(authorizeUrl: string, query: (state: string) => string): Promise<{ status: number; body: string }> {
+  const authorize = new URL(authorizeUrl);
+  const redirect = new URL(authorize.searchParams.get('redirect_uri')!);
+  const state = authorize.searchParams.get('state')!;
+  return new Promise((resolve, reject) => {
+    const request = http.get(`${redirect.origin}${redirect.pathname}?${query(state)}`, response => {
+      let body = '';
+      response.on('data', chunk => { body += chunk; });
+      response.once('end', () => resolve({ status: response.statusCode ?? 0, body }));
+    });
+    request.once('error', reject);
+  });
+}
+
+function rawRequest(port: number, requestLine: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const socket = net.connect(port, '127.0.0.1', () => socket.write(`${requestLine}\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n`));
+    let text = '';
+    socket.on('data', chunk => { text += chunk; });
+    socket.on('end', () => resolve(text));
+    socket.on('error', reject);
+  });
+}
+
+const tokenOk = () => jsonResponse({
+  access_token: jwt({ client_id: ISSUED, scope: PLAN_SCOPE }), refresh_token: 'refresh-1', expires_in: 3600, scope: PLAN_SCOPE,
+});
+
+describe('sign-in security guards', () => {
+  it('answers a callback with the wrong state 400 and keeps waiting without exchanging', async () => {
+    vi.mocked(global.fetch).mockResolvedValueOnce(tokenOk());
+    let wrong = 0;
+    await runSiwcBrowserFlow(({ url }) => {
+      void (async () => {
+        wrong = (await hitCallbackPage(url, () => `code=evil&state=not-the-state&client_id=${ISSUED}`)).status;
+        expect(global.fetch).not.toHaveBeenCalled();
+        await hitCallbackPage(url, state => `code=good&state=${encodeURIComponent(state)}&client_id=${ISSUED}`);
+      })();
+    }, { ports: [0], timeoutMs: 2_000 });
+    expect(wrong).toBe(400);
+    expect(vi.mocked(global.fetch)).toHaveBeenCalledOnce();
+    expect(formBody(vi.mocked(global.fetch).mock.calls[0]).get('code')).toBe('good');
+  });
+
+  it('never echoes a failed exchange body', async () => {
+    vi.mocked(global.fetch).mockResolvedValueOnce(jsonResponse({ error: 'invalid_grant', error_description: 'MARKER-secret r1' }, 400));
+    const error = await runSiwcBrowserFlow(({ url }) => {
+      void hitCallback(url, state => `code=c&state=${encodeURIComponent(state)}&client_id=${ISSUED}`);
+    }, { ports: [0], timeoutMs: 2_000 }).catch(err => err as Error);
+    expect(error.message).toBe('ChatGPT token exchange failed (400): invalid_grant');
+    expect(error.message).not.toContain('MARKER');
+  });
+
+  it.each([
+    ['control characters', 'invalid_grant\u001b[31m'],
+    ['more than 64 characters', 'x'.repeat(65)],
+    ['spaces', 'invalid grant'],
+  ])('does not print an error code with %s', async (_label, code) => {
+    vi.mocked(global.fetch).mockResolvedValueOnce(jsonResponse({ error: code }, 400));
+    const error = await refreshSiwcAccessToken('r1', ISSUED).catch(err => err as Error);
+    expect(error.message).toBe('ChatGPT token refresh failed (400)');
+  });
+
+  it.each([
+    ['RFC 6749 flat', { error: 'refresh_token_reused' }],
+    ['OpenAI API envelope', { error: { message: 'gone', type: 'invalid_request_error', param: null, code: 'refresh_token_reused' } }],
+    ['top-level code', { code: 'refresh_token_reused', message: 'gone' }],
+  ])('reads the terminal error code from the %s shape', async (_label, body) => {
+    vi.mocked(global.fetch).mockResolvedValueOnce(jsonResponse(body, 401));
+    await expect(refreshSiwcAccessToken('r1', ISSUED)).rejects.toThrow(
+      'ChatGPT sign-in has expired or was revoked (refresh_token_reused) — run clodex providers auth chatgpt',
+    );
+  });
+
+  it('names the slot in the terminal re-sign-in hint', async () => {
+    vi.mocked(global.fetch).mockResolvedValueOnce(jsonResponse({ error: 'invalid_grant' }, 400));
+    await expect(refreshSiwcAccessToken('r1', ISSUED, 'work')).rejects.toThrow(
+      '(invalid_grant) — run clodex providers auth chatgpt --account work',
+    );
+  });
+
+  it('sends a fresh nonce on every sign-in', async () => {
+    const nonces: string[] = [];
+    for (let i = 0; i < 2; i += 1) {
+      vi.mocked(global.fetch).mockResolvedValueOnce(tokenOk());
+      await runSiwcBrowserFlow(({ url }) => {
+        nonces.push(new URL(url).searchParams.get('nonce')!);
+        void hitCallback(url, state => `code=c&state=${encodeURIComponent(state)}&client_id=${ISSUED}`);
+      }, { ports: [0], timeoutMs: 2_000 });
+    }
+    expect(nonces[0]).toMatch(/^[A-Za-z0-9_-]{20,}$/);
+    expect(nonces[1]).not.toBe(nonces[0]);
+  });
+
+  // Bound to loopback, not a wildcard: a host on the network must not reach the listener.
+  const external = Object.values(networkInterfaces()).flat()
+    .find(address => address && address.family === 'IPv4' && !address.internal)?.address;
+  it.skipIf(!external)('refuses a connection on a non-loopback address of this host', async () => {
+    vi.mocked(global.fetch).mockResolvedValueOnce(tokenOk());
+    let outcome = '';
+    await runSiwcBrowserFlow(({ url }) => {
+      const port = Number(new URL(new URL(url).searchParams.get('redirect_uri')!).port);
+      void (async () => {
+        outcome = await new Promise<string>(resolve => {
+          const socket = net.connect(port, external!);
+          // macOS drops (rather than refuses) a SYN to a loopback-only port on its own address.
+          const timer = setTimeout(() => { socket.destroy(); resolve('no answer'); }, 500);
+          socket.once('connect', () => { clearTimeout(timer); socket.destroy(); resolve('connected'); });
+          socket.once('error', error => { clearTimeout(timer); resolve((error as NodeJS.ErrnoException).code ?? 'error'); });
+        });
+        await hitCallback(url, state => `code=c&state=${encodeURIComponent(state)}&client_id=${ISSUED}`);
+      })();
+    }, { ports: [0], timeoutMs: 2_000 });
+    expect(outcome).not.toBe('');
+    expect(outcome).not.toBe('connected');
+  });
+
+  it('answers a request target the URL parser rejects with 400 instead of crashing', async () => {
+    vi.mocked(global.fetch).mockResolvedValueOnce(tokenOk());
+    let reply = '';
+    await runSiwcBrowserFlow(({ url }) => {
+      const port = Number(new URL(new URL(url).searchParams.get('redirect_uri')!).port);
+      void (async () => {
+        reply = await rawRequest(port, 'GET // HTTP/1.1');
+        await hitCallback(url, state => `code=c&state=${encodeURIComponent(state)}&client_id=${ISSUED}`);
+      })();
+    }, { ports: [0], timeoutMs: 2_000 });
+    expect(reply).toMatch(/^HTTP\/1\.1 400/);
+  });
+
+  it.each([
+    ['the code exchange', async () => {
+      vi.mocked(global.fetch).mockResolvedValueOnce(tokenOk());
+      await runSiwcBrowserFlow(({ url }) => {
+        void hitCallback(url, state => `code=c&state=${encodeURIComponent(state)}&client_id=${ISSUED}`);
+      }, { ports: [0], timeoutMs: 2_000 });
+    }],
+    ['a refresh', async () => {
+      vi.mocked(global.fetch).mockResolvedValueOnce(jsonResponse({ access_token: 'a', expires_in: 3600 }));
+      await refreshSiwcAccessToken('r1', ISSUED);
+    }],
+    ['a revocation', async () => {
+      vi.mocked(global.fetch)
+        .mockResolvedValueOnce(jsonResponse({ revocation_endpoint: 'https://auth.openai.com/oauth/revoke' }))
+        .mockResolvedValueOnce(new Response(null, { status: 200 }));
+      await revokeSiwcRefreshToken('r1', ISSUED);
+    }],
+  ])('refuses to follow a redirect on %s, which would re-send the form', async (_label, run) => {
+    await run();
+    const post = vi.mocked(global.fetch).mock.calls.find(([, init]) => (init as RequestInit | undefined)?.method === 'POST');
+    expect((post![1] as RequestInit).redirect).toBe('error');
+  });
+
+  it('revokes the just-issued grant when the plan scope is missing', async () => {
+    vi.mocked(global.fetch)
+      .mockResolvedValueOnce(jsonResponse({ access_token: 'opaque', refresh_token: 'refresh-no-plan', expires_in: 3600, scope: 'openid' }))
+      .mockResolvedValueOnce(jsonResponse({ revocation_endpoint: 'https://auth.openai.com/oauth/revoke' }))
+      .mockResolvedValueOnce(new Response(null, { status: 200 }));
+    await expect(runSiwcBrowserFlow(({ url }) => {
+      void hitCallback(url, state => `code=c&state=${encodeURIComponent(state)}&client_id=${ISSUED}`);
+    }, { ports: [0], timeoutMs: 2_000 })).rejects.toThrow('scope is missing');
+    expect(vi.mocked(global.fetch).mock.calls[2]![0]).toBe('https://auth.openai.com/oauth/revoke');
+    expect(Object.fromEntries(formBody(vi.mocked(global.fetch).mock.calls[2]))).toMatchObject({
+      token: 'refresh-no-plan', client_id: ISSUED,
+    });
+  });
+});
+
+describe('browser page and re-authorization failures', () => {
+  it('shows a neutral page, not a success claim, before the exchange and scope check have run', async () => {
+    vi.mocked(global.fetch).mockResolvedValueOnce(tokenOk());
+    let page = '';
+    await runSiwcBrowserFlow(({ url }) => {
+      void hitCallbackPage(url, state => `code=c&state=${encodeURIComponent(state)}&client_id=${ISSUED}`)
+        .then(reply => { page = reply.body; });
+    }, { ports: [0], timeoutMs: 2_000 });
+    await vi.waitFor(() => expect(page).not.toBe(''));
+    expect(page).toContain('Sign-in received');
+    expect(page).not.toContain('Authentication successful');
+  });
+
+  it.each([
+    ['a different client id', (s: string) => `code=c&state=${s}&client_id=oaiapp_other`],
+    ['an error redirect', (s: string) => `error=invalid_client&state=${s}`],
+    ['access denied', (s: string) => `error=access_denied&state=${s}`],
+  ])('points a failed re-authorization (%s) at --new-registration for that slot', async (_label, query) => {
+    const error = await runSiwcBrowserFlow(({ url }) => {
+      void hitCallback(url, state => query(encodeURIComponent(state)));
+    }, { savedClientId: ISSUED, account: 'work', ports: [0], timeoutMs: 2_000 }).catch(err => err as Error);
+    expect(error.message).toContain('clodex providers auth chatgpt --account work --new-registration');
+    expect(error.message).toContain('appear twice');
+  });
+
+  it('points a re-authorization that never returns at --new-registration, and a registration not', async () => {
+    const reauth = await runSiwcBrowserFlow(() => {}, { savedClientId: ISSUED, ports: [0], timeoutMs: 50 })
+      .catch(err => err as Error);
+    expect(reauth.message).toMatch(/^OAuth timeout/);
+    expect(reauth.message).toContain('clodex providers auth chatgpt --new-registration');
+    const registration = await runSiwcBrowserFlow(() => {}, { ports: [0], timeoutMs: 50 }).catch(err => err as Error);
+    expect(registration.message).toMatch(/^OAuth timeout/);
+    expect(registration.message).not.toContain('--new-registration');
+  });
+
+  it('does not point a registration at --new-registration', async () => {
+    const error = await runSiwcBrowserFlow(({ url }) => {
+      void hitCallback(url, state => `error=access_denied&state=${encodeURIComponent(state)}`);
+    }, { ports: [0], timeoutMs: 2_000 }).catch(err => err as Error);
+    expect(error.message).not.toContain('--new-registration');
+  });
+});
+
+describe('production callback ports', () => {
+  // No `ports` option: this exercises the shipped default, which must fall back to an
+  // ephemeral port when 1455 is taken (by another sign-in, or `codex login`).
+  it('falls back from a busy 1455 with the default port list', async () => {
+    const blocker = net.createServer();
+    await new Promise<void>(resolve => {
+      blocker.once('error', () => resolve()); // already held by something else: still busy
+      blocker.listen(1455, '127.0.0.1', () => resolve());
+    });
+    try {
+      vi.mocked(global.fetch).mockResolvedValueOnce(tokenOk());
+      let port = 0;
+      await runSiwcBrowserFlow(({ url }) => {
+        port = Number(new URL(new URL(url).searchParams.get('redirect_uri')!).port);
+        void hitCallback(url, state => `code=c&state=${encodeURIComponent(state)}&client_id=${ISSUED}`);
+      }, { timeoutMs: 2_000 });
+      expect(port).toBeGreaterThan(0);
+      expect(port).not.toBe(1455);
+    } finally {
+      blocker.close();
     }
   });
 });

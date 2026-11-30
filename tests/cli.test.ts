@@ -484,6 +484,17 @@ describe('main dispatch', () => {
     );
   });
 
+  it('prints the sign-in help for providers auth --help, not the providers overview', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    expect(await main(['providers', 'auth', '--help'])).toBe(0);
+    const printed = log.mock.calls.map(call => String(call[0])).join('\n');
+    expect(printed).toContain('--new-registration');
+    expect(printed).toContain('ssh -L 1455:127.0.0.1:1455 <host>');
+    log.mockClear();
+    expect(await main(['providers', '--help'])).toBe(0);
+    expect(log.mock.calls.map(call => String(call[0])).join('\n')).not.toContain('--new-registration');
+  });
+
   it('prints patch help', async () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
     const code = await main(['patch', '--help']);

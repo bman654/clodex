@@ -5,6 +5,12 @@ import { resolveProviderCredential } from '../src/env.js';
 import { singleModelSdkRoute } from '../src/catalog.js';
 import { startProxyCatalog } from '../src/proxy.js';
 import { frameStatusCode, sdkUpstreamErrorDetails } from '../src/upstream-error.js';
+import { APICallError } from 'ai';
+import { generateAnthropicResponse } from '../src/sdk-adapter.js';
+import { OAuthEndpointError } from '../src/oauth/refresh-http.js';
+import { startServer } from '../src/server/router.js';
+import { createGatewayModelCatalog } from '../src/server/models.js';
+import { localProvidersToServerModels } from '../src/provider-catalog.js';
 import type { LocalProvider, LocalProviderModel } from '../src/types.js';
 
 vi.mock('../src/provider-factory.js', async original => ({
@@ -117,5 +123,88 @@ describe('Sign in with ChatGPT error statuses', () => {
     expect(frameStatusCode('server_error', 'server_error')).toBe(500);
     // Exact codes only: a code that merely contains a listed one is not reclassified.
     expect(frameStatusCode('x_subscription_sharing_user_not_eligible', 'x_subscription_sharing_user_not_eligible')).toBe(500);
+  });
+});
+
+describe('a refused token refresh tells the client why', () => {
+  const REASON = 'ChatGPT sign-in has expired or was revoked (invalid_grant) — run clodex providers auth chatgpt';
+  const refusal = () => new OAuthEndpointError(REASON, 400, 'invalid_grant');
+  const unauthorized = () => new APICallError({
+    message: 'Unauthorized', url: 'https://api.openai.com/v1/responses', requestBodyValues: {},
+    statusCode: 401, responseBody: JSON.stringify({ error: { message: 'Unauthorized' } }),
+  });
+
+  function send(port: number, path: string, headers: Record<string, string>): Promise<{ status: number; message: string }> {
+    return new Promise((resolve, reject) => {
+      const body = JSON.stringify({ model: 'gpt-6-sol', max_tokens: 8, stream: false, messages: [{ role: 'user', content: 'hi' }] });
+      const req = http.request({
+        hostname: '127.0.0.1', port, path, method: 'POST',
+        headers: {
+          'content-type': 'application/json', 'content-length': Buffer.byteLength(body),
+          'user-agent': 'claude-cli/2.1.325 (external, cli)', ...headers,
+        },
+      }, res => {
+        let text = '';
+        res.on('data', chunk => { text += chunk; });
+        res.on('end', () => resolve({ status: res.statusCode!, message: JSON.parse(text).error?.message ?? '' }));
+      });
+      req.on('error', reject);
+      req.end(body);
+    });
+  }
+
+  async function viaLaunchGateway(): Promise<{ status: number; message: string }> {
+    const route = singleModelSdkRoute(provider({}), model, 'launch-token');
+    const handle = await startProxyCatalog([route], route.aliasId);
+    try {
+      return await send(handle.port, '/v1/messages', { 'x-api-key': handle.token });
+    } finally {
+      handle.close();
+    }
+  }
+
+  async function viaServerGateway(): Promise<{ status: number; message: string }> {
+    const handle = await startServer({
+      host: '127.0.0.1', port: 0, apiKey: 'tok', serverPassword: null,
+      catalog: createGatewayModelCatalog(localProvidersToServerModels([provider({})]), {}, []),
+    });
+    try {
+      return await send(handle.port, '/anthropic/v1/messages', {});
+    } finally {
+      await handle.close();
+    }
+  }
+
+  it.each([['the per-launch gateway', viaLaunchGateway], ['the clodex server', viaServerGateway]])(
+    'puts the reason in the 401 when the pre-dispatch refresh is refused (%s)',
+    async (_label, run) => {
+      vi.mocked(resolveProviderCredential).mockRejectedValueOnce(refusal());
+      const reply = await run();
+      expect(reply.status).toBe(401);
+      expect(reply.message).toContain(REASON);
+      expect(generateAnthropicResponse).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([['the per-launch gateway', viaLaunchGateway], ['the clodex server', viaServerGateway]])(
+    'puts the reason in the error when the refresh after an upstream 401 is refused (%s)',
+    async (_label, run) => {
+      vi.mocked(resolveProviderCredential)
+        .mockResolvedValueOnce('fresh-token')
+        .mockRejectedValueOnce(refusal());
+      vi.mocked(generateAnthropicResponse).mockRejectedValueOnce(unauthorized());
+      const reply = await run();
+      expect(reply.status).toBe(401);
+      expect(reply.message).toContain('OAuth credential is unavailable');
+      expect(reply.message).toContain(REASON);
+      expect(resolveProviderCredential).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it('keeps an unexplained refresh failure generic, with no internal detail', async () => {
+    vi.mocked(resolveProviderCredential).mockRejectedValueOnce(new Error('keychain locked: /secret/path'));
+    const reply = await viaLaunchGateway();
+    expect(reply.status).toBe(401);
+    expect(reply.message).toBe('OAuth credential is unavailable');
   });
 });

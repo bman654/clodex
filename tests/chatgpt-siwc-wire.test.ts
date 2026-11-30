@@ -138,6 +138,8 @@ describe('Sign in with ChatGPT on the wire', () => {
   it.each([
     ['no effort', {}],
     ['an effort', { output_config: { effort: 'medium' } }],
+    // Live: forceReasoning alone did not stop the SDK forwarding temperature here.
+    ['gpt-5.6-luna at effort none', { model: 'gpt-5.6-luna', output_config: { effort: 'none' } }],
   ])('sends no temperature, top_p or system-role input with %s', async (_label, extra) => {
     const { frame } = await sendTurn(SIWC, claudeTurn(extra as Partial<AnthropicRequest>));
     expect(frame.type).toBe('response.create');

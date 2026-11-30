@@ -6,7 +6,7 @@ import { refreshProviderModels } from '../src/registry/refresh-models.js';
 import { loadRegistryStrict, saveRegistry } from '../src/registry/io.js';
 import { withRegistryWriteLockSync } from '../src/registry/lock.js';
 import { materializeRegistry, projectProviderCachedModels } from '../src/registry/materialize.js';
-import { refreshChatGptSiwcModels } from '../src/registry/openai-oauth-catalog.js';
+import { refreshChatGptSiwcModels, refreshOpenAiOAuthModels } from '../src/registry/openai-oauth-catalog.js';
 import { CODEX_RESPONSES_LITE_VERSION } from '../src/constants.js';
 import type { RegistryProvider } from '../src/registry/types.js';
 
@@ -14,6 +14,11 @@ vi.mock('../src/launch.js', () => ({ getInstalledClaudeVersion: () => '2.1.999' 
 vi.mock('../src/registry/pricing.js', async importOriginal => ({
   ...await importOriginal<typeof import('../src/registry/pricing.js')>(),
   enrichPricingAsync: vi.fn(),
+}));
+
+vi.mock('../src/launch.js', async original => ({
+  ...await original<typeof import('../src/launch.js')>(),
+  getInstalledClaudeVersion: () => '2.1.300',
 }));
 
 const SIWC_MODELS = 'https://api.openai.com/v1/models';
@@ -156,5 +161,34 @@ describe('Sign in with ChatGPT catalog through refresh and launch', () => {
     const result = await refreshProviderModels('chatgpt', 'siwc-token');
     expect(result.reason).toContain('kept your existing cached model list');
     expect(loadRegistryStrict().providers[0]!.modelsCache!.models.map(model => model.id)).toEqual(['gpt-6-luna']);
+  });
+});
+
+describe('rows OpenAI hides from selection', () => {
+  // Live (2026-11-30): 13 rows, two of them `visibility: "hide"` internal models.
+  const HIDDEN = { slug: 'codex-auto-review', display_name: 'Codex Auto Review', visibility: 'hide', context_window: 272_000 };
+  const UNMARKED = { slug: 'gpt-unmarked', display_name: 'GPT Unmarked', context_window: 272_000 };
+
+  it.each([['models'], ['data']])('drops hidden rows from the Sign in with ChatGPT catalog (%s envelope)', async envelope => {
+    const rows = [...LIVE_ROWS, HIDDEN, UNMARKED].map(row => envelope === 'data' ? { ...row, id: row.slug } : row);
+    serve(async () => Response.json({ [envelope]: rows }));
+    const result = await refreshChatGptSiwcModels('siwc-token');
+    expect(result.source).toBe('live');
+    expect(result.models.map(model => model.id)).toEqual(['gpt-6-sol', 'gpt-6.2-sol', 'gpt-unmarked']);
+  });
+
+  it('falls back to the seed when every row is hidden', async () => {
+    serve(async () => Response.json({ models: [HIDDEN] }));
+    const result = await refreshChatGptSiwcModels('siwc-token');
+    expect(result.source).toBe('seed');
+    expect(result.models.map(model => model.id)).not.toContain('codex-auto-review');
+  });
+
+  // Control: the Codex sign-in's discovery is unchanged and still keeps the hidden row.
+  it('leaves the Codex sign-in catalog unfiltered', async () => {
+    vi.mocked(fetch).mockImplementation(async () => Response.json({ models: [LIVE_ROWS[1], HIDDEN] }));
+    const result = await refreshOpenAiOAuthModels('codex-token');
+    expect(result.source).toBe('live');
+    expect(result.models.map(model => model.id)).toContain('codex-auto-review');
   });
 });

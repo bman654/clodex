@@ -294,6 +294,64 @@ export function applySelectedOAuthAccount(
   return projected;
 }
 
+export interface OAuthAccountSelectionResult {
+  /** Every provider, the selected slot applied; an excluded provider is returned disabled. */
+  providers: RegistryProvider[];
+  /** Providers left out of this launch, with the warning that explains why. */
+  excluded: Map<string, string>;
+}
+
+function hasOAuthSlot(provider: RegistryProvider, name: string): boolean {
+  return provider.enabled
+    && provider.authType === 'oauth'
+    && Object.prototype.hasOwnProperty.call(provider.authAccounts ?? {}, name);
+}
+
+/**
+ * Apply the account selection to every provider of a launch.
+ *
+ * `CLODEX_OAUTH_ACCOUNT` is one process-wide name, and two providers can now hold named
+ * slots (the Codex sign-in and Sign in with ChatGPT). When at least one of them has the
+ * named slot, a provider whose slot table lacks it is LEFT OUT of the launch — its
+ * models are unavailable, with one warning naming provider and account — rather than
+ * taking every other provider down with it. It is never run as its default identity
+ * instead: that silent substitution is what the per-provider rule exists to refuse.
+ * When no provider has the slot the selector cannot mean anything, and
+ * `applySelectedOAuthAccount` throws exactly as before. Stored selections are
+ * unaffected: a broken one is still a hard error.
+ */
+export function applySelectedOAuthAccounts(
+  providers: RegistryProvider[],
+  selected: string | undefined = process.env[OAUTH_ACCOUNT_ENV],
+  warn?: (message: string) => void,
+): OAuthAccountSelectionResult {
+  const requested = selected?.trim().toLowerCase();
+  const someProviderHasSlot = requested
+    ? providers.some(provider => hasOAuthSlot(provider, requested))
+    : false;
+  const excluded = new Map<string, string>();
+  const applied = providers.map(provider => {
+    const slots = Object.keys(provider.authAccounts ?? {});
+    if (
+      requested
+      && someProviderHasSlot
+      && provider.enabled
+      && provider.authType === 'oauth'
+      && slots.length > 0
+      && !hasOAuthSlot(provider, requested)
+    ) {
+      const reason = `${OAUTH_ACCOUNT_ENV}=${requested}: provider "${provider.id}" has no account named "${requested}" `
+        + `(available: ${slots.sort().join(', ')}), so its models are unavailable for this launch. `
+        + `Add it with: ${providerAuthCommand(provider.id)} --account ${requested}`;
+      excluded.set(provider.id, reason);
+      warn?.(reason);
+      return { ...provider, enabled: false };
+    }
+    return applySelectedOAuthAccount(provider, selected, warn);
+  });
+  return { providers: applied, excluded };
+}
+
 /**
  * Project the OAuth identity a provider would use if enabled, while preserving
  * its current enabled flag. Display and explicit-refresh surfaces use this for

@@ -19,6 +19,7 @@ import {
   runSiwcBrowserFlow,
   SIWC_CLIENT_ID_KEY,
   siwcClientIdFromCredential,
+  siwcRemoteSignInHint,
 } from '../oauth/chatgpt-siwc.js';
 import {
   supportsNativeOAuth,
@@ -58,6 +59,12 @@ export type ProviderAuthMethod = 'native' | 'browser';
 
 export interface ProviderAuthOptions {
   method?: ProviderAuthMethod;
+  /**
+   * Sign in with ChatGPT only: register the slot anew instead of re-authorizing the app
+   * registration its current sign-in holds — the repair when that registration was
+   * disconnected in ChatGPT's settings or belongs to another ChatGPT account.
+   */
+  newRegistration?: boolean;
   /** Named account slot; stores a disjoint credential without touching the default. */
   account?: string;
 }
@@ -125,9 +132,13 @@ async function runNativeDeviceCode(providerId: NativeOAuthProviderId): Promise<S
  * sign-in registered (so ChatGPT shows one connection per slot, not one per sign-in);
  * an empty slot registers a new one.
  */
-async function runChatGptSiwcSignIn(savedClientId: string | undefined): Promise<StoredOAuthCredential> {
+async function runChatGptSiwcSignIn(
+  savedClientId: string | undefined,
+  account: string | undefined,
+): Promise<StoredOAuthCredential> {
   const label = PROVIDER_DISPLAY.chatgpt;
-  printOAuthBrowserPanel(`${label} — Sign in with ChatGPT`, label);
+  // The user approves clodex — the app asking — not ChatGPT.
+  printOAuthBrowserPanel(`${label} — Sign in with ChatGPT`, label, 'Approve clodex in ChatGPT');
 
   const spinner = p.spinner();
   spinner.start('Opening your browser...');
@@ -136,15 +147,26 @@ async function runChatGptSiwcSignIn(savedClientId: string | undefined): Promise<
     const { tokens, clientId } = await runSiwcBrowserFlow(({ url }) => {
       spinner.stop('');
       p.log.info(`If the browser did not open, visit: ${pc.cyan(url)}`);
+      p.log.info(pc.dim(siwcRemoteSignInHint(callbackPortOf(url))));
       openBrowser(url);
       spinner.start('Waiting for sign-in in your browser...');
-    }, { savedClientId });
+    }, { savedClientId, account });
     spinner.stop(pc.green('Signed in with ChatGPT'));
     // No accountId: these tokens carry no ChatGPT account id and send no account header.
     return tokensToStoredCredential(tokens, undefined, undefined, { [SIWC_CLIENT_ID_KEY]: clientId });
   } catch (err) {
     spinner.stop('');
     throw err;
+  }
+}
+
+/** The loopback port an authorize URL's redirect_uri names (1455 unless it was busy). */
+function callbackPortOf(authorizeUrl: string): string | undefined {
+  try {
+    const redirect = new URL(authorizeUrl).searchParams.get('redirect_uri');
+    return redirect ? new URL(redirect).port || undefined : undefined;
+  } catch {
+    return undefined;
   }
 }
 
@@ -430,10 +452,10 @@ export async function authenticateProvider(
   }
   const siwc = registryId === CHATGPT_SIWC_PROVIDER_ID;
   if (siwc && options.method === 'native') {
-    throw new Error(
-      'Sign in with ChatGPT has no device-code flow — it signs in through your browser. '
-      + 'Run clodex providers auth chatgpt on a machine with a browser that can reach this one.',
-    );
+    throw new Error(`Sign in with ChatGPT has no device-code flow — it signs in through your browser. ${siwcRemoteSignInHint()}`);
+  }
+  if (options.newRegistration && !siwc) {
+    throw new Error('--new-registration applies only to clodex providers auth chatgpt.');
   }
 
   if (accountName) {
@@ -477,7 +499,10 @@ export async function authenticateProvider(
         ? getOAuthAccountSlot(current, accountName)?.authRef
         : providerDefaultAuthRef(current)
       : undefined;
-    cred = await runChatGptSiwcSignIn(await savedSiwcClientId(slotAuthRef));
+    cred = await runChatGptSiwcSignIn(
+      options.newRegistration ? undefined : await savedSiwcClientId(slotAuthRef),
+      accountName,
+    );
   } else {
     cred = options.method === 'browser'
       ? await runNativeBrowserSignIn(providerId)
@@ -535,15 +560,25 @@ export function providerAuthHelpText(): string {
 ${pc.bold('Usage:')}
   clodex providers auth chatgpt
   clodex providers auth chatgpt --account work
+  clodex providers auth chatgpt [--account work] --new-registration
   clodex providers auth openai            (deprecated)
   clodex providers auth openai --browser  (deprecated)
 
 ${pc.bold('Sign in with ChatGPT (recommended):')}
   chatgpt   Uses your ChatGPT plan through OpenAI's Sign in with ChatGPT. Signs
-            in through your browser (--browser is accepted and changes nothing);
-            there is no device code, so it needs a browser that can reach this
-            machine. OpenAI's terms let clodex offer these models to Claude Code
-            only. Disconnect clodex any time in ChatGPT's settings.
+            in through a browser on THIS machine (--browser is accepted and
+            changes nothing); there is no device code, because ChatGPT redirects
+            back to 127.0.0.1. Over SSH, forward the callback port first —
+            ssh -L 1455:127.0.0.1:1455 <host> — then open the printed URL in
+            your local browser (if 1455 was busy, forward the port shown in the
+            URL's redirect_uri). OpenAI's terms let clodex offer these models to
+            Claude Code only. Disconnect clodex any time in ChatGPT's settings.
+
+  Signing in again re-authorizes the same app registration. If that fails
+  because clodex was disconnected in ChatGPT's settings, or the sign-in is for
+  a different ChatGPT account:
+  --new-registration   register the slot anew. clodex may then appear twice in
+                       ChatGPT's settings; you can remove the old entry there.
 
 ${pc.bold('Codex sign-in (deprecated):')}
   openai    ChatGPT Plus/Pro through the Codex client's sign-in. Still works;

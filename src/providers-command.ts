@@ -114,6 +114,8 @@ export function parseProvidersArgs(args: string[]): {
   removeId?: string;
   authMethod?: ProviderAuthMethod;
   authAccount?: string;
+  /** `--new-registration` (Sign in with ChatGPT): register the slot anew. */
+  newRegistration?: boolean;
   error?: string;
 } {
   if (args.length === 0) return { subcommand: 'hub', showHelp: false };
@@ -131,11 +133,13 @@ export function parseProvidersArgs(args: string[]): {
     if (rest.length === 0) return { subcommand: 'auth', showHelp: true };
     let authMethod: ProviderAuthMethod | undefined;
     let authAccount: string | undefined;
+    let newRegistration = false;
     const positional: string[] = [];
     for (let i = 0; i < rest.length; i++) {
       const arg = rest[i]!;
       if (arg === '--native') authMethod = 'native';
       else if (arg === '--browser') authMethod = 'browser';
+      else if (arg === '--new-registration') newRegistration = true;
       else if (arg === '--account') {
         const value = rest[i + 1];
         if (!value || value.startsWith('-')) {
@@ -152,7 +156,14 @@ export function parseProvidersArgs(args: string[]): {
     if (positional.length !== 1) {
       return { subcommand: 'auth', showHelp: false, error: 'Usage: clodex providers auth <id>' };
     }
-    return { subcommand: 'auth', showHelp: false, removeId: positional[0], authMethod, authAccount };
+    return {
+      subcommand: 'auth',
+      showHelp: false,
+      removeId: positional[0],
+      authMethod,
+      authAccount,
+      ...(newRegistration ? { newRegistration } : {}),
+    };
   }
   if (first === 'remove') {
     if (rest.length === 0) return { subcommand: 'remove', showHelp: false, error: 'Usage: clodex providers remove <id>' };
@@ -435,9 +446,14 @@ async function runProvidersAuthWithCleanupState(
   method?: ProviderAuthMethod,
   cleanupState?: ProviderCommandCleanupState,
   account?: string,
+  newRegistration?: boolean,
 ): Promise<number> {
   try {
-    const result = await authenticateProvider(providerId, { method, account });
+    const result = await authenticateProvider(providerId, {
+      method,
+      account,
+      ...(newRegistration ? { newRegistration } : {}),
+    });
     // Print the NORMALIZED slot name: the credential is stored under it, and
     // applySelectedOAuthAccount does not normalize the env value, so echoing
     // the raw spelling ("Work") would recommend a selector that fails.
@@ -732,7 +748,9 @@ async function runProvidersRemoveWithCleanupState(
     }
   }
 
-  const result = await removeProviderFromRegistry(id);
+  const result = await removeProviderFromRegistry(id, {
+    onSigningOut: () => p.log.step('Signing clodex out of ChatGPT…'),
+  });
   reportCredentialCleanup(
     result.credentialCleanupPending === true,
     cleanupState,
@@ -1125,7 +1143,13 @@ export async function runProvidersCommand(args: string[]): Promise<number> {
       return 0;
     }
     return runWithCredentialCleanup(state =>
-      runProvidersAuthWithCleanupState(parsed.removeId!, parsed.authMethod, state, parsed.authAccount));
+      runProvidersAuthWithCleanupState(
+        parsed.removeId!,
+        parsed.authMethod,
+        state,
+        parsed.authAccount,
+        parsed.newRegistration,
+      ));
   }
 
   relayIntro('Your providers');

@@ -190,7 +190,10 @@ async function loadSdkProviderFactory(npm: string): Promise<SdkProviderFactory> 
  * - every model is a reasoning model. The SDK re-derives that from its own id list,
  *   which has no gpt-6*, and when it guesses "no" it forwards `temperature`/`top_p` and
  *   sends inline instructions as `role: "system"` — all three rejected on this route.
- *   `forceReasoning` states the answer, exactly as the effort path already does.
+ *   `forceReasoning` states the answer, exactly as the effort path already does. The SDK
+ *   still keeps `temperature`/`top_p` for an effort of `none` on models it lists as
+ *   supporting them (gpt-5.1–5.6), so both are also dropped outright: this route rejects
+ *   them whatever the effort.
  * Everything else — the WebSocket continuation, prompt cache key, encrypted reasoning
  * replay, service tier and Daybreak programs — is the shared OAuth behaviour.
  */
@@ -214,13 +217,16 @@ async function createChatGptSiwcLanguageModel(
   return wrapLanguageModel({
     model: openai.responses(spec.modelId) as Parameters<typeof wrapLanguageModel>[0]['model'],
     middleware: {
-      transformParams: async ({ params }) => ({
-        ...params,
-        providerOptions: {
-          ...params.providerOptions,
-          openai: { ...params.providerOptions?.openai, forceReasoning: true },
-        },
-      }),
+      transformParams: async ({ params }) => {
+        const { temperature: _temperature, topP: _topP, ...rest } = params;
+        return {
+          ...rest,
+          providerOptions: {
+            ...params.providerOptions,
+            openai: { ...params.providerOptions?.openai, forceReasoning: true },
+          },
+        };
+      },
     },
   }) as unknown as LanguageModel;
 }

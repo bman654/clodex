@@ -69,6 +69,7 @@ import { listenTcpServer } from './listener-ready.js';
 import type { ModelRuntimeCompatibility } from './model-runtime-compatibility.js';
 import type { ChatGptBackend } from './registry/provider-kind.js';
 import { chatGptSiwcClientRefusal } from './chatgpt-terms.js';
+import { oauthRefreshFailureMessage } from './oauth/refresh-http.js';
 
 type ProxyLog = (message: string | (() => string)) => void;
 
@@ -499,7 +500,9 @@ export async function startProxyCatalog(
           plog(() =>
             `oauth credential unavailable: ${err instanceof Error ? err.message : String(err)}`,
           );
-          anthropicError(res, 401, 'OAuth credential is unavailable');
+          // A token-endpoint refusal carries a bounded reason and the command that fixes it.
+          const reason = oauthRefreshFailureMessage(err);
+          anthropicError(res, 401, reason ? `OAuth credential is unavailable: ${reason}` : 'OAuth credential is unavailable');
           return;
         }
       }
@@ -815,6 +818,7 @@ export async function startProxyCatalog(
           const message = formatUpstreamError(err);
           const details = sdkUpstreamErrorDetails(err);
           const upstreamStatus = details?.statusCode ?? upstreamHttpStatus(err, message);
+          let refreshFailure: string | undefined;
           const replacement = await resolveOAuthRetryReplacement(
             openAiOAuth,
             upstreamStatus,
@@ -822,6 +826,7 @@ export async function startProxyCatalog(
             res.headersSent,
             apiKey,
             route.refreshToken,
+            error => { refreshFailure = oauthRefreshFailureMessage(error); },
           );
           if (replacement) {
             apiKey = replacement;
@@ -837,12 +842,14 @@ export async function startProxyCatalog(
           );
           const contextLengthExceeded = upstreamStatus === 400
             && isContextLengthExceededError(err, message);
-          const clientMessage = contextLengthExceeded
-            ? anthropicPromptTooLongMessage(
-                anthropicBody,
-                resolveContextWindow(route.realModelId, route.contextWindow),
-              )
-            : message;
+          const clientMessage = refreshFailure
+            ? `${message} — OAuth credential is unavailable: ${refreshFailure}`
+            : contextLengthExceeded
+              ? anthropicPromptTooLongMessage(
+                  anthropicBody,
+                  resolveContextWindow(route.realModelId, route.contextWindow),
+                )
+              : message;
           plog(() => `sdk error: ${message}${details?.errorContent ? ` — body: ${details.errorContent}` : ''}`);
           if (inferenceLogPath && upstreamStatus >= 400) {
             writeInferenceResponseErrorLog(inferenceLogPath, {

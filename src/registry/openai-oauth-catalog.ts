@@ -356,8 +356,25 @@ export const CHATGPT_SIWC_MODELS_URL = `${CHATGPT_SIWC_API_BASE_URL}/models`;
  * through the same parser and the same seed overlay. Deliberately absent, because this
  * route has no client-version gate: the `client_version` query, the second fetch at the
  * pinned version and its withheld markers, and the general ChatGPT-picker fallback.
+ * Unlike the Codex path, rows OpenAI marks `visibility: "hide"` are dropped.
  * When the listing fails, the caller keeps an existing cache; with none, the seed list.
  */
+/**
+ * Keep only the rows OpenAI lists for selection (`visibility: "list"`). A row without the
+ * field is kept; `hide` rows (internal models such as `codex-auto-review`) are dropped.
+ */
+function onlyListedRows(body: unknown): unknown {
+  if (!body || typeof body !== 'object') return body;
+  const record = body as Record<string, unknown>;
+  const listed = (rows: unknown) => (rows as unknown[]).filter(row => {
+    const visibility = row && typeof row === 'object' ? (row as Record<string, unknown>).visibility : undefined;
+    return visibility === undefined || visibility === 'list';
+  });
+  if (Array.isArray(record.models)) return { ...record, models: listed(record.models) };
+  if (Array.isArray(record.data)) return { ...record, data: listed(record.data) };
+  return body;
+}
+
 export async function refreshChatGptSiwcModels(accessToken: string): Promise<{
   models: CachedModel[];
   source: 'live' | 'seed';
@@ -367,7 +384,7 @@ export async function refreshChatGptSiwcModels(accessToken: string): Promise<{
   const TIMEOUT_MS = 10_000;
   const seedById = new Map(buildOpenAiOAuthModels().map(m => [m.id, m]));
   const result = await fetchJsonWithAuth(CHATGPT_SIWC_MODELS_URL, accessToken, TIMEOUT_MS, `clodex/${VERSION}`);
-  const entries = parseOpenAiModelEntries(result.body);
+  const entries = parseOpenAiModelEntries(onlyListedRows(result.body));
   if (entries.length > 0) {
     // Same listing semantics as the Codex catalog: every row is an agentic model.
     return { models: entries.map(entry => buildDynamicOAuthModel(entry, seedById, true)), source: 'live' };

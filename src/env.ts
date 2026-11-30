@@ -296,6 +296,14 @@ export function oauthProviderIdFromAccount(account: string): string | null {
   return slot === -1 ? id : id.slice(0, slot);
 }
 
+/** The named slot of an OAuth account (`oauth:provider:<id>:account:<name>`), if any. */
+export function oauthAccountSlotFromAccount(account: string): string | undefined {
+  const marker = ':account:';
+  const base = credentialAccountBase(account);
+  const at = base.indexOf(marker);
+  return at === -1 ? undefined : base.slice(at + marker.length) || undefined;
+}
+
 const oauthRefreshInflight = new Map<string, Promise<string | null>>();
 interface CachedOAuthCredential {
   access: string;
@@ -2613,7 +2621,11 @@ async function readOAuthProviderSecret(
 
       let refreshed;
       try {
-        refreshed = await refreshStoredOAuthCredential(providerId, cred);
+        refreshed = await refreshStoredOAuthCredential(
+          providerId,
+          cred,
+          oauthAccountSlotFromAccount(ref.account),
+        );
       } catch (err) {
         diag?.(err instanceof Error ? err.message : String(err));
         if (!forceRefresh && cred.access && cred.expires > Date.now()) return cred.access;

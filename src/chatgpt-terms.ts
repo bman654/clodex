@@ -33,7 +33,8 @@ export function isClaudeCodeUserAgent(userAgent: string | string[] | undefined):
 
 export const CHATGPT_SIWC_CLAUDE_CODE_ONLY =
   'ChatGPT (Sign in with ChatGPT) models are available to Claude Code only: OpenAI\'s Sign in '
-  + 'with ChatGPT terms do not allow clodex to offer them to other tools.';
+  + 'with ChatGPT terms do not allow clodex to offer them to other tools. If this request did come '
+  + 'from Claude Code, check ANTHROPIC_CUSTOM_HEADERS: a User-Agent set there may replace Claude Code\'s own.';
 
 export const CHATGPT_SIWC_OPENAI_GATEWAY_REFUSAL =
   'ChatGPT (Sign in with ChatGPT) models are not served on the OpenAI-compatible endpoint: '
