@@ -81,6 +81,49 @@ function captureJson(): { stdout: string[]; stderr: string[]; restore: () => voi
 }
 
 describe('models --json', () => {
+  // CLODEX_OAUTH_ACCOUNT=work with the work account on the Codex sign-in only: a launch
+  // leaves the chatgpt provider out, so its models are not reported as usable either.
+  it('leaves out the models of a provider this session\'s account selection excludes', async () => {
+    const registry = loadRegistry();
+    const codex = registry.providers[0]!;
+    const slot = (provider: string, name: string) => ({
+      [name]: { authRef: `keyring:oauth:provider:${provider}:account:${name}`, addedAt: '2026-08-21T00:00:00.000Z' },
+    });
+    codex.authAccounts = slot('openai-oauth', 'work');
+    registry.providers.push({
+      ...codex, id: 'chatgpt', templateId: 'chatgpt', name: 'ChatGPT',
+      authRef: 'keyring:oauth:provider:chatgpt', authAccounts: slot('chatgpt', 'personal'),
+    });
+    withRegistryWriteLockSync(() => saveRegistry(registry));
+    savePreferences({
+      favoriteModels: [
+        { providerId: 'openai-oauth', modelId: 'gpt-5.6-sol' },
+        { providerId: 'chatgpt', modelId: 'gpt-5.6-sol' },
+      ],
+    });
+    const ids = async () => {
+      const cap = captureJson();
+      try {
+        expect(await runModelsCommand({ json: true })).toBe(0);
+      } finally {
+        cap.restore();
+      }
+      return (JSON.parse(cap.stdout.join('')) as Array<{ id: string }>).map(entry => entry.id);
+    };
+    const previous = process.env['CLODEX_OAUTH_ACCOUNT'];
+    try {
+      delete process.env['CLODEX_OAUTH_ACCOUNT'];
+      expect(await ids()).toEqual(['clodex:openai-oauth:gpt-5.6-sol', 'clodex:chatgpt:gpt-5.6-sol']);
+      process.env['CLODEX_OAUTH_ACCOUNT'] = 'work';
+      expect(await ids()).toEqual(['clodex:openai-oauth:gpt-5.6-sol']);
+      process.env['CLODEX_OAUTH_ACCOUNT'] = 'personal';
+      expect(await ids()).toEqual(['clodex:chatgpt:gpt-5.6-sol']);
+    } finally {
+      if (previous === undefined) delete process.env['CLODEX_OAUTH_ACCOUNT'];
+      else process.env['CLODEX_OAUTH_ACCOUNT'] = previous;
+    }
+  });
+
   it('emits the resolved catalog rather than an empty array', async () => {
     const cap = captureJson();
     try {

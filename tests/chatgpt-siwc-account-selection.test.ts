@@ -21,6 +21,7 @@ vi.mock('../src/registry/io.js', async importOriginal => ({
 }));
 
 import { loadRegistryProviders, loadRegistryProvidersSync } from '../src/registry/load.js';
+import { fetchProviderCatalog } from '../src/provider-catalog.js';
 
 const at = '2026-11-30T00:00:00.000Z';
 const models = {
@@ -87,8 +88,42 @@ describe('CLODEX_OAUTH_ACCOUNT across both ChatGPT sign-ins', () => {
     expect(credential.resolve).not.toHaveBeenCalled();
   });
 
+  // A disabled provider is not in the launch, so its slot cannot make the selection valid.
+  it('does not count a disabled provider\'s account as satisfying the selection', async () => {
+    state.registry = {
+      schemaVersion: 1,
+      providers: [{ ...codex(slot('openai-oauth', 'work')), enabled: false }, chatgpt(slot('chatgpt', 'personal'))],
+    };
+    await expect(loadRegistryProviders(undefined, { warn: () => {} })).rejects.toThrow(/"work"/);
+  });
+
+  it('ignores the variable when no provider has named accounts at all', async () => {
+    state.registry = { schemaVersion: 1, providers: [codex(), chatgpt()] };
+    const warnings: string[] = [];
+    const loaded = await loadRegistryProviders(undefined, { warn: message => warnings.push(message) });
+    expect(loaded.map(provider => provider.id).sort()).toEqual(['chatgpt', 'openai-oauth']);
+    expect(loaded.every(provider => !provider.authRef.includes(':account:'))).toBe(true);
+    expect(loaded.blockedProviders.size).toBe(0);
+    expect(warnings.filter(message => message.includes('ignored'))).toHaveLength(2);
+  });
+
   it('applies the same scoping on the synchronous load', () => {
     state.registry = { schemaVersion: 1, providers: [codex(slot('openai-oauth', 'work')), chatgpt(slot('chatgpt', 'personal'))] };
     expect(loadRegistryProvidersSync(() => 'k').map(provider => provider.id)).toEqual(['openai-oauth']);
+  });
+});
+
+describe('the exclusion warning', () => {
+  it('is printed once per process, however often a launch loads the catalog', async () => {
+    state.registry = { schemaVersion: 1, providers: [codex(slot('openai-oauth', 'work')), chatgpt(slot('chatgpt', 'personal'))] };
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await fetchProviderCatalog({ agent: 'server' });
+      await fetchProviderCatalog({ agent: 'server' });
+      const printed = warn.mock.calls.map(([message]) => String(message)).filter(message => message.includes('"chatgpt"'));
+      expect(printed).toHaveLength(1);
+    } finally {
+      warn.mockRestore();
+    }
   });
 });

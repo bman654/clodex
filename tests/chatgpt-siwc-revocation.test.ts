@@ -136,6 +136,16 @@ describe('what a removal reports about the remote sign-out', () => {
     expect(result).toMatchObject({ removed: true, remoteSignOut: 'unconfirmed' });
   });
 
+  it('reports unconfirmed when OpenAI confirms only one of two sign-outs', async () => {
+    registryState.current.providers.push(provider('chatgpt', 'chatgpt', true));
+    stored.set('keyring:oauth:provider:chatgpt', credential('r-default', 'oaiapp_default'));
+    stored.set('keyring:oauth:provider:chatgpt:account:work', credential('r-work', 'oaiapp_work'));
+    vi.mocked(revokeSiwcRefreshToken).mockImplementation(async refreshToken => refreshToken === 'r-default');
+    const result = await removeProviderFromRegistry('chatgpt');
+    expect(vi.mocked(revokeSiwcRefreshToken)).toHaveBeenCalledTimes(2);
+    expect(result).toMatchObject({ removed: true, remoteSignOut: 'unconfirmed' });
+  });
+
   it('reports unconfirmed when a sign-in has no issued client id to revoke as', async () => {
     registryState.current.providers.push(provider('chatgpt', 'chatgpt', true));
     stored.set('keyring:oauth:provider:chatgpt', credential('r-default', 'oaiapp_default'));

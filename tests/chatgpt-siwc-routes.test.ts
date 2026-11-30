@@ -201,6 +201,19 @@ describe('a refused token refresh tells the client why', () => {
     },
   );
 
+  // The cause branch: the server wraps a refresh failure, and only an OAuthEndpointError
+  // cause may lend the client its text.
+  it('keeps an unexplained refresh failure after an upstream 401 generic on the clodex server', async () => {
+    vi.mocked(resolveProviderCredential)
+      .mockResolvedValueOnce('fresh-token')
+      .mockRejectedValueOnce(new Error('keychain locked: /secret/path'));
+    vi.mocked(generateAnthropicResponse).mockRejectedValueOnce(unauthorized());
+    const reply = await viaServerGateway();
+    expect(reply.status).toBe(401);
+    expect(reply.message).not.toContain('/secret/path');
+    expect(reply.message).not.toContain('OAuth credential is unavailable');
+  });
+
   it('keeps an unexplained refresh failure generic, with no internal detail', async () => {
     vi.mocked(resolveProviderCredential).mockRejectedValueOnce(new Error('keychain locked: /secret/path'));
     const reply = await viaLaunchGateway();

@@ -316,9 +316,10 @@ function hasOAuthSlot(provider: RegistryProvider, name: string): boolean {
  * models are unavailable, with one warning naming provider and account — rather than
  * taking every other provider down with it. It is never run as its default identity
  * instead: that silent substitution is what the per-provider rule exists to refuse.
- * When no provider has the slot the selector cannot mean anything, and
- * `applySelectedOAuthAccount` throws exactly as before. Stored selections are
- * unaffected: a broken one is still a hard error.
+ * When no provider has the slot, `applySelectedOAuthAccount` decides exactly as before: a
+ * provider with slots throws, and one with no slots at all ignores the variable (with a
+ * warning) and keeps its default sign-in. Stored selections are unaffected: a broken one
+ * is still a hard error.
  */
 export function applySelectedOAuthAccounts(
   providers: RegistryProvider[],

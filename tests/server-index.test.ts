@@ -253,6 +253,41 @@ describe('runServerCommand', () => {
     }
   });
 
+  it('keeps an alias valid on the OpenAI-format endpoint when it collides only with a Sign in with ChatGPT id', async () => {
+    const model = (id: string) => ({
+      id, name: id, family: 'gpt', brand: 'OpenAI', modelFormat: 'openai' as const, upstreamModelId: id, npm: '@ai-sdk/openai',
+    });
+    const catalog = Object.assign([
+      { id: 'openai-oauth', name: 'OpenAI (ChatGPT)', apiKey: 't', authType: 'oauth' as const, chatGptBackend: 'codex' as const, models: [model('gpt-6-sol'), model('gpt-6-luna')] },
+      { id: 'chatgpt', name: 'ChatGPT', apiKey: 't', authType: 'oauth' as const, chatGptBackend: 'siwc' as const, models: [model('gpt-6-sol'), model('gpt-6.2-sol')] },
+    ], { blockedProviders: new Map() });
+    state.modelAliases = [
+      { name: 'sol', providerId: 'openai-oauth', modelId: 'gpt-6-sol' },
+      // Named like a model only the chatgpt provider has.
+      { name: 'gpt-6.2-sol', providerId: 'openai-oauth', modelId: 'gpt-6-luna' },
+    ];
+    const loader = vi.mocked(loadRegistryProviders);
+    const previousImplementation = loader.getMockImplementation();
+    loader.mockResolvedValue(catalog as never);
+    const warn = vi.spyOn(p.log, 'warn').mockImplementation(() => {});
+    try {
+      const { runServerCommand } = await import('../src/server/index.js');
+      const result = runServerCommand({ quick: true, noDiscovery: true });
+      await vi.waitFor(() => expect(state.startServerOptions).not.toBeNull());
+      process.emit('SIGINT');
+      await expect(result).resolves.toBe(0);
+      const served = state.startServerOptions.catalog;
+      // Anthropic side: the id wins, as before.
+      expect(served.get('gpt-6.2-sol')).toMatchObject({ providerId: 'chatgpt' });
+      // OpenAI side: the alias, to the Codex model, instead of a refused chatgpt model.
+      expect(served.openAi.get('gpt-6.2-sol')).toMatchObject({ providerId: 'openai-oauth', id: 'gpt-6-luna' });
+      expect(served.openAi.get('sol')).toMatchObject({ providerId: 'openai-oauth', id: 'gpt-6-sol' });
+    } finally {
+      warn.mockRestore();
+      if (previousImplementation) loader.mockImplementation(previousImplementation);
+    }
+  });
+
   it('reports exact inactive aliases and passes only accepted names to the server', async () => {
     state.modelAliases = [
       { name: 'Active', providerId: 'zen', modelId: 'claude-test' },

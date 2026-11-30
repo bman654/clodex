@@ -25,6 +25,7 @@ import {
 } from '../anthropic-endpoints.js';
 import { resolveProviderCredential } from '../env.js';
 import { oauthRefreshFailureMessage } from '../oauth/refresh-http.js';
+import { chatGptPlanTerminalCode, withChatGptPlanErrorHint } from '../chatgpt-plan-errors.js';
 import { reportPricingBoundaryCrossing } from '../pricing-boundary.js';
 import { routeUnavailableMessage } from '../route-unavailable.js';
 import {
@@ -527,9 +528,11 @@ async function handleAnthropicMessages(
         const message = formatUpstreamError(err);
         const details = sdkUpstreamErrorDetails(err);
         const candidateStatus = details?.statusCode ?? upstreamHttpStatus(err, message);
+        // A plan error OpenAI documents as final: no resend here, none by the client.
+        const planErrorCode = chatGptPlanTerminalCode(err);
         let refreshFailure: string | undefined;
         const replacement = await resolveOAuthRetryReplacement(
-          openAiOAuth,
+          openAiOAuth && planErrorCode === undefined,
           candidateStatus,
           sdkAttempt,
           res.headersSent,
@@ -546,14 +549,16 @@ async function handleAnthropicMessages(
         const { statusCode: status, retryAfterSeconds } = auditSdkError(options, body.model, model, err, message);
         const contextLengthExceeded = status === 400
           && isContextLengthExceededError(err, message);
-        const clientMessage = refreshFailure
-          ? `${message} — OAuth credential is unavailable: ${refreshFailure}`
-          : contextLengthExceeded
-            ? anthropicPromptTooLongMessage(
-                body,
-                resolveContextWindow(upstreamModelId(model), model.contextWindow),
-              )
-            : message;
+        const clientMessage = planErrorCode !== undefined
+          ? withChatGptPlanErrorHint(message)
+          : refreshFailure
+            ? `${message} — OAuth credential is unavailable: ${refreshFailure}`
+            : contextLengthExceeded
+              ? anthropicPromptTooLongMessage(
+                  body,
+                  resolveContextWindow(upstreamModelId(model), model.contextWindow),
+                )
+              : message;
         plog(`sdk error npm=${model.npm} upstream=${upstreamModelId(model)}: ${message}`);
         if (!res.headersSent) {
           if (contextLengthExceeded) {
@@ -563,7 +568,8 @@ async function handleAnthropicMessages(
               request_id: requestId,
             });
           } else {
-            if (retryAfterSeconds !== undefined) res.setHeader('retry-after', String(retryAfterSeconds));
+            if (planErrorCode !== undefined) res.setHeader('x-should-retry', 'false');
+            else if (retryAfterSeconds !== undefined) res.setHeader('retry-after', String(retryAfterSeconds));
             sendJson(res, status === 500 ? 502 : status, { error: { message: clientMessage } });
           }
         } else {

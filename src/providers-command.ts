@@ -266,7 +266,9 @@ export function accountSwitchOutcome(
         ok: false,
         message: effective.fromEnvironment
           ? `Saved ${savedLabel} for ${providerName} (provider disabled), but ${OAUTH_ACCOUNT_ENV}=${effective.name} `
-            + `names no such account — enabling it in this shell will fail until the variable is unset or corrected.${blockedOverride}`
+            + `names no such account — ${effective.leftOut
+              ? 'if enabled in this shell, it is left out of launches while the variable is set'
+              : 'enabling it in this shell will fail until the variable is unset or corrected'}.${blockedOverride}`
           : `Saved ${savedLabel} for ${providerName} (provider disabled), but that account no longer exists — `
             + `enabling the provider will fail.${blockedOverride}`,
       };
@@ -292,7 +294,9 @@ export function accountSwitchOutcome(
       ok: false,
       message: effective.fromEnvironment
         ? `Saved ${savedLabel} for ${providerName}, but ${OAUTH_ACCOUNT_ENV}=${effective.name} `
-          + `names no such account — every launch fails until it is unset or corrected.${blockedOverride}`
+          + `names no such account — ${effective.leftOut
+            ? 'this provider is left out of launches while the variable is set'
+            : 'every launch fails until it is unset or corrected'}.${blockedOverride}`
         : `Saved ${savedLabel} for ${providerName}, but it names no existing account — `
           + `every launch fails.${blockedOverride}`,
     };
@@ -372,7 +376,9 @@ export function accountSwitchHint(
         ? `; ${effective.credentialOverride.variable} cannot bypass account selection`
         : '';
       return effective.fromEnvironment
-        ? `${OAUTH_ACCOUNT_ENV}=${effective.name} names no such account — enabling this provider will fail${masked}${blockedOverride}`
+        ? `${OAUTH_ACCOUNT_ENV}=${effective.name} names no such account — ${effective.leftOut
+          ? 'if enabled, this provider is left out of launches'
+          : 'enabling this provider will fail'}${masked}${blockedOverride}`
         : `Selected account "${effective.name}" no longer exists — enabling this provider will fail${blockedOverride}`;
     }
     if (effective.kind === 'slot') {
@@ -395,7 +401,9 @@ export function accountSwitchHint(
       ? `; ${effective.credentialOverride.variable} cannot bypass account selection`
       : '';
     return effective.fromEnvironment
-      ? `${OAUTH_ACCOUNT_ENV}=${effective.name} names no such account — every launch fails${also}`
+      ? `${OAUTH_ACCOUNT_ENV}=${effective.name} names no such account — ${effective.leftOut
+        ? 'this provider is left out of launches; its models are unavailable'
+        : 'every launch fails'}${also}`
         + blockedOverride
       : `Selected account "${effective.name}" no longer exists — every launch fails; clear it here${blockedOverride}`;
   }
@@ -792,7 +800,7 @@ async function runProviderDetail(id: string): Promise<'back' | 'removed'> {
   const registry = loadRegistry();
   const provider = registry.providers.find(pr => pr.id === id);
   if (!provider) return 'back';
-  const effective = resolveActiveAccount(provider);
+  const effective = resolveActiveAccount(provider, process.env, registry.providers);
 
   // The detail/browse surface must describe the same account a launch from
   // this process will use. If the selection is broken, fail closed to an
@@ -963,7 +971,7 @@ async function runProviderDetail(id: string): Promise<'back' | 'removed'> {
       const outcome = accountSwitchOutcome(
         currentProvider.name,
         result.account,
-        resolveActiveAccount(currentProvider),
+        resolveActiveAccount(currentProvider, process.env, loadRegistry().providers),
       );
       const selectedCatalogReady = projectProviderCachedModels(currentProvider).length > 0;
       if (

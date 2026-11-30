@@ -70,6 +70,7 @@ import type { ModelRuntimeCompatibility } from './model-runtime-compatibility.js
 import type { ChatGptBackend } from './registry/provider-kind.js';
 import { chatGptSiwcClientRefusal } from './chatgpt-terms.js';
 import { oauthRefreshFailureMessage } from './oauth/refresh-http.js';
+import { chatGptPlanTerminalCode, withChatGptPlanErrorHint } from './chatgpt-plan-errors.js';
 
 type ProxyLog = (message: string | (() => string)) => void;
 
@@ -818,9 +819,11 @@ export async function startProxyCatalog(
           const message = formatUpstreamError(err);
           const details = sdkUpstreamErrorDetails(err);
           const upstreamStatus = details?.statusCode ?? upstreamHttpStatus(err, message);
+          // A plan error OpenAI documents as final: no resend here, none by the client.
+          const planErrorCode = chatGptPlanTerminalCode(err);
           let refreshFailure: string | undefined;
           const replacement = await resolveOAuthRetryReplacement(
-            openAiOAuth,
+            openAiOAuth && planErrorCode === undefined,
             upstreamStatus,
             sdkAttempt,
             res.headersSent,
@@ -842,14 +845,16 @@ export async function startProxyCatalog(
           );
           const contextLengthExceeded = upstreamStatus === 400
             && isContextLengthExceededError(err, message);
-          const clientMessage = refreshFailure
-            ? `${message} — OAuth credential is unavailable: ${refreshFailure}`
-            : contextLengthExceeded
-              ? anthropicPromptTooLongMessage(
-                  anthropicBody,
-                  resolveContextWindow(route.realModelId, route.contextWindow),
-                )
-              : message;
+          const clientMessage = planErrorCode !== undefined
+            ? withChatGptPlanErrorHint(message)
+            : refreshFailure
+              ? `${message} — OAuth credential is unavailable: ${refreshFailure}`
+              : contextLengthExceeded
+                ? anthropicPromptTooLongMessage(
+                    anthropicBody,
+                    resolveContextWindow(route.realModelId, route.contextWindow),
+                  )
+                : message;
           plog(() => `sdk error: ${message}${details?.errorContent ? ` — body: ${details.errorContent}` : ''}`);
           if (inferenceLogPath && upstreamStatus >= 400) {
             writeInferenceResponseErrorLog(inferenceLogPath, {
@@ -864,7 +869,9 @@ export async function startProxyCatalog(
             });
           }
           if (!res.headersSent) {
-            if (details?.retryAfterSeconds !== undefined) {
+            if (planErrorCode !== undefined) {
+              res.setHeader('x-should-retry', 'false');
+            } else if (details?.retryAfterSeconds !== undefined) {
               res.setHeader('retry-after', String(details.retryAfterSeconds));
             }
             anthropicError(

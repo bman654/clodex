@@ -24,6 +24,7 @@ import { withAccessPrograms, type AccessPrograms } from './daybreak.js';
 import { OLLAMA_CLOUD_PROVIDER_ID } from './data/ollama-cloud-models.js';
 import type { ChatGptBackend } from './registry/provider-kind.js';
 import { siwcAccountPartition } from './oauth/chatgpt-siwc.js';
+import { asNonRetryableChatGptPlanError } from './chatgpt-plan-errors.js';
 import {
   transformOpenAiCompatibleRequestBody,
   type ModelRuntimeCompatibility,
@@ -193,7 +194,8 @@ async function loadSdkProviderFactory(npm: string): Promise<SdkProviderFactory> 
  *   `forceReasoning` states the answer, exactly as the effort path already does. The SDK
  *   still keeps `temperature`/`top_p` for an effort of `none` on models it lists as
  *   supporting them (gpt-5.1–5.6), so both are also dropped outright: this route rejects
- *   them whatever the effort.
+ *   them whatever the effort;
+ * - a plan error OpenAI documents as final (`chatgpt-plan-errors.ts`) is not retried.
  * Everything else — the WebSocket continuation, prompt cache key, encrypted reasoning
  * replay, service tier and Daybreak programs — is the shared OAuth behaviour.
  */
@@ -226,6 +228,22 @@ async function createChatGptSiwcLanguageModel(
             openai: { ...params.providerOptions?.openai, forceReasoning: true },
           },
         };
+      },
+      // A plan error OpenAI documents as final (usage limit, eligibility) must not be
+      // resent by the AI SDK's retry; see chatgpt-plan-errors.ts.
+      wrapGenerate: async ({ doGenerate }) => {
+        try {
+          return await doGenerate();
+        } catch (error) {
+          throw asNonRetryableChatGptPlanError(error);
+        }
+      },
+      wrapStream: async ({ doStream }) => {
+        try {
+          return await doStream();
+        } catch (error) {
+          throw asNonRetryableChatGptPlanError(error);
+        }
       },
     },
   }) as unknown as LanguageModel;

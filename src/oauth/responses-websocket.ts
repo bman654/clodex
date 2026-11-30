@@ -24,6 +24,7 @@ import {
   type RetryAfterProvenance,
 } from '../upstream-error.js';
 import { sanitizeToolInput } from '../tool-input-sanitize.js';
+import { boundedChatGptPlanErrorMessage, isChatGptPlanTerminalCode } from '../chatgpt-plan-errors.js';
 import { coerceEchoedScalar, schemaScalarKind, type ScalarKind } from '../tool-input-coerce.js';
 import {
   resetWsUpgradePacerForTests,
@@ -1616,6 +1617,12 @@ function failContext(
   diagnosticDetails: Record<string, unknown>,
   statusCode?: number,
   retryAfter?: RetryAfterHint,
+  /**
+   * A terminal Sign in with ChatGPT plan code (`chatgpt-plan-errors.ts`), forwarded as the
+   * frame's `code` in place of the status so the layers above can tell the failure is final.
+   * Its `type` still carries the status class, which is what the AI SDK maps it from.
+   */
+  planErrorCode?: string,
 ): void {
   if (ctx.closed || entry.current !== ctx) return;
   const retryAfterSeconds = retryAfter === undefined
@@ -1640,7 +1647,7 @@ function failContext(
     sequence_number: ctx.frameCount,
     error: {
       type: statusCode === undefined ? 'transport_error' : anthropicErrorType(statusCode),
-      code: statusCode === undefined ? 'websocket_transport_error' : String(statusCode),
+      code: statusCode === undefined ? 'websocket_transport_error' : planErrorCode ?? String(statusCode),
       message,
       param: retryAfter === undefined
         ? null
@@ -2136,7 +2143,9 @@ function handleSocketMessage(entry: ConnectionEntry, data: RawData): void {
           rawSeconds: statedRetryAfter,
         };
     const retryAfterSeconds = retryAfter?.seconds;
-    const reason = responseErrorMessage(event) ?? `OpenAI rejected the request (HTTP ${errorStatus})`;
+    const planErrorCode = [responseFailureDetails(event).errorCode].find(isChatGptPlanTerminalCode);
+    const reason = (planErrorCode ? boundedChatGptPlanErrorMessage(responseErrorMessage(event)) : undefined)
+      ?? responseErrorMessage(event) ?? `OpenAI rejected the request (HTTP ${errorStatus})`;
     failContext(
       entry,
       ctx,
@@ -2156,6 +2165,7 @@ function handleSocketMessage(entry: ConnectionEntry, data: RawData): void {
       },
       errorStatus,
       retryAfter,
+      planErrorCode,
     );
     return;
   }
@@ -2223,6 +2233,12 @@ function handleSocketMessage(entry: ConnectionEntry, data: RawData): void {
           rawSeconds: rawRetryAfterSeconds,
         };
     const retryAfterSeconds = retryAfter?.seconds;
+    // A terminal plan error (usage limit, eligibility) is the exception to the rule below:
+    // OpenAI's documented message is the only thing that tells the user what happened.
+    const planErrorCode = [details.errorCode].find(isChatGptPlanTerminalCode);
+    const planErrorMessage = planErrorCode
+      ? boundedChatGptPlanErrorMessage(responseErrorMessage(event))
+      : undefined;
     // The BOUNDED summary is the message, upstream's prose is not used at all.
     // A `response.failed` body can echo request content or backend detail, and
     // it does not stay in one place: the synthetic error is rethrown by the SDK
@@ -2235,7 +2251,8 @@ function handleSocketMessage(entry: ConnectionEntry, data: RawData): void {
     failContext(
       entry,
       ctx,
-      retryAfterSeconds === undefined ? summary : `${summary}; retry after ${retryAfterSeconds}s`,
+      planErrorMessage
+        ?? (retryAfterSeconds === undefined ? summary : `${summary}; retry after ${retryAfterSeconds}s`),
       {
         source: 'empty_failure_terminal',
         upstreamEventType: type,
@@ -2251,6 +2268,7 @@ function handleSocketMessage(entry: ConnectionEntry, data: RawData): void {
       },
       statusCode,
       retryAfter,
+      planErrorCode,
     );
     return;
   }

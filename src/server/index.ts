@@ -490,6 +490,16 @@ export async function runServerCommand(options: ServerCommandOptions = {}): Prom
     ...collidingAliasNames,
   ]);
   const modelAliases = normalizedAliases.aliases.filter(alias => !inactiveAliasNames.has(alias.name));
+  // The OpenAI-format endpoint resolves against a view without Sign in with ChatGPT models,
+  // so an alias that only collides with one of those ids stays valid there.
+  const openAiBaseCatalog = baseCatalog.openAi ?? baseCatalog;
+  const openAiInactiveAliasNames = new Set([
+    ...targetUnavailableAliases.map(({ alias }) => alias.name),
+    ...normalizedAliases.accepted
+      .filter(({ alias }) => openAiBaseCatalog.get(alias.name) !== undefined)
+      .map(({ alias }) => alias.name),
+  ]);
+  const openAiModelAliases = normalizedAliases.aliases.filter(alias => !openAiInactiveAliasNames.has(alias.name));
   const aliasWarnings = [
     ...normalizedAliases.rejections.map(rejection => (
       `${JSON.stringify(rejection.alias.name)} — ${describeModelAliasRejection(rejection.reason)}`
@@ -519,7 +529,7 @@ export async function runServerCommand(options: ServerCommandOptions = {}): Prom
     port: options.port ?? DEFAULT_SERVER_PORT,
     apiKey,
     serverPassword,
-    catalog: createGatewayModelCatalog(models, gateway, modelAliases),
+    catalog: createGatewayModelCatalog(models, gateway, modelAliases, openAiModelAliases),
     gateway,
     aliasNames: new Set(modelAliases.map(alias => alias.name)),
     inferenceLogPath,

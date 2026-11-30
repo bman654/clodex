@@ -15,9 +15,11 @@ Two templates sign in to a ChatGPT plan, and they never share a record or a cred
   *registers* a client (`client_id=dynamic_agent_client`, `agent_name_hint=clodex`) and the callback
   carries the issued id (`oaiapp_…`), which is saved in the credential's `providerData.clientId` and
   used for the exchange, every refresh and revocation; a sign-in into a slot that already holds one
-  re-authorizes that slot's issued client instead, unless `--new-registration` asks for a new
-  registration (after clodex was disconnected in ChatGPT's settings, or for another ChatGPT account;
-  a failed re-authorization points there, a refused refresh does not). A per-host `ext_agent_host_id` lives in
+  re-authorizes that slot's issued client instead — measured to work even after clodex was disabled
+  in ChatGPT's settings — unless `--new-registration` asks for a new registration (when
+  re-authorization keeps failing, e.g. for another ChatGPT account; a failed re-authorization and an
+  `invalid_client` refresh point there, other refused refreshes do not). A disabled clodex shows up
+  as the usage-limit plan error below, whose hint names the setting. A per-host `ext_agent_host_id` lives in
   `CLODEX_HOME/chatgpt-host-id`. A grant without `chatgpt.tokens.use.direct` is refused before
   anything is saved, and that grant is revoked best effort. Its record is
   `{id: 'chatgpt', templateId: 'chatgpt'}`.
@@ -122,8 +124,12 @@ and refresh-token rotation transparently use the selected account, and the WebSo
 variable covers both ChatGPT sign-ins (`applySelectedOAuthAccounts`): when at least one provider has
 the slot, a provider with slots that lacks it is left out of the launch (disabled, listed in
 `blockedProviders`, its credential never read) with one warning naming it and the account; a
-provider with no slots keeps its default identity. When no provider has the slot it is a hard
-error. Neither case ever falls back silently to a default identity. Removing the provider queues
+provider with no slots keeps its default identity. When providers have slots but none has this
+one, it is a hard error. When no provider has any named slot, the variable is ignored (with a
+warning) and every provider uses its default sign-in. A provider with slots never falls back
+silently to its default identity. The provider list and account menus report a left-out provider
+as left out, not as a failed launch (`leftOut` on `resolveActiveAccount`), and `clodex models
+--json` omits its models. Removing the provider queues
 every slot credential for deletion.
 
 ## Sign in with ChatGPT is Claude Code only
@@ -144,6 +150,19 @@ read or upstream contacted:
   starts with `claude-cli/` (case-insensitive). Every Claude Code API request carries it, Agent-SDK
   runs included (2.1.325 bundle). It is a good-faith client check, not security. Claude Desktop and
   other Anthropic-format clients of the gateway therefore cannot use `chatgpt` models.
+
+**Plan errors that no retry can change.** `src/chatgpt-plan-errors.ts` lists OpenAI's final
+Subscription Sharing codes (`subscription_sharing_usage_limit_exceeded`, `…_user_not_eligible`,
+`…_route_not_supported`, `…_unsupported_capability`, `…_invalid_user`, and the two
+`chatpass_v2_*` codes). The WebSocket transport forwards such a code as the synthetic frame's
+`code`, with OpenAI's bounded message instead of the usual summary. The SIWC model wrapper marks
+the resulting `APICallError` not retryable, so the AI SDK sends it once. The gateways skip the OAuth
+401 refresh-and-resend for it, answer with its documented status plus `x-should-retry: false` (Claude
+Code's retry predicate honours that on a 429; verified in the 2.1.325 bundle), and append a hint to
+check https://chatgpt.com/settings/usage and that clodex is enabled in ChatGPT's settings. A
+disabled clodex was measured to surface as the usage-limit code. The retryable
+`…_usage_unavailable` and `…_user_unavailable` (503) and the Codex sign-in's `usage_limit_reached`
+are unchanged.
 
 The Codex sign-in and every other provider are untouched by this section.
 

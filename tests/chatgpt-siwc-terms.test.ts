@@ -1,4 +1,7 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import http from 'node:http';
 import net from 'node:net';
 import tls from 'node:tls';
@@ -171,6 +174,17 @@ async function mitmPost(port: number, model: string, userAgent: string | undefin
 const servedCount = () => vi.mocked(generateAnthropicResponse).mock.calls.length;
 
 afterEach(() => vi.clearAllMocks());
+
+// The MITM's certificate authority lives under the app home: keep it off the real one.
+let home: string;
+beforeAll(() => {
+  home = mkdtempSync(join(tmpdir(), 'clodex-siwc-terms-'));
+  vi.stubEnv('CLODEX_HOME', home);
+});
+afterAll(() => {
+  vi.unstubAllEnvs();
+  rmSync(home, { recursive: true, force: true });
+});
 
 describe('the registry boundary resolves the backend identity', () => {
   it('marks the chatgpt record siwc and the Codex record codex', () => {

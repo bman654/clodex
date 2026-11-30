@@ -80,9 +80,9 @@ Clodex avoids this. In proxy mode it uses an HTTP proxy to intercept requests bo
 
 ### ChatGPT plans and OpenAI's terms
 
-`clodex providers auth chatgpt` uses OpenAI's [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source) flow for open-source apps. clodex registers itself as a connected app under its own name, you approve it in the browser, and its requests go to the public OpenAI API (`api.openai.com`) and count against your ChatGPT plan's usage. You can review that usage at [chatgpt.com/settings/usage](https://chatgpt.com/settings/usage) and disconnect clodex from your ChatGPT settings at any time. The access token lasts an hour and clodex renews it automatically; the sign-in stays valid as long as clodex is used at least once every 30 days.
+`clodex providers auth chatgpt` uses OpenAI's [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source) flow for open-source apps. clodex registers itself as a connected app under its own name, you approve it in the browser, and its requests go to the public OpenAI API (`api.openai.com`) and count against your ChatGPT plan's usage. You can review that usage at [chatgpt.com/settings/usage](https://chatgpt.com/settings/usage), and clodex is listed in your ChatGPT settings, where you can disable it. The access token lasts an hour and clodex renews it automatically; according to OpenAI's documentation, the sign-in stays valid as long as clodex is used at least once every 30 days.
 
-`clodex providers remove chatgpt` signs clodex out at OpenAI as well as deleting the local token. The "clodex" app registration itself stays in your ChatGPT settings until you remove it there, and signing in again after a removal registers clodex anew, so you may see more than one "clodex" entry; the older ones can be removed.
+`clodex providers remove chatgpt` deletes the local token and asks OpenAI to revoke it, and tells you if OpenAI did not confirm the revocation. The "clodex" entry stays listed in your ChatGPT settings, where it can be disabled but not deleted. Signing in again after a removal registers clodex anew, so you may see more than one "clodex" entry there.
 
 #### ChatGPT plan: Claude Code only
 
@@ -100,11 +100,13 @@ The older `openai-oauth` provider signs in with the Codex CLI's identity and tal
 
 ```bash
 clodex providers auth chatgpt                           # sign in once
+clodex models                                           # add the "ChatGPT" models you use as favorites
 clodex models --alias sol=clodex:chatgpt:gpt-6.2-sol    # re-point each alias you use
-clodex models                                           # swap favorites to the "ChatGPT" provider
 clodex patch                                            # if you patch Claude Code, re-run it
 clodex providers remove openai-oauth                    # optional, once you no longer need it
 ```
+
+An alias can only point at a favorite, which is why the favorites come first.
 
 Both providers can stay configured side by side; their models differ only in the provider part of the name (`clodex:openai-oauth:…` versus `clodex:chatgpt:…`). Additional ChatGPT accounts work the same way as before: `clodex providers auth chatgpt --account work`, selected at launch with `CLODEX_OAUTH_ACCOUNT=work`. That variable applies to both ChatGPT providers. If only one of them has an account with that name, the other is left out of that launch, with a warning naming it; a provider with no named accounts still runs on its own sign-in. clodex refuses to launch only when neither provider has the name.
 
@@ -377,7 +379,7 @@ Two things worth knowing about the numbers:
 | --- | --- |
 | *(none)* | Provider hub wizard |
 | `add` | Add OpenAI, OpenCode Go or Ollama Cloud with an API key, add a custom OpenAI-compatible server by base URL, or sign in with ChatGPT |
-| `auth chatgpt` | Sign in with your ChatGPT plan through Sign in with ChatGPT (browser; `--account <name>` for an additional account; `--new-registration` to register clodex anew after disconnecting it in ChatGPT's settings or switching ChatGPT accounts. clodex may then appear twice in those settings; remove the old entry there) |
+| `auth chatgpt` | Sign in with your ChatGPT plan through Sign in with ChatGPT (browser; `--account <name>` for an additional account; `--new-registration` to register clodex anew if signing in again keeps failing, or to move a sign-in to another ChatGPT account. clodex may then appear twice in ChatGPT's settings; the old entry can be disabled there) |
 | `auth openai` | **Deprecated.** The older Codex sign-in for ChatGPT plans (device code; `--browser` for workspaces that disable device codes). Use `auth chatgpt` for new setups |
 | `list` | Show configured providers |
 | `remove <id>` | Remove a provider by id |
@@ -650,7 +652,7 @@ clodex --version    # version
 - Cost display inside Claude Code is inaccurate for routed third-party models (Claude Code applies its own pricing table).
 - In the endpoint-mode switch menu, the displayed context window reflects the launch model and does not update on live `/model` switches (Claude Code fetches window metadata once at startup). Proxy mode with `clodex patch` reports correct per-model windows.
 - ChatGPT-plan routes require `store:false` upstream; some OpenAI cache controls are intentionally omitted on them because they returned empty responses (Codex sign-in) or are rejected (`chatgpt`) during compatibility testing.
-- `clodex providers auth chatgpt` needs a browser on the same machine as clodex, because ChatGPT redirects back to `127.0.0.1`; OpenAI offers no device-code sign-in for it. Over SSH, sign in on a machine with a browser, or use the deprecated `clodex providers auth openai` device-code sign-in.
+- `clodex providers auth chatgpt` needs a browser on the same machine as clodex, because ChatGPT redirects back to `127.0.0.1`; OpenAI offers no device-code sign-in for it. Over SSH, forward the callback port before signing in (`ssh -L 1455:127.0.0.1:1455 <host>`), then open the printed sign-in URL in your local browser; if port 1455 was busy on the remote machine, forward the port shown in the URL's `redirect_uri` instead.
 - `chatgpt` models are served to Claude Code only (see [ChatGPT plan: Claude Code only](#chatgpt-plan-claude-code-only)).
 - If you belong to more than one ChatGPT workspace, the workspace is chosen on OpenAI's consent screen when you sign in; clodex has not been tested with a multi-workspace account.
 

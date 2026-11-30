@@ -4,6 +4,8 @@
 
 import { projectNativeEffort } from './patch-transforms.js';
 import { buildDesiredPatchConfig, type PatchModelMeta } from './patcher.js';
+import { loadRegistry } from './registry/io.js';
+import { applySelectedOAuthAccounts } from './registry/materialize.js';
 
 export interface ModelContextMetadata {
   /** Which stop produced these numbers: `standard`, `max`, or an explicit count. */
@@ -101,17 +103,35 @@ function metadataFor(id: string, meta: PatchModelMeta, aliases: string[]): Model
  * Resolved metadata for every saved favourite, in the same order `--list` prints.
  *
  * Session-aware: a launch-scoped `--context` is reported here, because this surface
- * describes what the current run resolves to rather than what is baked into a binary.
+ * describes what the current run resolves to rather than what is baked into a binary —
+ * including the providers this session's account selection leaves out.
  */
 export function buildModelMetadata(): ModelMetadata[] {
   const desired = buildDesiredPatchConfig({ sessionStops: true });
-  return Object.entries(desired.config).map(([id, entry]) =>
-    metadataFor(
-      id,
-      desired.metaById[id] ?? {},
-      entry.alias === undefined ? [] : [entry.alias, ...(entry.moreAliases ?? [])],
-    ),
-  );
+  const excluded = providersExcludedThisSession();
+  return Object.entries(desired.config)
+    .filter(([id]) => !excluded.has(desired.metaById[id]?.providerId ?? /^clodex:([^:]+):/.exec(id)?.[1] ?? ''))
+    .map(([id, entry]) =>
+      metadataFor(
+        id,
+        desired.metaById[id] ?? {},
+        entry.alias === undefined ? [] : [entry.alias, ...(entry.moreAliases ?? [])],
+      ),
+    );
+}
+
+/**
+ * Providers this session's `CLODEX_OAUTH_ACCOUNT` leaves out of a launch (one ChatGPT
+ * sign-in has the named account, the other does not), so their models are not reported as
+ * usable. A selection no provider can satisfy fails the launch itself; that is reported
+ * there, and this listing stays as it was.
+ */
+function providersExcludedThisSession(): ReadonlySet<string> {
+  try {
+    return new Set(applySelectedOAuthAccounts(loadRegistry().providers).excluded.keys());
+  } catch {
+    return new Set();
+  }
 }
 
 /** One line, so a shell can capture it straight into a variable. */

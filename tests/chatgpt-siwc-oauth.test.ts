@@ -453,12 +453,19 @@ describe('sign-in security guards', () => {
     expect(error.message).not.toContain('MARKER');
   });
 
-  it.each([
+  const hostileCodes = [
     ['control characters', 'invalid_grant\u001b[31m'],
     ['more than 64 characters', 'x'.repeat(65)],
     ['spaces', 'invalid grant'],
-  ])('does not print an error code with %s', async (_label, code) => {
-    vi.mocked(global.fetch).mockResolvedValueOnce(jsonResponse({ error: code }, 400));
+  ] as const;
+  const bodyShapes = [
+    ['flat', (code: string) => ({ error: code })],
+    ['nested', (code: string) => ({ error: { message: 'm', type: 'invalid_request_error', code } })],
+    ['top-level', (code: string) => ({ code, message: 'm' })],
+  ] as const;
+  it.each(bodyShapes.flatMap(([shape, body]) => hostileCodes.map(([label, code]) => [shape, label, body(code)] as const)))(
+    'does not print an error code in the %s shape with %s', async (_shape, _label, body) => {
+    vi.mocked(global.fetch).mockResolvedValueOnce(jsonResponse(body, 400));
     const error = await refreshSiwcAccessToken('r1', ISSUED).catch(err => err as Error);
     expect(error.message).toBe('ChatGPT token refresh failed (400)');
   });
@@ -553,7 +560,16 @@ describe('sign-in security guards', () => {
     expect((post![1] as RequestInit).redirect).toBe('error');
   });
 
-  it('revokes the just-issued grant when the plan scope is missing', async () => {
+  it('does not revoke on a re-authorization whose plan scope is missing: the slot\'s sign-in shares that grant', async () => {
+    vi.mocked(global.fetch)
+      .mockResolvedValueOnce(jsonResponse({ access_token: 'opaque', refresh_token: 'refresh-no-plan', expires_in: 3600, scope: 'openid' }));
+    await expect(runSiwcBrowserFlow(({ url }) => {
+      void hitCallback(url, state => `code=c&state=${encodeURIComponent(state)}&client_id=${ISSUED}`);
+    }, { savedClientId: ISSUED, ports: [0], timeoutMs: 2_000 })).rejects.toThrow('scope is missing');
+    expect(vi.mocked(global.fetch)).toHaveBeenCalledOnce();
+  });
+
+  it('revokes the just-issued grant of a new registration when the plan scope is missing', async () => {
     vi.mocked(global.fetch)
       .mockResolvedValueOnce(jsonResponse({ access_token: 'opaque', refresh_token: 'refresh-no-plan', expires_in: 3600, scope: 'openid' }))
       .mockResolvedValueOnce(jsonResponse({ revocation_endpoint: 'https://auth.openai.com/oauth/revoke' }))
@@ -569,6 +585,29 @@ describe('sign-in security guards', () => {
 });
 
 describe('browser page and re-authorization failures', () => {
+  it.each([
+    ['a timeout after a callback with another state', async (url: string) => {
+      await hitCallback(url, () => `code=c&state=not-this-flow&client_id=${ISSUED}`);
+    }, 100],
+    ['an error redirect ending in a full stop', async (url: string) => {
+      await hitCallback(url, state => `error=${encodeURIComponent('Refused.')}&state=${encodeURIComponent(state)}`);
+    }, 2_000],
+  ])('joins the re-authorization hint to %s with one full stop', async (_label, act, timeoutMs) => {
+    const error = await runSiwcBrowserFlow(({ url }) => { void act(url); }, {
+      savedClientId: ISSUED, ports: [0], timeoutMs,
+    }).catch(err => err as Error);
+    expect(error.message).toContain(' If signing in again keeps failing');
+    expect(error.message).not.toMatch(/\.\./);
+  });
+
+  it('says re-signing in reuses the registration, and that the earlier entry can be disabled', async () => {
+    const error = await runSiwcBrowserFlow(() => {}, { savedClientId: ISSUED, ports: [0], timeoutMs: 50 })
+      .catch(err => err as Error);
+    expect(error.message).toContain('If signing in again keeps failing');
+    expect(error.message).toContain('the earlier entry can be disabled there');
+    expect(error.message).not.toContain('disconnected');
+  });
+
   it('shows a neutral page, not a success claim, before the exchange and scope check have run', async () => {
     vi.mocked(global.fetch).mockResolvedValueOnce(tokenOk());
     let page = '';

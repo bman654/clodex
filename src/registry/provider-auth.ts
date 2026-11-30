@@ -16,6 +16,7 @@ import { OAUTH_ACCOUNT_ENV } from '../oauth-account-selection.js';
 import { credentialInstanceAuthRef } from '../credential-helper.js';
 import { runOpenAiBrowserFlow, runOpenAiDeviceCodeFlow } from '../oauth/openai.js';
 import {
+  revokeSiwcRefreshToken,
   runSiwcBrowserFlow,
   SIWC_CLIENT_ID_KEY,
   siwcClientIdFromCredential,
@@ -61,8 +62,8 @@ export interface ProviderAuthOptions {
   method?: ProviderAuthMethod;
   /**
    * Sign in with ChatGPT only: register the slot anew instead of re-authorizing the app
-   * registration its current sign-in holds — the repair when that registration was
-   * disconnected in ChatGPT's settings or belongs to another ChatGPT account.
+   * registration its current sign-in holds — the repair when re-authorizing keeps failing,
+   * for example because the sign-in is for another ChatGPT account.
    */
   newRegistration?: boolean;
   /** Named account slot; stores a disjoint credential without touching the default. */
@@ -168,6 +169,35 @@ function callbackPortOf(authorizeUrl: string): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+/** The sign-in a slot holds now, as what revoking it needs, if it holds a usable one. */
+async function currentSiwcSignIn(
+  authRef: string | undefined,
+): Promise<{ refreshToken: string; clientId: string } | undefined> {
+  if (!authRef) return undefined;
+  try {
+    const stored = await readStoredProviderOAuthCredential(authRef);
+    const clientId = stored ? siwcClientIdFromCredential(stored) : undefined;
+    return stored?.refresh && clientId ? { refreshToken: stored.refresh, clientId } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * After `--new-registration` saved its sign-in: the slot's previous registration is still a
+ * live grant at OpenAI, so sign it out (best effort) and say where its entry stays listed.
+ * Only when the registration really changed — revoking a token of the client just signed
+ * in may end that client's whole grant (see crud.ts).
+ */
+async function retireReplacedSiwcRegistration(
+  replaced: { refreshToken: string; clientId: string } | undefined,
+  cred: StoredOAuthCredential,
+): Promise<void> {
+  if (!replaced || replaced.clientId === siwcClientIdFromCredential(cred)) return;
+  await revokeSiwcRefreshToken(replaced.refreshToken, replaced.clientId).catch(() => false);
+  p.log.info('The earlier clodex entry stays listed in ChatGPT\'s settings; you can disable it there.');
 }
 
 /** The issued client id of the sign-in a slot holds now, if it holds a usable one. */
@@ -490,6 +520,7 @@ export async function authenticateProvider(
   }
 
   let cred: StoredOAuthCredential;
+  let replacedSiwcSignIn: { refreshToken: string; clientId: string } | undefined;
   if (siwc) {
     // Re-authorize the slot's own registration when it has one; the slot is read
     // here, before the ceremony, and the locked save below stays authoritative.
@@ -499,6 +530,7 @@ export async function authenticateProvider(
         ? getOAuthAccountSlot(current, accountName)?.authRef
         : providerDefaultAuthRef(current)
       : undefined;
+    replacedSiwcSignIn = options.newRegistration ? await currentSiwcSignIn(slotAuthRef) : undefined;
     cred = await runChatGptSiwcSignIn(
       options.newRegistration ? undefined : await savedSiwcClientId(slotAuthRef),
       accountName,
@@ -509,6 +541,7 @@ export async function authenticateProvider(
       : await runNativeDeviceCode(providerId);
   }
   const persisted = await persistNativeOAuthCredential(providerId, cred, accountName);
+  await retireReplacedSiwcRegistration(replacedSiwcSignIn, cred);
 
   const refreshSpinner = p.spinner();
   refreshSpinner.start('Refreshing model list...');
@@ -572,13 +605,15 @@ ${pc.bold('Sign in with ChatGPT (recommended):')}
             ssh -L 1455:127.0.0.1:1455 <host> — then open the printed URL in
             your local browser (if 1455 was busy, forward the port shown in the
             URL's redirect_uri). OpenAI's terms let clodex offer these models to
-            Claude Code only. Disconnect clodex any time in ChatGPT's settings.
+            Claude Code only. You can disable clodex any time in ChatGPT's
+            settings; while it is disabled, requests fail with a usage-limit
+            error.
 
-  Signing in again re-authorizes the same app registration. If that fails
-  because clodex was disconnected in ChatGPT's settings, or the sign-in is for
-  a different ChatGPT account:
+  Signing in again reuses the same app registration. If that keeps failing,
+  for example because the sign-in is for a different ChatGPT account:
   --new-registration   register the slot anew. clodex may then appear twice in
-                       ChatGPT's settings; you can remove the old entry there.
+                       ChatGPT's settings; the earlier entry can be disabled
+                       there.
 
 ${pc.bold('Codex sign-in (deprecated):')}
   openai    ChatGPT Plus/Pro through the Codex client's sign-in. Still works;
@@ -589,5 +624,11 @@ ${pc.bold('Codex sign-in (deprecated):')}
 ${pc.bold('Named accounts:')}
   --account <name>   store an additional ChatGPT account under a named slot
                      (the default sign-in is untouched). Select one at launch:
-                     CLODEX_OAUTH_ACCOUNT=work clodex claude`;
+                     CLODEX_OAUTH_ACCOUNT=work clodex claude
+                     The variable covers both ChatGPT sign-ins. If one has the
+                     account, the other is left out of the launch if it has
+                     named accounts but not this one (with a warning). If
+                     neither has it, a sign-in with named accounts fails the
+                     launch. A sign-in with no named accounts ignores the
+                     variable and uses its default sign-in.`;
 }

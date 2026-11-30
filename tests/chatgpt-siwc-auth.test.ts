@@ -28,6 +28,7 @@ vi.mock('../src/oauth/chatgpt-siwc.js', async original => ({
     tokens: { access_token: 'siwc-access', refresh_token: 'siwc-refresh', expires_in: 3600, scope: 'chatgpt.tokens.use.direct' },
     clientId: opts.savedClientId ?? 'oaiapp_new_registration',
   })),
+  revokeSiwcRefreshToken: vi.fn(async () => true),
 }));
 vi.mock('../src/env.js', async original => {
   const actual = await original<typeof import('../src/env.js')>();
@@ -70,7 +71,7 @@ vi.mock('../src/registry/lock.js', () => ({
 
 import * as prompts from '@clack/prompts';
 import { runOpenAiDeviceCodeFlow } from '../src/oauth/openai.js';
-import { runSiwcBrowserFlow } from '../src/oauth/chatgpt-siwc.js';
+import { revokeSiwcRefreshToken, runSiwcBrowserFlow } from '../src/oauth/chatgpt-siwc.js';
 import { authenticateProvider, providerAuthHelpText } from '../src/registry/provider-auth.js';
 import { printOAuthBrowserPanel } from '../src/ui.js';
 
@@ -185,20 +186,72 @@ describe('sign-in guidance', () => {
 });
 
 describe('--new-registration', () => {
-  it('registers anew instead of re-authorizing the saved client, for the default sign-in and a slot', async () => {
-    await authenticateProvider('chatgpt');
-    await authenticateProvider('chatgpt', { newRegistration: true });
-    expect(vi.mocked(runSiwcBrowserFlow).mock.calls[1]![1]).toEqual({ savedClientId: undefined });
+  const registration = (clientId: string, refresh: string) => ({
+    tokens: { access_token: `${clientId}-access`, refresh_token: refresh, expires_in: 3600, scope: 'chatgpt.tokens.use.direct' },
+    clientId,
+  });
+  const retiredNote = () => vi.mocked(prompts.log.info).mock.calls
+    .filter(([message]) => String(message).includes('earlier clodex entry stays listed'));
 
-    vi.mocked(runSiwcBrowserFlow).mockResolvedValueOnce({
-      tokens: { access_token: 'w', refresh_token: 'w', expires_in: 3600 }, clientId: 'oaiapp_work',
+  it('registers anew, then signs the replaced registration out and says where it stays listed', async () => {
+    vi.mocked(runSiwcBrowserFlow)
+      .mockResolvedValueOnce(registration('oaiapp_OLD', 'R-old'))
+      .mockResolvedValueOnce(registration('oaiapp_NEW', 'R-new'));
+    await authenticateProvider('chatgpt');
+    // Recorded, not asserted, inside the mock: the production call swallows a throw there.
+    let heldWhenRevoked: string | undefined;
+    vi.mocked(revokeSiwcRefreshToken).mockImplementationOnce(async () => {
+      const entry = registryState.current.providers[0]!;
+      heldWhenRevoked = JSON.parse(stored.get(entry.authRef)!).refresh;
+      return true;
     });
+    await authenticateProvider('chatgpt', { newRegistration: true });
+    // After the save: the slot already holds the new sign-in when the old one is revoked.
+    expect(heldWhenRevoked).toBe('R-new');
+
+    expect(vi.mocked(runSiwcBrowserFlow).mock.calls[1]![1]).toEqual({ savedClientId: undefined });
+    const entry = registryState.current.providers[0]!;
+    expect(JSON.parse(stored.get(entry.authRef)!).providerData).toEqual({ clientId: 'oaiapp_NEW' });
+    expect(vi.mocked(revokeSiwcRefreshToken).mock.calls).toEqual([['R-old', 'oaiapp_OLD']]);
+    expect(retiredNote()).toHaveLength(1);
+  });
+
+  it('does the same for a named slot, leaving the default sign-in alone', async () => {
+    vi.mocked(runSiwcBrowserFlow)
+      .mockResolvedValueOnce(registration('oaiapp_DEFAULT', 'R-default'))
+      .mockResolvedValueOnce(registration('oaiapp_WORK_OLD', 'R-work-old'))
+      .mockResolvedValueOnce(registration('oaiapp_WORK_NEW', 'R-work-new'));
+    await authenticateProvider('chatgpt');
     await authenticateProvider('chatgpt', { account: 'work' });
     await authenticateProvider('chatgpt', { account: 'work', newRegistration: true });
-    expect(vi.mocked(runSiwcBrowserFlow).mock.calls[3]![1]).toEqual({ savedClientId: undefined, account: 'work' });
-    // The new registration replaces the saved one.
-    const entry = registryState.current.providers[0]!;
-    expect(JSON.parse(stored.get(entry.authRef)!).providerData).toEqual({ clientId: 'oaiapp_new_registration' });
+    expect(vi.mocked(runSiwcBrowserFlow).mock.calls[2]![1]).toEqual({ savedClientId: undefined, account: 'work' });
+    expect(vi.mocked(revokeSiwcRefreshToken).mock.calls).toEqual([['R-work-old', 'oaiapp_WORK_OLD']]);
+  });
+
+  it('revokes nothing when OpenAI hands back the same registration', async () => {
+    vi.mocked(runSiwcBrowserFlow)
+      .mockResolvedValueOnce(registration('oaiapp_SAME', 'R-1'))
+      .mockResolvedValueOnce(registration('oaiapp_SAME', 'R-2'));
+    await authenticateProvider('chatgpt');
+    await authenticateProvider('chatgpt', { newRegistration: true });
+    expect(revokeSiwcRefreshToken).not.toHaveBeenCalled();
+    expect(retiredNote()).toHaveLength(0);
+  });
+
+  it('revokes nothing on an ordinary re-authorization', async () => {
+    await authenticateProvider('chatgpt');
+    await authenticateProvider('chatgpt');
+    expect(revokeSiwcRefreshToken).not.toHaveBeenCalled();
+  });
+
+  it('still succeeds when the old registration cannot be signed out', async () => {
+    vi.mocked(runSiwcBrowserFlow)
+      .mockResolvedValueOnce(registration('oaiapp_OLD', 'R-old'))
+      .mockResolvedValueOnce(registration('oaiapp_NEW', 'R-new'));
+    vi.mocked(revokeSiwcRefreshToken).mockRejectedValueOnce(new Error('network down'));
+    await authenticateProvider('chatgpt');
+    await expect(authenticateProvider('chatgpt', { newRegistration: true })).resolves.toBeDefined();
+    expect(retiredNote()).toHaveLength(1);
   });
 
   it('is refused for any provider other than chatgpt, before any sign-in', async () => {

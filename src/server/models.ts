@@ -191,6 +191,12 @@ export function createGatewayModelCatalog(
   models: ServerModelInfo[],
   opts?: GatewayModelOptions,
   modelAliases?: ModelAlias[],
+  /**
+   * Aliases for the `openAi` view, when they differ: one that collides with a Sign in with
+   * ChatGPT model id is inactive on the Anthropic side but still valid on the OpenAI side,
+   * which never serves that model. Defaults to `modelAliases`.
+   */
+  openAiModelAliases?: ModelAlias[],
 ): ModelCatalog {
   const byId = new Map<string, ServerModelInfo>();
   for (const model of models) {
@@ -224,7 +230,7 @@ export function createGatewayModelCatalog(
     refusal: (id: string) => refusals.get(id),
     ...(openAiModels.length === models.length
       ? {}
-      : { openAi: createGatewayModelCatalog(openAiModels, opts, modelAliases) }),
+      : { openAi: createGatewayModelCatalog(openAiModels, opts, openAiModelAliases ?? modelAliases) }),
   };
 }
 

@@ -73,14 +73,20 @@ export function siwcReauthHint(account?: string): string {
 }
 
 /**
- * What to do when re-authorizing a slot's saved registration fails: register that slot
- * anew. Re-authorization can fail because clodex was disconnected in ChatGPT's settings
- * or because the browser is signed in to another ChatGPT account.
+ * What to do when re-authorizing a slot's saved registration keeps failing: register that
+ * slot anew. Signing in again normally reuses the saved registration — measured live, even
+ * after clodex was disabled in ChatGPT's settings (a disabled clodex then shows up as the
+ * usage-limit error, whose hint says where to re-enable it; see chatgpt-plan-errors.ts).
  */
 export function siwcNewRegistrationHint(account?: string): string {
-  return ' If clodex was disconnected in ChatGPT\'s settings, or this sign-in is for a different '
-    + `ChatGPT account, register it anew: ${siwcReauthHint(account)} --new-registration. clodex may `
-    + 'then appear twice in ChatGPT\'s settings; you can remove the old entry there.';
+  return ' If signing in again keeps failing — for example because this sign-in is for a different '
+    + `ChatGPT account — register clodex anew: ${siwcReauthHint(account)} --new-registration. `
+    + 'clodex may then appear twice in ChatGPT\'s settings; the earlier entry can be disabled there.';
+}
+
+/** `text` ending in exactly one full stop, so a hint can follow it. */
+function asSentence(text: string): string {
+  return text.endsWith('.') ? text : `${text}.`;
 }
 
 /**
@@ -388,10 +394,9 @@ export async function runSiwcBrowserFlow(
     try {
       params = await server.waitForCallback(opts.timeoutMs);
     } catch (error) {
-      // An authorization server shows its own error page for a client it no longer knows
-      // and never redirects back, so a re-authorization can only end in this timeout.
+      // A re-authorization the browser never completes ends here; point at the repair.
       if (reauthHint && error instanceof Error && error.message.startsWith('OAuth timeout')) {
-        throw new Error(`${error.message}.${reauthHint}`, { cause: error });
+        throw new Error(`${asSentence(error.message)}${reauthHint}`, { cause: error });
       }
       throw error;
     }
@@ -400,7 +405,7 @@ export async function runSiwcBrowserFlow(
     }
     if (params.error) {
       // The callback query is browser-supplied text; strip control characters before printing.
-      throw new Error(`ChatGPT sign-in failed: ${printableServerText(params.error).slice(0, 200)}.${reauthHint}`);
+      throw new Error(`${asSentence(`ChatGPT sign-in failed: ${printableServerText(params.error).slice(0, 200)}`)}${reauthHint}`);
     }
     if (!params.code) throw new Error('ChatGPT sign-in returned no authorization code');
     // Backstop only: the listener already refuses a callback carrying another state.
@@ -417,8 +422,12 @@ export async function runSiwcBrowserFlow(
     try {
       assertSiwcPlanScope(tokens, params.scope);
     } catch (error) {
-      // Nothing is saved, so do not leave the grant live behind the user's back.
-      if (tokens.refresh_token) await revokeSiwcRefreshToken(tokens.refresh_token, clientId);
+      // Nothing is saved, so do not leave a new registration's grant live behind the user's
+      // back. Not on a re-authorization: the slot still holds a working sign-in of that same
+      // client, and revoking one of its tokens may end the whole grant (see crud.ts).
+      if (tokens.refresh_token && opts.savedClientId === undefined) {
+        await revokeSiwcRefreshToken(tokens.refresh_token, clientId);
+      }
       throw error;
     }
     return { tokens, clientId };
