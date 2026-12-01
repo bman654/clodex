@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.22.0](https://github.com/bman654/clodex/compare/v2.21.9...v2.22.0) (2026-12-01)
+
+
+### Features
+
+* **auth:** sign in with ChatGPT through OpenAI's official app sign-in ([#351](https://github.com/bman654/clodex/issues/351)) ([b4f1b0f](https://github.com/bman654/clodex/commit/b4f1b0f512bf05a2a51f355ca13dd037dbd09d3a))
+
 ## [2.21.9](https://github.com/bman654/clodex/compare/v2.21.8...v2.21.9) (2026-11-17)
 
 
