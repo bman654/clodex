@@ -51,9 +51,11 @@ commits and the provider lock is released). `remoteSignOut` is `confirmed` only 
 was read and revoked, `none` when no sign-in held a refresh token, and `unconfirmed` otherwise — a
 sign-in that could not be read or has no issued client id may still hold a live grant.
 Revocation, in full (`captureSiwcSignOuts` in `crud.ts`): removal revokes every sign-in;
-`--new-registration` revokes the sign-in it replaced, after the new one is saved, when the client id
-changed; a refused new registration is revoked; a re-authorization never revokes, because it signs
-in as the client the slot already holds. Measured live: revoking a refresh token through the
+`--new-registration` revokes the sign-in its save displaced (read under the lock that publishes the
+new one, so overlapping runs each retire their own), after the new one is saved, when the client id
+changed; a new registration refused for its plan scope is revoked, except when the returned client
+is one the slot already holds; a re-authorization never revokes, because it signs in as the client
+the slot already holds. The rule throughout: never revoke a token of a client the slot still holds. Measured live: revoking a refresh token through the
 discovered endpoint returned success, and both that refresh token (then `invalid_grant` /
 `refresh_token_invalidated`) and its access token (then 401 on `/v1/models`) stopped working.
 Whether it also ends other sign-ins of the same registration is unmeasured.

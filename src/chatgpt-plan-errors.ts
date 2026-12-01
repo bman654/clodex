@@ -74,15 +74,18 @@ export function chatGptPlanTerminalCode(err: unknown): string | undefined {
 const MAX_PLAN_ERROR_MESSAGE_CHARS = 300;
 
 /**
- * OpenAI's message for a terminal plan error, made safe to show: first line, control
- * characters dropped, bounded. It is documented, fixed text ("The ChatGPT user has reached
+ * OpenAI's message for a terminal plan error, made safe to show: first line, control,
+ * bidi and line-separator characters dropped, bounded. It is documented, fixed text ("The ChatGPT user has reached
  * their Subscription Sharing usage limit…"), and it is the only place the user learns what
  * happened, so unlike other failure terminals it is passed on rather than summarised.
  */
 export function boundedChatGptPlanErrorMessage(message: unknown): string | undefined {
   if (typeof message !== 'string') return undefined;
-  // eslint-disable-next-line no-control-regex
-  const line = (message.split(/\r?\n/)[0] ?? '').replace(/[\u0000-\u001f\u007f-\u009f]/g, '').trim();
+  // C0/C1 controls, Unicode bidi overrides and isolates, and the line/paragraph separators:
+  // upstream text must not be able to reorder or break the terminal line it lands on.
+  const line = (message.split(/\r?\n/)[0] ?? '')
+    .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, '')
+    .trim();
   if (!line) return undefined;
   const chars = [...line];
   return chars.length <= MAX_PLAN_ERROR_MESSAGE_CHARS

@@ -187,8 +187,9 @@ async function currentSiwcSignIn(
 }
 
 /**
- * After `--new-registration` saved its sign-in: the slot's previous registration is still a
- * live grant at OpenAI, so sign it out (best effort) and say where its entry stays listed.
+ * After `--new-registration` saved its sign-in: the sign-in that save displaced (captured
+ * under the same lock) is still a live grant at OpenAI, so sign it out (best effort) and say
+ * where its entry stays listed.
  * Only when the registration really changed — revoking a token of the client just signed
  * in may end that client's whole grant (see crud.ts).
  */
@@ -402,11 +403,22 @@ async function persistNativeOAuthCredential(
   providerId: string,
   cred: StoredOAuthCredential,
   accountName?: string,
-): Promise<{ registryProvider: RegistryProvider; credentialCleanupPending: boolean }> {
+  /**
+   * `--new-registration`: also return the Sign in with ChatGPT sign-in this save displaces,
+   * read under the same locks that publish the new one — so two overlapping runs on one
+   * slot each see the sign-in the other just saved, not the one both started from.
+   */
+  captureDisplacedSiwc = false,
+): Promise<{
+  registryProvider: RegistryProvider;
+  credentialCleanupPending: boolean;
+  displacedSiwcSignIn?: { refreshToken: string; clientId: string };
+}> {
   const registryId = toOAuthRegistryId(providerId);
   const account = accountName
     ? `oauth:provider:${registryId}:account:${accountName}`
     : `oauth:provider:${registryId}`;
+  let displacedSiwcSignIn: { refreshToken: string; clientId: string } | undefined;
   const registryProvider = await withProviderMutationLock(registryId, async () => {
     const existingAuthRef = await withRegistryWriteLock(
       () => {
@@ -434,6 +446,7 @@ async function persistNativeOAuthCredential(
     );
     const authRef = credentialInstanceAuthRef(account);
     return withCredentialMutationLock(authRef, async () => {
+      if (captureDisplacedSiwc) displacedSiwcSignIn = await currentSiwcSignIn(existingAuthRef);
       await journalCredentialWrite(authRef);
       let diagMsg = '';
       const saved =
@@ -468,6 +481,7 @@ async function persistNativeOAuthCredential(
   return {
     registryProvider,
     credentialCleanupPending,
+    ...(displacedSiwcSignIn ? { displacedSiwcSignIn } : {}),
   };
 }
 
@@ -521,7 +535,6 @@ export async function authenticateProvider(
   }
 
   let cred: StoredOAuthCredential;
-  let replacedSiwcSignIn: { refreshToken: string; clientId: string } | undefined;
   if (siwc) {
     // Re-authorize the slot's own registration when it has one; the slot is read
     // here, before the ceremony, and the locked save below stays authoritative.
@@ -532,7 +545,6 @@ export async function authenticateProvider(
         : providerDefaultAuthRef(current)
       : undefined;
     const slotClientId = await savedSiwcClientId(slotAuthRef);
-    replacedSiwcSignIn = options.newRegistration ? await currentSiwcSignIn(slotAuthRef) : undefined;
     cred = await runChatGptSiwcSignIn(
       options.newRegistration ? undefined : slotClientId,
       accountName,
@@ -543,8 +555,14 @@ export async function authenticateProvider(
       ? await runNativeBrowserSignIn(providerId)
       : await runNativeDeviceCode(providerId);
   }
-  const persisted = await persistNativeOAuthCredential(providerId, cred, accountName);
-  await retireReplacedSiwcRegistration(replacedSiwcSignIn, cred);
+  const persisted = await persistNativeOAuthCredential(
+    providerId,
+    cred,
+    accountName,
+    siwc && options.newRegistration === true,
+  );
+  // After the save, never before: a revoked token is dead at once.
+  await retireReplacedSiwcRegistration(persisted.displacedSiwcSignIn, cred);
 
   const refreshSpinner = p.spinner();
   refreshSpinner.start('Refreshing model list...');

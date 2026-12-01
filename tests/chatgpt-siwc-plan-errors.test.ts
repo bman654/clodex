@@ -15,7 +15,13 @@ import { PassThrough } from 'node:stream';
 // socket replays a frame sequence captured live on 2026-11-30.
 
 type Script = (socket: FakeWebSocket) => void;
-interface UpgradeRefusal { status: number; body: string; headers?: Record<string, string> }
+interface UpgradeRefusal {
+  status: number;
+  body: string;
+  headers?: Record<string, string>;
+  /** Leave the body open after writing it, as a stalled server would. */
+  stall?: boolean;
+}
 const state = vi.hoisted(() => ({
   sockets: [] as FakeWebSocket[],
   script: undefined as Script | undefined,
@@ -44,7 +50,8 @@ class FakeWebSocket extends EventEmitter {
         return;
       }
       const response = Object.assign(new PassThrough(), { statusCode: refusal.status, headers: refusal.headers ?? {} });
-      response.end(refusal.body);
+      if (refusal.stall) response.write(refusal.body);
+      else response.end(refusal.body);
       this.emit('unexpected-response', {}, response);
     });
   }
@@ -348,6 +355,15 @@ describe('OpenAI\'s message is shown, made safe', () => {
     expect(boundedChatGptPlanErrorMessage('   ')).toBeUndefined();
   });
 
+  it.each([
+    ['bidi overrides', '\u202eLimit\u202c reached.'],
+    ['bidi isolates', '\u2066Limit\u2069 reached.'],
+    ['a line separator', 'Limit\u2028 reached.'],
+    ['a paragraph separator', 'Limit\u2029 reached.'],
+  ])('drops %s', (_label, text) => {
+    expect(boundedChatGptPlanErrorMessage(text)).toBe('Limit reached.');
+  });
+
   it('reaches the client without the control characters', async () => {
     state.script = planFailure('subscription_sharing_usage_limit_exceeded', 'Usage limit\u0007 reached.');
     const reply = await launchGateway(false);
@@ -379,6 +395,28 @@ describe('a final plan error on the WebSocket upgrade itself', () => {
       expect(message).toContain(CHATGPT_PLAN_ERROR_HINT);
     }
   });
+
+  // Only the first 4 KB is read. A body whose final code sits past that is not recognized,
+  // which is what pins the cap: read further and the code would be found.
+  it('reads no more than the first 4 KB of the body', async () => {
+    const padded = JSON.stringify({ error: { message: 'x'.repeat(5_000), code: 'subscription_sharing_user_not_eligible' } });
+    state.upgrade = { status: 403, body: padded };
+    const reply = await launchGateway(true);
+    expect(reply.status).toBe(403);
+    expect(reply.headers['x-should-retry']).toBeUndefined();
+    expect(JSON.parse(reply.body).error.message).toBe('WebSocket upgrade failed (HTTP 403) (HTTP 403)');
+  });
+
+  // A body that never ends is read for two seconds, not until the client gives up.
+  it('stops waiting for a stalled body and uses what arrived', async () => {
+    state.upgrade = { status: 403, body: refusalBody('subscription_sharing_user_not_eligible', 'Stalled.'), stall: true };
+    const started = Date.now();
+    const reply = await launchGateway(true);
+    expect(Date.now() - started).toBeLessThan(6_000);
+    expect(reply.status).toBe(403);
+    expect(reply.headers['x-should-retry']).toBe('false');
+    expect(JSON.parse(reply.body).error.message).toContain('Stalled.');
+  }, 8_000);
 
   it('is not treated as the Codex edge throttle when the 403 names no final code', async () => {
     state.upgrade = { status: 403, body: '<html>Forbidden</html>' };

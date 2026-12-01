@@ -126,9 +126,11 @@ interface SiwcSignOut {
  *
  * When clodex revokes a Sign in with ChatGPT sign-in:
  * - removal revokes every sign-in the provider held (here);
- * - `--new-registration` revokes the sign-in it replaced, after the new one is saved, when
- *   the client id changed (`retireReplacedSiwcRegistration`, provider-auth.ts);
- * - a NEW registration refused for its plan scope is revoked (`runSiwcBrowserFlow`);
+ * - `--new-registration` revokes the sign-in its save displaced (read under the publishing
+ *   lock), after the new one is saved, when the client id changed
+ *   (`retireReplacedSiwcRegistration`, provider-auth.ts);
+ * - a NEW registration refused for its plan scope is revoked, unless the returned client is
+ *   one the slot still holds (`runSiwcBrowserFlow`);
  * - a re-authorization never revokes: it signs in as the SAME issued client the slot
  *   already holds, and RFC 7009 lets a server end every token of a grant when one refresh
  *   token is revoked, so revoking could sign out the sign-in that just replaced it.

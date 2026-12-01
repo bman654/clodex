@@ -259,12 +259,14 @@ describe('runServerCommand', () => {
     });
     const catalog = Object.assign([
       { id: 'openai-oauth', name: 'OpenAI (ChatGPT)', apiKey: 't', authType: 'oauth' as const, chatGptBackend: 'codex' as const, models: [model('gpt-6-sol'), model('gpt-6-luna')] },
-      { id: 'chatgpt', name: 'ChatGPT', apiKey: 't', authType: 'oauth' as const, chatGptBackend: 'siwc' as const, models: [model('gpt-6-sol'), model('gpt-6.2-sol')] },
+      { id: 'chatgpt', name: 'ChatGPT', apiKey: 't', authType: 'oauth' as const, chatGptBackend: 'siwc' as const, models: [model('gpt-6-sol'), model('gpt-6.2-sol'), model('gpt-6.3-sol')] },
     ], { blockedProviders: new Map() });
     state.modelAliases = [
       { name: 'sol', providerId: 'openai-oauth', modelId: 'gpt-6-sol' },
       // Named like a model only the chatgpt provider has.
       { name: 'gpt-6.2-sol', providerId: 'openai-oauth', modelId: 'gpt-6-luna' },
+      // Also a chatgpt-only id, but aimed at a chatgpt model: the OpenAI side cannot serve it.
+      { name: 'gpt-6.3-sol', providerId: 'chatgpt', modelId: 'gpt-6-sol' },
     ];
     const loader = vi.mocked(loadRegistryProviders);
     const previousImplementation = loader.getMockImplementation();
@@ -283,11 +285,15 @@ describe('runServerCommand', () => {
       expect(served.openAi.get('gpt-6.2-sol')).toMatchObject({ providerId: 'openai-oauth', id: 'gpt-6-luna' });
       expect(served.openAi.get('sol')).toMatchObject({ providerId: 'openai-oauth', id: 'gpt-6-sol' });
       // Echoed verbatim on the side where it is an alias, and warned about only for the other.
-      expect(state.startServerOptions.openAiAliasNames).toEqual(new Set(['sol', 'gpt-6.2-sol']));
+      expect(state.startServerOptions.openAiAliasNames).toEqual(new Set(['sol', 'gpt-6.2-sol', 'gpt-6.3-sol']));
       expect(state.startServerOptions.aliasNames).toEqual(new Set(['sol']));
-      expect(warn.mock.calls.flat().join('\n')).toContain(
+      const warned = warn.mock.calls.flat().join('\n');
+      expect(warned).toContain(
         '"gpt-6.2-sol" — conflicts with a catalog model id on the Anthropic endpoint (still active on the OpenAI endpoint)',
       );
+      expect(warned).toMatch(/"gpt-6\.3-sol" — conflicts with a catalog model id$/m);
+      expect(warned).not.toContain('"gpt-6.3-sol" — conflicts with a catalog model id on the Anthropic endpoint');
+      expect(served.openAi.get('gpt-6.3-sol')).toBeUndefined();
     } finally {
       warn.mockRestore();
       if (previousImplementation) loader.mockImplementation(previousImplementation);

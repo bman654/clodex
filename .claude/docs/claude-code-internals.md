@@ -611,7 +611,12 @@ Two layers decide whether a failed request is resent:
   - `bgt(e)` (an `APIError` with status 429, or a sibling check) **and** `x-should-retry ===
     "false"` **and** status 429/529 (or 503 on first party) **and** (`qxe()`, the
     `CLAUDE_CODE_RETRY_WATCHDOG` env, or `n`, or `Egt(e)`, true whenever the header is
-    `"false"`): **no retry**. A 429 carrying `x-should-retry: false` therefore stops here.
+    `"false"`) **and** the `anthropic-ratelimit-unified-overage-disabled-reason` header is not
+    `"fetch_error"`: **no retry**. A 429 carrying `x-should-retry: false` and no such header
+    therefore stops here.
+  - Next, `if(qxe()&&bgt(e))return!0` (the retry watchdog env), then `qP(e)`:
+    `CLAUDE_CODE_REMOTE` set and status 401 or 403 retries — a **remote session retries a 403**
+    before the header is read again.
   - **Before the header is read again:** `if(Fa()&&Wn()?.accessToken&&(e.status===401||vY(e)))
     return!0` — signed in with a Claude.ai account (the normal case in proxy mode), a **401 is
     retried whatever the header says**. In endpoint mode clodex sets `ANTHROPIC_API_KEY`, `Fa()` is
@@ -622,10 +627,12 @@ Two layers decide whether a failed request is resent:
     subscriber limits, `>= 500` retries, everything else stops. A 403 or 400 is not retried with
     or without the header.
 
-So for clodex: a final plan error answered 429 (the usage limit) is tried once by the client. The
-same is true of 403 and 400 (not retried anyway). For `subscription_sharing_invalid_user` (401) in
-proxy mode with a Claude.ai login, the client still retries to its limit; clodex sends each retry
-upstream exactly once.
+So for what clodex emits (no `anthropic-ratelimit-unified-overage-disabled-reason` header) in an
+ordinary local session (no `CLAUDE_CODE_REMOTE`, no `CLAUDE_CODE_RETRY_WATCHDOG`): a final plan error
+answered 429 (the usage limit) is tried once by the client, and so are 403 and 400 (not retried
+anyway). Exceptions: a remote session retries the 403s; for `subscription_sharing_invalid_user` (401)
+in proxy mode with a Claude.ai login, the client retries to its limit. clodex sends each of those
+retries upstream exactly once.
 
 ## Voice dictation transport (verified 2.1.263, darwin-arm64)
 

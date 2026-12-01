@@ -500,6 +500,11 @@ export async function runServerCommand(options: ServerCommandOptions = {}): Prom
       .map(({ alias }) => alias.name),
   ]);
   const openAiModelAliases = normalizedAliases.aliases.filter(alias => !openAiInactiveAliasNames.has(alias.name));
+  // Whether the OpenAI-format endpoint actually resolves the alias: it is active there and
+  // its target is a model that endpoint serves (never a Sign in with ChatGPT one).
+  const openAiModels = openAiBaseCatalog.list();
+  const resolvesOnOpenAi = (alias: { name: string; providerId: string; modelId: string }) => !openAiInactiveAliasNames.has(alias.name)
+    && gatewayAliasTarget(openAiModels, alias) !== undefined;
   const aliasWarnings = [
     ...normalizedAliases.rejections.map(rejection => (
       `${JSON.stringify(rejection.alias.name)} — ${describeModelAliasRejection(rejection.reason)}`
@@ -509,10 +514,10 @@ export async function runServerCommand(options: ServerCommandOptions = {}): Prom
     ))),
     ...collidingAliases.flatMap(({ alias, sources }) => sources.map(source => (
       // Colliding only with a Sign in with ChatGPT id: inactive on the Anthropic side alone.
-      openAiInactiveAliasNames.has(alias.name)
-        ? `${JSON.stringify(source.name)} — conflicts with a catalog model id`
-        : `${JSON.stringify(source.name)} — conflicts with a catalog model id on the Anthropic endpoint `
+      resolvesOnOpenAi(alias)
+        ? `${JSON.stringify(source.name)} — conflicts with a catalog model id on the Anthropic endpoint `
           + '(still active on the OpenAI endpoint)'
+        : `${JSON.stringify(source.name)} — conflicts with a catalog model id`
     ))),
     ...daybreakUnavailableAliases.flatMap(({ sources, reason }) => sources.map(source => (
       `${JSON.stringify(source.name)} — ${reason}`

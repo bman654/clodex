@@ -1685,12 +1685,15 @@ function readBoundedBody(response: import('node:http').IncomingMessage): Promise
       settled = true;
       clearTimeout(timer);
       response.destroy();
-      resolve(Buffer.concat(chunks).subarray(0, SIWC_UPGRADE_BODY_LIMIT).toString('utf8'));
+      resolve(Buffer.concat(chunks, length).toString('utf8'));
     };
     const timer = setTimeout(finish, SIWC_UPGRADE_BODY_TIMEOUT_MS);
     response.on('data', (chunk: Buffer) => {
-      chunks.push(chunk);
-      length += chunk.length;
+      if (settled) return;
+      // Kept to the cap as it arrives: nothing past it is ever copied.
+      const kept = chunk.subarray(0, SIWC_UPGRADE_BODY_LIMIT - length);
+      chunks.push(kept);
+      length += kept.length;
       if (length >= SIWC_UPGRADE_BODY_LIMIT) finish();
     });
     response.once('end', finish);

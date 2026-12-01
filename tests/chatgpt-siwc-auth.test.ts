@@ -6,6 +6,7 @@ const registryState = vi.hoisted(() => ({
   locked: false,
 }));
 const stored = vi.hoisted(() => new Map<string, string>());
+const providerLocks = vi.hoisted(() => new Map<string, Promise<void>>());
 
 vi.mock('../src/ui.js', () => ({ printOAuthStepsPanel: vi.fn(), printOAuthBrowserPanel: vi.fn() }));
 vi.mock('open', () => ({ default: vi.fn(async () => undefined) }));
@@ -66,7 +67,14 @@ vi.mock('../src/registry/lock.js', () => ({
     try { return await operation(); } finally { registryState.locked = false; }
   }),
   withCredentialMutationLock: vi.fn(async <T>(_ref: string, operation: () => Promise<T> | T) => operation()),
-  withProviderMutationLock: vi.fn(async <T>(_slot: string, operation: () => Promise<T> | T) => operation()),
+  // Serialized per provider, like the real lock, so overlapping sign-ins queue.
+  withProviderMutationLock: vi.fn(async <T>(slot: string, operation: () => Promise<T> | T): Promise<T> => {
+    const previous = providerLocks.get(slot) ?? Promise.resolve();
+    let release!: () => void;
+    providerLocks.set(slot, previous.then(() => new Promise<void>(resolve => { release = resolve; })));
+    await previous;
+    try { return await operation(); } finally { release(); }
+  }),
 }));
 
 import * as prompts from '@clack/prompts';
@@ -229,6 +237,33 @@ describe('--new-registration', () => {
     await authenticateProvider('chatgpt', { account: 'work', newRegistration: true });
     expect(vi.mocked(runSiwcBrowserFlow).mock.calls[2]![1]).toEqual({ savedClientId: undefined, account: 'work', heldClientId: 'oaiapp_WORK_OLD' });
     expect(vi.mocked(revokeSiwcRefreshToken).mock.calls).toEqual([['R-work-old', 'oaiapp_WORK_OLD']]);
+  });
+
+  // Two --new-registration runs overlapping on one slot: each must retire the sign-in its own
+  // save displaced. Captured before the browser step, both would revoke the original twice
+  // and the intermediate registration would stay live.
+  it('retires the sign-in each overlapping run actually displaced', async () => {
+    vi.mocked(runSiwcBrowserFlow).mockResolvedValueOnce(registration('oaiapp_A', 'R-A'));
+    await authenticateProvider('chatgpt');
+    let finishFirst!: () => void;
+    vi.mocked(runSiwcBrowserFlow)
+      .mockImplementationOnce(() => new Promise(resolve => {
+        finishFirst = () => resolve(registration('oaiapp_B', 'R-B'));
+      }))
+      .mockResolvedValueOnce(registration('oaiapp_C', 'R-C'));
+    const first = authenticateProvider('chatgpt', { newRegistration: true });
+    await vi.waitFor(() => expect(finishFirst).toBeDefined());
+    // The second run finishes its browser step and saves C while the first is still waiting.
+    await authenticateProvider('chatgpt', { newRegistration: true });
+    finishFirst();
+    await first;
+
+    const entry = registryState.current.providers[0]!;
+    expect(JSON.parse(stored.get(entry.authRef)!).refresh).toBe('R-B');
+    expect(vi.mocked(revokeSiwcRefreshToken).mock.calls).toEqual([
+      ['R-A', 'oaiapp_A'],
+      ['R-C', 'oaiapp_C'],
+    ]);
   });
 
   it('revokes nothing when OpenAI hands back the same registration', async () => {
