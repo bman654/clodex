@@ -282,6 +282,12 @@ describe('runServerCommand', () => {
       // OpenAI side: the alias, to the Codex model, instead of a refused chatgpt model.
       expect(served.openAi.get('gpt-6.2-sol')).toMatchObject({ providerId: 'openai-oauth', id: 'gpt-6-luna' });
       expect(served.openAi.get('sol')).toMatchObject({ providerId: 'openai-oauth', id: 'gpt-6-sol' });
+      // Echoed verbatim on the side where it is an alias, and warned about only for the other.
+      expect(state.startServerOptions.openAiAliasNames).toEqual(new Set(['sol', 'gpt-6.2-sol']));
+      expect(state.startServerOptions.aliasNames).toEqual(new Set(['sol']));
+      expect(warn.mock.calls.flat().join('\n')).toContain(
+        '"gpt-6.2-sol" — conflicts with a catalog model id on the Anthropic endpoint (still active on the OpenAI endpoint)',
+      );
     } finally {
       warn.mockRestore();
       if (previousImplementation) loader.mockImplementation(previousImplementation);

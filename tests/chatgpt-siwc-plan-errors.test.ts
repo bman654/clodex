@@ -7,6 +7,7 @@ import http from 'node:http';
 import net from 'node:net';
 import tls from 'node:tls';
 import { once } from 'node:events';
+import { PassThrough } from 'node:stream';
 
 // A plan error OpenAI documents as final must reach Claude Code once, as a response it will
 // not resend, with OpenAI's text. Only the WebSocket is fake: the provider factory, the AI
@@ -14,7 +15,13 @@ import { once } from 'node:events';
 // socket replays a frame sequence captured live on 2026-11-30.
 
 type Script = (socket: FakeWebSocket) => void;
-const state = vi.hoisted(() => ({ sockets: [] as FakeWebSocket[], script: undefined as Script | undefined }));
+interface UpgradeRefusal { status: number; body: string; headers?: Record<string, string> }
+const state = vi.hoisted(() => ({
+  sockets: [] as FakeWebSocket[],
+  script: undefined as Script | undefined,
+  /** Answer the upgrade itself with an HTTP status instead of opening. */
+  upgrade: undefined as UpgradeRefusal | undefined,
+}));
 
 class FakeWebSocket extends EventEmitter {
   url: string;
@@ -30,7 +37,16 @@ class FakeWebSocket extends EventEmitter {
     super();
     this.url = url;
     state.sockets.push(this);
-    setImmediate(() => this.emit('open'));
+    setImmediate(() => {
+      const refusal = state.upgrade;
+      if (!refusal) {
+        this.emit('open');
+        return;
+      }
+      const response = Object.assign(new PassThrough(), { statusCode: refusal.status, headers: refusal.headers ?? {} });
+      response.end(refusal.body);
+      this.emit('unexpected-response', {}, response);
+    });
   }
 }
 
@@ -230,6 +246,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   state.script = undefined;
+  state.upgrade = undefined;
 });
 
 const gateways: Array<[string, Gateway]> = [
@@ -336,4 +353,72 @@ describe('OpenAI\'s message is shown, made safe', () => {
     const reply = await launchGateway(false);
     expect(JSON.parse(reply.body).error.message).toContain('Usage limit reached.');
   });
+});
+
+describe('a final plan error on the WebSocket upgrade itself', () => {
+  const connections = () => state.sockets.length;
+  const refusalBody = (code: string, message: string) => JSON.stringify({
+    error: { message, type: 'invalid_request_error', param: null, code },
+  });
+
+  it.each([
+    ['subscription_sharing_user_not_eligible', 403],
+    ['subscription_sharing_usage_limit_exceeded', 429],
+  ])('%s on an HTTP %s upgrade is tried once and not retried by the client', async (code, status) => {
+    state.upgrade = { status, body: refusalBody(code, `Refused: ${code}.`), headers: { 'retry-after': '7' } };
+    for (const gateway of [launchGateway, serverGateway]) {
+      state.sockets.length = 0;
+      resetResponsesWebSocketConnectionsForTests();
+      const reply = await gateway(true);
+      expect(connections()).toBe(1);
+      expect(reply.status).toBe(status);
+      expect(reply.headers['x-should-retry']).toBe('false');
+      expect(reply.headers['retry-after']).toBeUndefined();
+      const message = JSON.parse(reply.body).error.message as string;
+      expect(message).toContain(`Refused: ${code}.`);
+      expect(message).toContain(CHATGPT_PLAN_ERROR_HINT);
+    }
+  });
+
+  it('is not treated as the Codex edge throttle when the 403 names no final code', async () => {
+    state.upgrade = { status: 403, body: '<html>Forbidden</html>' };
+    const reply = await launchGateway(true);
+    expect(connections()).toBe(1);
+    expect(reply.status).toBe(403);
+    expect(reply.headers['retry-after']).toBeUndefined();
+    expect(reply.headers['x-should-retry']).toBeUndefined();
+    expect(JSON.parse(reply.body).error.message).toBe('WebSocket upgrade failed (HTTP 403) (HTTP 403)');
+  });
+
+  it('still lets the AI SDK resend an upgrade 429 that names no final code', async () => {
+    state.upgrade = { status: 429, body: '{"error":{"message":"slow down","code":"rate_limit_exceeded"}}' };
+    const reply = await launchGateway(true);
+    expect(connections()).toBe(2);
+    expect(reply.status).toBe(429);
+    expect(reply.headers['x-should-retry']).toBeUndefined();
+  }, 15_000);
+
+  // Control: the Codex sign-in's upgrade 403 is still its edge throttle, byte for byte.
+  it('leaves the Codex sign-in\'s upgrade 403 rule unchanged', async () => {
+    state.upgrade = { status: 403, body: refusalBody('subscription_sharing_user_not_eligible', 'not for Codex') };
+    const codexProvider: LocalProvider = {
+      ...siwcProvider, id: 'openai-oauth', name: 'OpenAI (ChatGPT)', authRef: 'keyring:oauth:provider:openai-oauth',
+      chatGptBackend: 'codex', oauthAccountId: 'acct-1',
+    };
+    const route = singleModelSdkRoute(codexProvider, model, SIWC_TOKEN);
+    const handle = await startProxyCatalog([route], route.aliasId);
+    let reply: Reply;
+    try {
+      reply = await request(handle.port, '/v1/messages', { 'x-api-key': handle.token }, true);
+    } finally {
+      handle.close();
+    }
+    expect(state.sockets[0]!.url).toBe('wss://chatgpt.com/backend-api/codex/responses');
+    expect(connections()).toBe(2);
+    expect(reply.status).toBe(429);
+    expect(reply.headers['retry-after']).toBe('5');
+    expect(reply.headers['x-should-retry']).toBeUndefined();
+    expect(JSON.parse(reply.body).error.message)
+      .toBe('OpenAI edge throttled the Responses WebSocket upgrade (HTTP 403); retry after 5s (HTTP 429)');
+  }, 20_000);
 });

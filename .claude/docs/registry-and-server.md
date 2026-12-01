@@ -21,8 +21,9 @@ Two templates sign in to a ChatGPT plan, and they never share a record or a cred
   `invalid_client` refresh point there, other refused refreshes do not). A disabled clodex shows up
   as the usage-limit plan error below, whose hint names the setting. A per-host `ext_agent_host_id` lives in
   `CLODEX_HOME/chatgpt-host-id`. A grant without `chatgpt.tokens.use.direct` is refused before
-  anything is saved, and that grant is revoked best effort. Its record is
-  `{id: 'chatgpt', templateId: 'chatgpt'}`.
+  anything is saved; when that sign-in was a new registration whose client the slot does not
+  already hold, the grant is revoked best effort. Its record is `{id: 'chatgpt', templateId:
+  'chatgpt'}`.
 - **`openai-oauth` — the Codex-client sign-in** (`clodex providers auth openai`), deprecated but
   unchanged: device code by default, browser PKCE via `--browser`. Its record keeps
   `templateId: 'openai'`.
@@ -48,8 +49,14 @@ drops rows marked `visibility: "hide"` (internal models); a row with no `visibil
 `chatgpt` provider revokes each removed sign-in's refresh token (best effort, after the removal
 commits and the provider lock is released). `remoteSignOut` is `confirmed` only when every sign-in
 was read and revoked, `none` when no sign-in held a refresh token, and `unconfirmed` otherwise — a
-sign-in that could not be read or has no issued client id may still hold a live grant. Replacing a sign-in by signing in again does
-not revoke the old one; `captureSiwcSignOuts` in `crud.ts` says why.
+sign-in that could not be read or has no issued client id may still hold a live grant.
+Revocation, in full (`captureSiwcSignOuts` in `crud.ts`): removal revokes every sign-in;
+`--new-registration` revokes the sign-in it replaced, after the new one is saved, when the client id
+changed; a refused new registration is revoked; a re-authorization never revokes, because it signs
+in as the client the slot already holds. Measured live: revoking a refresh token through the
+discovered endpoint returned success, and both that refresh token (then `invalid_grant` /
+`refresh_token_invalidated`) and its access token (then 401 on `/v1/models`) stopped working.
+Whether it also ends other sign-ins of the same registration is unmeasured.
 Materialization (`materialize.ts`) turns registry providers into `LocalProvider`s with per-model
 `npm`/`baseUrl`/`upstreamModelId`. For Sign in with ChatGPT, projection fills absent minimums from
 seeds and then drops `useResponsesLite`, `minimalClientVersion` and `withheldAtClientVersion`, so no
@@ -155,10 +162,13 @@ read or upstream contacted:
 Subscription Sharing codes (`subscription_sharing_usage_limit_exceeded`, `…_user_not_eligible`,
 `…_route_not_supported`, `…_unsupported_capability`, `…_invalid_user`, and the two
 `chatpass_v2_*` codes). The WebSocket transport forwards such a code as the synthetic frame's
-`code`, with OpenAI's bounded message instead of the usual summary. The SIWC model wrapper marks
+`code`, with OpenAI's bounded message instead of the usual summary — from an in-band frame, or (on
+this backend only) from the first 4 KB of a failed upgrade's body; this backend also does not apply
+the Codex host's "every upgrade 403 is an edge throttle" rule. The SIWC model wrapper marks
 the resulting `APICallError` not retryable, so the AI SDK sends it once. The gateways skip the OAuth
 401 refresh-and-resend for it, answer with its documented status plus `x-should-retry: false` (Claude
-Code's retry predicate honours that on a 429; verified in the 2.1.325 bundle), and append a hint to
+Code's retry predicate honours that on a 429, but retries a 401 for a Claude.ai login before reading
+it; see `claude-code-internals.md`), and append a hint to
 check https://chatgpt.com/settings/usage and that clodex is enabled in ChatGPT's settings. A
 disabled clodex was measured to surface as the usage-limit code. The retryable
 `…_usage_unavailable` and `…_user_unavailable` (503) and the Codex sign-in's `usage_limit_reached`

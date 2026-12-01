@@ -6,14 +6,16 @@
 // request gets the same answer, so:
 // - clodex does not resend it (neither the AI SDK's retry nor clodex's OAuth retry);
 // - the gateway answers Claude Code with `x-should-retry: false`, which Claude Code's
-//   retry predicate honours for a 429 (verified in the 2.1.325 bundle), plus OpenAI's
-//   message and where to look.
+//   retry predicate honours for a 429 (verified in the 2.1.325 bundle; a 401 is retried
+//   for a Claude.ai login before the header is read — see claude-code-internals.md), plus
+//   OpenAI's message and where to look.
 // A disabled clodex entry in ChatGPT's settings has been observed to surface as the
 // usage-limit code, so the hint names both places. The retryable `…_usage_unavailable`
 // and `…_user_unavailable` (503) are deliberately absent, as is the Codex sign-in's
 // `usage_limit_reached`.
 
 import { APICallError, RetryError } from 'ai';
+import { readOAuthErrorCode } from './oauth/refresh-http.js';
 
 export const CHATGPT_PLAN_TERMINAL_ERROR_CODES: ReadonlySet<string> = new Set([
   'subscription_sharing_usage_limit_exceeded',
@@ -86,6 +88,23 @@ export function boundedChatGptPlanErrorMessage(message: unknown): string | undef
   return chars.length <= MAX_PLAN_ERROR_MESSAGE_CHARS
     ? line
     : `${chars.slice(0, MAX_PLAN_ERROR_MESSAGE_CHARS - 1).join('')}…`;
+}
+
+/**
+ * A final plan error in an HTTP error body (the WebSocket upgrade's), or undefined: the code
+ * through the same bounded reader the token endpoints use, and OpenAI's message made safe.
+ */
+export function chatGptPlanErrorOfBody(body: string): { code: string; message?: string } | undefined {
+  const code = readOAuthErrorCode(body);
+  if (!isChatGptPlanTerminalCode(code)) return undefined;
+  let message: string | undefined;
+  try {
+    const parsed = record(JSON.parse(body));
+    message = boundedChatGptPlanErrorMessage(record(parsed?.error)?.message ?? parsed?.message);
+  } catch {
+    // The code was read from this same text, so it parses; nothing else to recover.
+  }
+  return { code, ...(message ? { message } : {}) };
 }
 
 /** The client message for a terminal plan error: OpenAI's text, then where to look. */

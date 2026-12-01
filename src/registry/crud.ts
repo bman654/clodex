@@ -124,10 +124,18 @@ interface SiwcSignOut {
  * named slots) so it can be revoked once the provider is gone. Read BEFORE removal,
  * because removal deletes the stored credentials. Undefined for any other provider.
  *
- * Only removal revokes. Signing a slot in again re-authorizes the SAME issued client, and
- * RFC 7009 lets a server revoke every token of a grant when one refresh token is revoked —
- * so revoking the replaced token could sign out the sign-in that just replaced it. Whether
- * OpenAI does that is unmeasured; until it is, a replaced token is left to expire.
+ * When clodex revokes a Sign in with ChatGPT sign-in:
+ * - removal revokes every sign-in the provider held (here);
+ * - `--new-registration` revokes the sign-in it replaced, after the new one is saved, when
+ *   the client id changed (`retireReplacedSiwcRegistration`, provider-auth.ts);
+ * - a NEW registration refused for its plan scope is revoked (`runSiwcBrowserFlow`);
+ * - a re-authorization never revokes: it signs in as the SAME issued client the slot
+ *   already holds, and RFC 7009 lets a server end every token of a grant when one refresh
+ *   token is revoked, so revoking could sign out the sign-in that just replaced it.
+ * Measured live: revoking a refresh token through the discovered endpoint returned success,
+ * and both that refresh token (then `invalid_grant` / `refresh_token_invalidated`) and its
+ * access token (then 401 on `/v1/models`) stopped working. Whether it also ends OTHER
+ * sign-ins of the same registration is unmeasured.
  */
 async function captureSiwcSignOuts(
   id: string,

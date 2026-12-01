@@ -3,7 +3,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import * as p from '@clack/prompts';
 import { parseArgs, rootHelpText, claudeHelpText, serverHelpText, modelsHelpText, patchHelpText, installVscodeLauncherHelpText, main, runClaudeCommand } from '../src/cli.js';
 import { VERSION } from '../src/constants.js';
-import { fetchProviderCatalog, resolveLocalProviderApiKey } from '../src/provider-catalog.js';
+import { fetchProviderCatalog, resolveLocalProviderApiKey, selectionWarningAlreadyPrinted } from '../src/provider-catalog.js';
 import { startProxy } from '../src/proxy.js';
 import { launchClaude } from '../src/launch.js';
 
@@ -37,6 +37,7 @@ vi.mock('../src/provider-catalog.js', async importOriginal => {
     ...actual,
     fetchProviderCatalog: vi.fn(),
     resolveLocalProviderApiKey: vi.fn(),
+    selectionWarningAlreadyPrinted: vi.fn(() => false),
   };
 });
 
@@ -338,6 +339,28 @@ describe('main dispatch', () => {
     expect(code).toBe(1);
     expect(error.mock.calls.some(call => String(call[0]).includes('Unknown command: gemini'))).toBe(true);
     expect(log.mock.calls.some(call => String(call[0]).includes('clodex'))).toBe(true);
+  });
+
+  // The CLODEX_OAUTH_ACCOUNT exclusion is explained by the warning printed while the catalog
+  // loaded (stderr); the launch error must not repeat it on stdout.
+  it('does not repeat an account-selection exclusion already printed as a warning', async () => {
+    const reason = 'CLODEX_OAUTH_ACCOUNT=work: provider "chatgpt" has no account named "work" (available: personal), '
+      + 'so its models are unavailable for this launch.';
+    vi.mocked(fetchProviderCatalog).mockResolvedValue(Object.assign([{
+      id: 'groq', name: 'Groq', apiKey: 'k', authType: 'api' as const,
+      models: [{ id: 'llama-test', name: 'Llama Test', family: 'llama', brand: 'Meta', modelFormat: 'openai' as const, upstreamModelId: 'llama-test', npm: '@ai-sdk/openai-compatible' }],
+    }], { blockedProviders: new Map([['chatgpt', reason]]) }));
+    vi.mocked(selectionWarningAlreadyPrinted).mockImplementation(message => message === reason);
+    const error = vi.spyOn(p.log, 'error').mockImplementation(() => {});
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      await expect(main(['claude', '--endpoint', '--dry-run', '--provider', 'chatgpt', '--model', 'gpt-6-sol'])).resolves.toBe(1);
+      const printed = error.mock.calls.flat().join('\n');
+      expect(printed).not.toContain('has no account named');
+      expect(printed).toContain('Provider "chatgpt" is left out of this launch — see the warning above.');
+    } finally {
+      vi.mocked(selectionWarningAlreadyPrinted).mockImplementation(() => false);
+    }
   });
 
   it('keeps an unrelated provider launchable while preserving a blocked provider diagnostic', async () => {

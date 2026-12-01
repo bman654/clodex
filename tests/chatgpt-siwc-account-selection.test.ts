@@ -21,7 +21,7 @@ vi.mock('../src/registry/io.js', async importOriginal => ({
 }));
 
 import { loadRegistryProviders, loadRegistryProvidersSync } from '../src/registry/load.js';
-import { fetchProviderCatalog } from '../src/provider-catalog.js';
+import { fetchProviderCatalog, selectionWarningAlreadyPrinted } from '../src/provider-catalog.js';
 
 const at = '2026-11-30T00:00:00.000Z';
 const models = {
@@ -122,6 +122,9 @@ describe('the exclusion warning', () => {
       await fetchProviderCatalog({ agent: 'server' });
       const printed = warn.mock.calls.map(([message]) => String(message)).filter(message => message.includes('"chatgpt"'));
       expect(printed).toHaveLength(1);
+      // …and a launch that names the left-out provider can point back to it.
+      expect(selectionWarningAlreadyPrinted(printed[0]!)).toBe(true);
+      expect(selectionWarningAlreadyPrinted('something else')).toBe(false);
     } finally {
       warn.mockRestore();
     }

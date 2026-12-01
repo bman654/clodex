@@ -88,6 +88,11 @@ export interface ServerOptions {
    * auto-compaction/context-window echo invariant).
    */
   aliasNames?: ReadonlySet<string>;
+  /**
+   * The same for the OpenAI-format endpoint, whose aliases can differ: one that collides
+   * only with a Sign in with ChatGPT id is active there. Defaults to `aliasNames`.
+   */
+  openAiAliasNames?: ReadonlySet<string>;
   /** When set, append structured debug lines to this file path. */
   debugLogPath?: string;
   /** When set, append privacy-minimal inference routing records as JSONL. */
@@ -823,7 +828,12 @@ async function handleOpenAIChatCompletions(
   const params = translateOpenAiRequest(body as unknown as OpenAiRequest, { openAiOAuth });
   if (goSessionHeaders) params.headers = { ...params.headers, ...goSessionHeaders };
   const clientWantsStream = Boolean(body.stream);
-  const responseModelId = getResponseModelId(body.model, model, options);
+  const responseModelId = getResponseModelId(
+    body.model,
+    model,
+    options,
+    options.openAiAliasNames ?? options.aliasNames,
+  );
 
   plog(() => `sdk-openai npm=${npm} upstream=${upstreamModelId(model)} responseModel=${responseModelId} stream=${clientWantsStream}`);
 
@@ -977,11 +987,16 @@ async function getOrInitLanguageModel(
   return cached.languageModel;
 }
 
-function getResponseModelId(bodyModel: unknown, model: ServerModelInfo, options: ServerOptions): string {
+function getResponseModelId(
+  bodyModel: unknown,
+  model: ServerModelInfo,
+  options: ServerOptions,
+  aliasNames: ReadonlySet<string> | undefined = options.aliasNames,
+): string {
   // Echo invariant: a saved short alias is echoed back verbatim even when masking
   // is on, so the id a client sees back is the id it sent. The window lookup itself
   // does not read the response body — see `.claude/docs/claude-code-internals.md`.
-  if (typeof bodyModel === 'string' && options.aliasNames?.has(bodyModel)) return bodyModel;
+  if (typeof bodyModel === 'string' && aliasNames?.has(bodyModel)) return bodyModel;
   return options.gateway?.maskGatewayIds
     ? gatewayDisplayName(model, options.gateway)
     : (typeof bodyModel === 'string' ? bodyModel : model.id);

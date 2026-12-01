@@ -182,6 +182,9 @@ describe('sign-in guidance', () => {
     expect(help).toContain('ssh -L 1455:127.0.0.1:1455 <host>');
     expect(help).toContain('clodex providers auth chatgpt [--account work] --new-registration');
     expect(help).toContain('appear twice');
+    expect(help.replace(/\s+/g, ' ')).toContain(
+      'While it is disabled, model requests are refused with a usage-limit message; signing in and token refresh still work.',
+    );
   });
 });
 
@@ -209,7 +212,7 @@ describe('--new-registration', () => {
     // After the save: the slot already holds the new sign-in when the old one is revoked.
     expect(heldWhenRevoked).toBe('R-new');
 
-    expect(vi.mocked(runSiwcBrowserFlow).mock.calls[1]![1]).toEqual({ savedClientId: undefined });
+    expect(vi.mocked(runSiwcBrowserFlow).mock.calls[1]![1]).toEqual({ savedClientId: undefined, heldClientId: 'oaiapp_OLD' });
     const entry = registryState.current.providers[0]!;
     expect(JSON.parse(stored.get(entry.authRef)!).providerData).toEqual({ clientId: 'oaiapp_NEW' });
     expect(vi.mocked(revokeSiwcRefreshToken).mock.calls).toEqual([['R-old', 'oaiapp_OLD']]);
@@ -224,7 +227,7 @@ describe('--new-registration', () => {
     await authenticateProvider('chatgpt');
     await authenticateProvider('chatgpt', { account: 'work' });
     await authenticateProvider('chatgpt', { account: 'work', newRegistration: true });
-    expect(vi.mocked(runSiwcBrowserFlow).mock.calls[2]![1]).toEqual({ savedClientId: undefined, account: 'work' });
+    expect(vi.mocked(runSiwcBrowserFlow).mock.calls[2]![1]).toEqual({ savedClientId: undefined, account: 'work', heldClientId: 'oaiapp_WORK_OLD' });
     expect(vi.mocked(revokeSiwcRefreshToken).mock.calls).toEqual([['R-work-old', 'oaiapp_WORK_OLD']]);
   });
 
@@ -236,6 +239,23 @@ describe('--new-registration', () => {
     await authenticateProvider('chatgpt', { newRegistration: true });
     expect(revokeSiwcRefreshToken).not.toHaveBeenCalled();
     expect(retiredNote()).toHaveLength(0);
+  });
+
+  // A revoked token is dead at once (measured live), so revoking before a save that then
+  // fails would leave the slot with neither sign-in.
+  it('revokes nothing when saving the new sign-in fails', async () => {
+    // One fake backs both store writes.
+    const { saveProviderCredential } = await import('../src/env.js');
+    vi.mocked(runSiwcBrowserFlow)
+      .mockResolvedValueOnce(registration('oaiapp_OLD', 'R-old'))
+      .mockResolvedValueOnce(registration('oaiapp_NEW', 'R-new'));
+    await authenticateProvider('chatgpt');
+    vi.mocked(saveProviderCredential).mockResolvedValueOnce(false);
+    await expect(authenticateProvider('chatgpt', { newRegistration: true })).rejects.toThrow('Could not save OAuth tokens');
+    expect(revokeSiwcRefreshToken).not.toHaveBeenCalled();
+    expect(retiredNote()).toHaveLength(0);
+    const entry = registryState.current.providers[0]!;
+    expect(JSON.parse(stored.get(entry.authRef)!).refresh).toBe('R-old');
   });
 
   it('revokes nothing on an ordinary re-authorization', async () => {

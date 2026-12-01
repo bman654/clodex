@@ -80,7 +80,7 @@ Clodex avoids this. In proxy mode it uses an HTTP proxy to intercept requests bo
 
 ### ChatGPT plans and OpenAI's terms
 
-`clodex providers auth chatgpt` uses OpenAI's [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source) flow for open-source apps. clodex registers itself as a connected app under its own name, you approve it in the browser, and its requests go to the public OpenAI API (`api.openai.com`) and count against your ChatGPT plan's usage. You can review that usage at [chatgpt.com/settings/usage](https://chatgpt.com/settings/usage), and clodex is listed in your ChatGPT settings, where you can disable it. While it is disabled, clodex can still sign in, but every request is refused with a usage-limit message; enabling it again restores access. The access token lasts an hour and clodex renews it automatically; according to OpenAI's documentation, the sign-in stays valid as long as clodex is used at least once every 30 days.
+`clodex providers auth chatgpt` uses OpenAI's [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source) flow for open-source apps. clodex registers itself as a connected app under its own name, you approve it in the browser, and its requests go to the public OpenAI API (`api.openai.com`) and count against your ChatGPT plan's usage. You can review that usage at [chatgpt.com/settings/usage](https://chatgpt.com/settings/usage), and clodex is listed in your ChatGPT settings, where you can disable it. While it is disabled, signing in and token renewal still work, but every model request is refused with a usage-limit message; enabling it again restores access. The access token lasts an hour and clodex renews it automatically; according to OpenAI's documentation, the sign-in stays valid as long as clodex is used at least once every 30 days.
 
 `clodex providers remove chatgpt` deletes the local token and asks OpenAI to revoke it, and tells you if OpenAI did not confirm the revocation. The "clodex" entry stays listed in your ChatGPT settings, where it can be disabled but not deleted. Signing in again after a removal registers clodex anew, so you may see more than one "clodex" entry there.
 
@@ -108,7 +108,11 @@ clodex providers remove openai-oauth                    # optional, once you no 
 
 An alias can only point at a favorite, which is why the favorites come first.
 
-Both providers can stay configured side by side; their models differ only in the provider part of the name (`clodex:openai-oauth:…` versus `clodex:chatgpt:…`). Additional ChatGPT accounts work the same way as before: `clodex providers auth chatgpt --account work`, selected at launch with `CLODEX_OAUTH_ACCOUNT=work`. That variable applies to both ChatGPT providers. If only one of them has an account with that name, the other is left out of that launch, with a warning naming it; a provider with no named accounts still runs on its own sign-in. clodex refuses to launch only when neither provider has the name.
+Both providers can stay configured side by side; their models differ only in the provider part of the name (`clodex:openai-oauth:…` versus `clodex:chatgpt:…`). Additional ChatGPT accounts work the same way as before: `clodex providers auth chatgpt --account work`, selected at launch with `CLODEX_OAUTH_ACCOUNT=work`. That variable applies to both ChatGPT providers:
+
+- A provider with an account by that name uses it.
+- A provider with no named accounts at all ignores the variable (with a warning) and keeps its own sign-in.
+- A provider that has named accounts, but not that one, is left out of the launch with a warning when the other provider has the name; launching it explicitly (for example `--provider chatgpt`) is refused. When no provider has the name, the launch is refused.
 
 ## Bridge modes
 

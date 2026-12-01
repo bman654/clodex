@@ -212,6 +212,7 @@ async function createChatGptSiwcLanguageModel(
         providerId: spec.providerId ?? 'chatgpt',
         accountId: siwcAccountPartition(spec.apiKey),
         onDiagnostic: spec.onWebSocketDiagnostic,
+        chatGptSiwc: true,
       }),
       spec.accessPrograms,
     ),

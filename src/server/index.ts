@@ -507,8 +507,12 @@ export async function runServerCommand(options: ServerCommandOptions = {}): Prom
     ...targetUnavailableAliases.flatMap(({ sources }) => sources.map(source => (
       `${JSON.stringify(source.name)} — target unavailable`
     ))),
-    ...collidingAliases.flatMap(({ sources }) => sources.map(source => (
-      `${JSON.stringify(source.name)} — conflicts with a catalog model id`
+    ...collidingAliases.flatMap(({ alias, sources }) => sources.map(source => (
+      // Colliding only with a Sign in with ChatGPT id: inactive on the Anthropic side alone.
+      openAiInactiveAliasNames.has(alias.name)
+        ? `${JSON.stringify(source.name)} — conflicts with a catalog model id`
+        : `${JSON.stringify(source.name)} — conflicts with a catalog model id on the Anthropic endpoint `
+          + '(still active on the OpenAI endpoint)'
     ))),
     ...daybreakUnavailableAliases.flatMap(({ sources, reason }) => sources.map(source => (
       `${JSON.stringify(source.name)} — ${reason}`
@@ -532,6 +536,7 @@ export async function runServerCommand(options: ServerCommandOptions = {}): Prom
     catalog: createGatewayModelCatalog(models, gateway, modelAliases, openAiModelAliases),
     gateway,
     aliasNames: new Set(modelAliases.map(alias => alias.name)),
+    openAiAliasNames: new Set(openAiModelAliases.map(alias => alias.name)),
     inferenceLogPath,
     webSocketDiagnosticsLogPath,
   });

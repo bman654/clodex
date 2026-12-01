@@ -20,6 +20,14 @@ import type { ServerModelInfo } from './server/models.js';
 /** Account-selection warnings already printed by this process. */
 const printedSelectionWarnings = new Set<string>();
 
+/**
+ * Whether this process already printed `message` as an account-selection warning, so a
+ * caller that would repeat it as an error can point back to it instead.
+ */
+export function selectionWarningAlreadyPrinted(message: string): boolean {
+  return printedSelectionWarnings.has(message);
+}
+
 export async function fetchProviderCatalog(
   opts?: { agent?: CompatibilityAgent },
 ): Promise<LoadedRegistryProviders> {

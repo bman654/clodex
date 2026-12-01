@@ -368,6 +368,12 @@ export async function runSiwcBrowserFlow(
     savedClientId?: string;
     /** Named slot being signed in, for the hints a failed re-authorization prints. */
     account?: string;
+    /**
+     * The issued client id the slot still holds when this flow registers anew
+     * (`--new-registration`). Its tokens are never revoked here, even if OpenAI hands the
+     * same registration back.
+     */
+    heldClientId?: string;
     ports?: readonly number[];
     timeoutMs?: number;
   } = {},
@@ -423,9 +429,10 @@ export async function runSiwcBrowserFlow(
       assertSiwcPlanScope(tokens, params.scope);
     } catch (error) {
       // Nothing is saved, so do not leave a new registration's grant live behind the user's
-      // back. Not on a re-authorization: the slot still holds a working sign-in of that same
-      // client, and revoking one of its tokens may end the whole grant (see crud.ts).
-      if (tokens.refresh_token && opts.savedClientId === undefined) {
+      // back. Never for a client the slot still holds (a re-authorization, or a new
+      // registration that got the same client back): its working sign-in shares that
+      // client, and revoking may end more than this token (see crud.ts).
+      if (tokens.refresh_token && clientId !== (opts.savedClientId ?? opts.heldClientId)) {
         await revokeSiwcRefreshToken(tokens.refresh_token, clientId);
       }
       throw error;

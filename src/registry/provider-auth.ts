@@ -136,6 +136,7 @@ async function runNativeDeviceCode(providerId: NativeOAuthProviderId): Promise<S
 async function runChatGptSiwcSignIn(
   savedClientId: string | undefined,
   account: string | undefined,
+  heldClientId?: string,
 ): Promise<StoredOAuthCredential> {
   const label = PROVIDER_DISPLAY.chatgpt;
   // The user approves clodex — the app asking — not ChatGPT.
@@ -151,7 +152,7 @@ async function runChatGptSiwcSignIn(
       p.log.info(pc.dim(siwcRemoteSignInHint(callbackPortOf(url))));
       openBrowser(url);
       spinner.start('Waiting for sign-in in your browser...');
-    }, { savedClientId, account });
+    }, { savedClientId, account, ...(heldClientId ? { heldClientId } : {}) });
     spinner.stop(pc.green('Signed in with ChatGPT'));
     // No accountId: these tokens carry no ChatGPT account id and send no account header.
     return tokensToStoredCredential(tokens, undefined, undefined, { [SIWC_CLIENT_ID_KEY]: clientId });
@@ -530,10 +531,12 @@ export async function authenticateProvider(
         ? getOAuthAccountSlot(current, accountName)?.authRef
         : providerDefaultAuthRef(current)
       : undefined;
+    const slotClientId = await savedSiwcClientId(slotAuthRef);
     replacedSiwcSignIn = options.newRegistration ? await currentSiwcSignIn(slotAuthRef) : undefined;
     cred = await runChatGptSiwcSignIn(
-      options.newRegistration ? undefined : await savedSiwcClientId(slotAuthRef),
+      options.newRegistration ? undefined : slotClientId,
       accountName,
+      options.newRegistration ? slotClientId : undefined,
     );
   } else {
     cred = options.method === 'browser'
@@ -606,8 +609,8 @@ ${pc.bold('Sign in with ChatGPT (recommended):')}
             your local browser (if 1455 was busy, forward the port shown in the
             URL's redirect_uri). OpenAI's terms let clodex offer these models to
             Claude Code only. You can disable clodex any time in ChatGPT's
-            settings; while it is disabled, requests fail with a usage-limit
-            error.
+            settings. While it is disabled, model requests are refused with a
+            usage-limit message; signing in and token refresh still work.
 
   Signing in again reuses the same app registration. If that keeps failing,
   for example because the sign-in is for a different ChatGPT account:

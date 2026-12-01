@@ -24,7 +24,11 @@ import {
   type RetryAfterProvenance,
 } from '../upstream-error.js';
 import { sanitizeToolInput } from '../tool-input-sanitize.js';
-import { boundedChatGptPlanErrorMessage, isChatGptPlanTerminalCode } from '../chatgpt-plan-errors.js';
+import {
+  boundedChatGptPlanErrorMessage,
+  chatGptPlanErrorOfBody,
+  isChatGptPlanTerminalCode,
+} from '../chatgpt-plan-errors.js';
 import { coerceEchoedScalar, schemaScalarKind, type ScalarKind } from '../tool-input-coerce.js';
 import {
   resetWsUpgradePacerForTests,
@@ -83,6 +87,13 @@ export interface ResponsesWebSocketFetchOptions {
   now?: () => number;
   /** Opt-in structured transport diagnostics; never receives conversation content. */
   onDiagnostic?: (event: ResponsesWebSocketDiagnosticEvent) => void;
+  /**
+   * Sign in with ChatGPT (`api.openai.com`). A failed upgrade is classified from its own
+   * status and the final plan code in its body (`chatgpt-plan-errors.ts`), never by the
+   * Codex host's "every upgrade 403 is an edge throttle" rule, which was measured on
+   * `chatgpt.com` only. OpenAI documents 403 as the status of several final plan codes here.
+   */
+  chatGptSiwc?: boolean;
 }
 
 export interface ResponsesWebSocketDiagnosticEvent extends Record<string, unknown> {
@@ -212,7 +223,8 @@ interface ConnectionEntry {
    * than compared — otherwise one client's schema decides another client's verdict.
    */
   canonicalToolDefaultsId?: string;
-  options: Required<Pick<ResponsesWebSocketFetchOptions, 'hardTtlMs' | 'idleTtlMs' | 'nurseryIdleTtlMs' | 'maxConnections' | 'now'>>;
+  options: Required<Pick<ResponsesWebSocketFetchOptions, 'hardTtlMs' | 'idleTtlMs' | 'nurseryIdleTtlMs' | 'maxConnections' | 'now'>>
+    & Pick<ResponsesWebSocketFetchOptions, 'chatGptSiwc'>;
   debug: (message: string) => void;
   /**
    * Connection-scoped diagnostic sink. `RequestContext.emitDiagnostic` only exists
@@ -1659,6 +1671,64 @@ function failContext(
   closeContext(ctx);
 }
 
+/** Bytes of a failed upgrade's body read for its error code; an error JSON is far smaller. */
+const SIWC_UPGRADE_BODY_LIMIT = 4096;
+const SIWC_UPGRADE_BODY_TIMEOUT_MS = 2_000;
+
+function readBoundedBody(response: import('node:http').IncomingMessage): Promise<string> {
+  return new Promise(resolve => {
+    const chunks: Buffer[] = [];
+    let length = 0;
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      response.destroy();
+      resolve(Buffer.concat(chunks).subarray(0, SIWC_UPGRADE_BODY_LIMIT).toString('utf8'));
+    };
+    const timer = setTimeout(finish, SIWC_UPGRADE_BODY_TIMEOUT_MS);
+    response.on('data', (chunk: Buffer) => {
+      chunks.push(chunk);
+      length += chunk.length;
+      if (length >= SIWC_UPGRADE_BODY_LIMIT) finish();
+    });
+    response.once('end', finish);
+    response.once('error', finish);
+    response.once('close', finish);
+  });
+}
+
+/**
+ * A Sign in with ChatGPT upgrade that failed with an HTTP status: fail the request with that
+ * status, carrying a final plan code (and OpenAI's message) when the body names one, so it
+ * takes the same no-retry path as the in-band frames.
+ */
+function failSiwcUpgrade(
+  entry: ConnectionEntry,
+  response: import('node:http').IncomingMessage,
+  statusCode: number,
+): void {
+  if (!entry.current || entry.current.closed) {
+    response.resume();
+    deleteEntry(entry);
+    return;
+  }
+  void readBoundedBody(response).then(body => {
+    const ctx = entry.current;
+    if (!ctx || ctx.closed) {
+      deleteEntry(entry);
+      return;
+    }
+    const plan = chatGptPlanErrorOfBody(body);
+    failContext(entry, ctx, plan?.message ?? `WebSocket upgrade failed (HTTP ${statusCode})`, {
+      source: 'unexpected_response',
+      httpStatusCode: statusCode,
+      ...(plan ? { errorCode: plan.code } : {}),
+    }, statusCode, undefined, plan?.code);
+  });
+}
+
 function retryTransportFailure(
   entry: ConnectionEntry,
   ctx: RequestContext,
@@ -2492,6 +2562,10 @@ function createConnection(
   socket.on('unexpected-response', (_request, response) => {
     const statusCode = response.statusCode ?? 502;
     debug(`unexpected-response status=${statusCode}`);
+    if (entry.options.chatGptSiwc) {
+      failSiwcUpgrade(entry, response, statusCode);
+      return;
+    }
     // Fire-and-forget drain. Upgrade failures are classified by status alone —
     // the body is never read, so nothing here is deferred into a callback.
     response.resume();
@@ -2625,6 +2699,7 @@ export function createResponsesWebSocketFetch(
       ?? envConnectionCap('CLODEX_WS_MAX_NURSERY_CONNECTIONS', log)
       ?? RESPONSES_WS_MAX_NURSERY_CONNECTIONS,
     now: options.now ?? Date.now,
+    chatGptSiwc: options.chatGptSiwc,
   };
 
   return async (_input, init): Promise<Response> => {

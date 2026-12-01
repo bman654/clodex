@@ -569,6 +569,27 @@ describe('sign-in security guards', () => {
     expect(vi.mocked(global.fetch)).toHaveBeenCalledOnce();
   });
 
+  // --new-registration: the slot still holds a sign-in of `heldClientId`.
+  it('does not revoke when a new registration hands back the client the slot still holds', async () => {
+    vi.mocked(global.fetch)
+      .mockResolvedValueOnce(jsonResponse({ access_token: 'opaque', refresh_token: 'refresh-no-plan', expires_in: 3600, scope: 'openid' }));
+    await expect(runSiwcBrowserFlow(({ url }) => {
+      void hitCallback(url, state => `code=c&state=${encodeURIComponent(state)}&client_id=${ISSUED}`);
+    }, { heldClientId: ISSUED, ports: [0], timeoutMs: 2_000 })).rejects.toThrow('scope is missing');
+    expect(vi.mocked(global.fetch)).toHaveBeenCalledOnce();
+  });
+
+  it('revokes a refused new registration whose client differs from the one the slot holds', async () => {
+    vi.mocked(global.fetch)
+      .mockResolvedValueOnce(jsonResponse({ access_token: 'opaque', refresh_token: 'refresh-no-plan', expires_in: 3600, scope: 'openid' }))
+      .mockResolvedValueOnce(jsonResponse({ revocation_endpoint: 'https://auth.openai.com/oauth/revoke' }))
+      .mockResolvedValueOnce(new Response(null, { status: 200 }));
+    await expect(runSiwcBrowserFlow(({ url }) => {
+      void hitCallback(url, state => `code=c&state=${encodeURIComponent(state)}&client_id=${ISSUED}`);
+    }, { heldClientId: 'oaiapp_previous_registration', ports: [0], timeoutMs: 2_000 })).rejects.toThrow('scope is missing');
+    expect(vi.mocked(global.fetch).mock.calls[2]![0]).toBe('https://auth.openai.com/oauth/revoke');
+  });
+
   it('revokes the just-issued grant of a new registration when the plan scope is missing', async () => {
     vi.mocked(global.fetch)
       .mockResolvedValueOnce(jsonResponse({ access_token: 'opaque', refresh_token: 'refresh-no-plan', expires_in: 3600, scope: 'openid' }))

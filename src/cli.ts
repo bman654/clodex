@@ -40,7 +40,12 @@ import {
 import { endpointServerAnswersModelId, runServerCommand } from './server/index.js';
 import { loadPreferences, savePreferences, recordLaunchSelection, resolveBridgeMode } from './config.js';
 import { pickLocalModel } from './prompts.js';
-import { fetchProviderCatalog, providersForPicker, resolveLocalProviderApiKey } from './provider-catalog.js';
+import {
+  fetchProviderCatalog,
+  providersForPicker,
+  resolveLocalProviderApiKey,
+  selectionWarningAlreadyPrinted,
+} from './provider-catalog.js';
 import { VERSION } from './constants.js';
 import type { ParsedArgs, FavoriteModel, LocalProvider, LocalProviderModel, ModelAlias } from './types.js';
 import { daybreakProgramLabel } from './daybreak.js';
@@ -1459,9 +1464,14 @@ export async function runClaudeCommand(parsed: ParsedArgs): Promise<number> {
   }
 
   const allProviders = providersForTarget(providersForPicker(catalog), 'claude');
-  const blockedLaunchReason = launchPlan.skip && launchPlan.target?.providerId
+  const blockedReason = launchPlan.skip && launchPlan.target?.providerId
     ? catalog.blockedProviders.get(launchPlan.target.providerId)
     : undefined;
+  // An account-selection exclusion was already explained as a warning while the catalog
+  // loaded; say once why the launch stops instead of repeating the explanation.
+  const blockedLaunchReason = blockedReason !== undefined && selectionWarningAlreadyPrinted(blockedReason)
+    ? `Provider "${launchPlan.target!.providerId}" is left out of this launch — see the warning above.`
+    : blockedReason;
   if (allProviders.length === 0) {
     if (blockedLaunchReason) {
       p.log.error(blockedLaunchReason);

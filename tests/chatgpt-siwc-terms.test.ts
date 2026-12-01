@@ -396,6 +396,27 @@ describe('a model id both ChatGPT sign-ins serve', () => {
     },
   );
 
+  it('echoes an OpenAI-side alias as sent, with gateway ids masked', async () => {
+    const models = localProvidersToServerModels(sharedProviders('chatgpt-first'));
+    const aliases = [{ name: 'gpt-6-sol', providerId: 'openai-oauth', modelId: 'gpt-6-sol' }];
+    const handle = await startServer({
+      host: '127.0.0.1', port: 0, apiKey: 'tok', serverPassword: null,
+      catalog: createGatewayModelCatalog(models, { maskGatewayIds: true }, [], aliases),
+      gateway: { maskGatewayIds: true },
+      aliasNames: new Set(),
+      openAiAliasNames: new Set(['gpt-6-sol']),
+    });
+    try {
+      const reply = await request(handle.port, 'POST', '/openai/v1/chat/completions', {}, {
+        model: 'gpt-6-sol', messages: [{ role: 'user', content: 'hi' }],
+      });
+      expect(reply.status).toBe(200);
+      expect(reply.body.model).toBe('gpt-6-sol');
+    } finally {
+      await handle.close();
+    }
+  });
+
   // The Anthropic side keeps its existing resolution, where the last provider added wins.
   it.each([
     ['chatgpt-first' as const, 'openai-oauth'],

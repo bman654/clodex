@@ -598,6 +598,35 @@ clodex envelope sent to Anthropic costs one rejected request, then the retry suc
 thinking — and the marker also drops the OpenAI reasoning from later OpenAI turns in that
 transcript (observed live, 2.1.281, OpenAI -> haiku -> OpenAI).
 
+## `x-should-retry` on an HTTP error (verified 2.1.325, darwin-arm64)
+
+Read, not executed, from the extracted 2.1.325 `darwin-arm64` bundle. It is why clodex answers a
+final Sign in with ChatGPT plan error with `x-should-retry: false` (`src/chatgpt-plan-errors.ts`).
+Two layers decide whether a failed request is resent:
+
+- **The Anthropic SDK's `shouldRetry`** (the client class) is, in order: a 401 with a cached auth
+  token not yet refreshed for this 401 invalidates the cache and retries; then
+  `x-should-retry: "true"` retries and `"false"` does not; then 408, 409, 429 and `>= 500` retry.
+- **Claude Code's own predicate** (`vns(e, n)`), in order, as far as the header is concerned:
+  - `bgt(e)` (an `APIError` with status 429, or a sibling check) **and** `x-should-retry ===
+    "false"` **and** status 429/529 (or 503 on first party) **and** (`qxe()`, the
+    `CLAUDE_CODE_RETRY_WATCHDOG` env, or `n`, or `Egt(e)`, true whenever the header is
+    `"false"`): **no retry**. A 429 carrying `x-should-retry: false` therefore stops here.
+  - **Before the header is read again:** `if(Fa()&&Wn()?.accessToken&&(e.status===401||vY(e)))
+    return!0` — signed in with a Claude.ai account (the normal case in proxy mode), a **401 is
+    retried whatever the header says**. In endpoint mode clodex sets `ANTHROPIC_API_KEY`, `Fa()` is
+    false, and the 401 reaches the header check below.
+  - `x-should-retry === "true"` retries (with conditions); then `if(Egt(e))return!1` — any other
+    status carrying `"false"` stops.
+  - The status rules follow: 408 and 409 retry, 401 retries (after `jCt()`), 429 retries outside
+    subscriber limits, `>= 500` retries, everything else stops. A 403 or 400 is not retried with
+    or without the header.
+
+So for clodex: a final plan error answered 429 (the usage limit) is tried once by the client. The
+same is true of 403 and 400 (not retried anyway). For `subscription_sharing_invalid_user` (401) in
+proxy mode with a Claude.ai login, the client still retries to its limit; clodex sends each retry
+upstream exactly once.
+
 ## Voice dictation transport (verified 2.1.263, darwin-arm64)
 
 How the dictation client reaches the network, read from the extracted `claude-2.1.263-*.js` bundle
