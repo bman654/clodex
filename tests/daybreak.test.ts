@@ -62,7 +62,7 @@ describe('resolving an alias', () => {
       modelId: 'gpt-6-luna',
       ...route,
       cyberAccessPrograms: ['daybreak_blue'],
-    })).toEqual({ kind: 'unavailable', reason: 'Daybreak needs a ChatGPT/Codex sign-in (openai-oauth)' });
+    })).toEqual({ kind: 'unavailable', reason: 'Daybreak needs a ChatGPT sign-in (chatgpt or openai-oauth)' });
   });
 });
 

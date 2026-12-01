@@ -27,6 +27,10 @@ export const CODEX_RESPONSES_LITE_WS_URL = 'wss://chatgpt.com/backend-api/codex/
 // Raised to 0.166.0 on 2026-11-17: the catalog publishes minimal_client_version
 // 0.166.0 for gpt-6.2-sol and gpt-6.2-astra and omitted both at 0.159.0.
 export const CODEX_RESPONSES_LITE_VERSION = '0.166.0';
+// Sign in with ChatGPT (the `chatgpt` provider): plan tokens are spent on the public
+// API host, over the same Responses WebSocket protocol, with a bearer token only.
+export const CHATGPT_SIWC_API_BASE_URL = 'https://api.openai.com/v1';
+export const CHATGPT_SIWC_RESPONSES_WS_URL = 'wss://api.openai.com/v1/responses';
 // OpenAI-Beta opt-in for the WebSocket Responses transport.
 export const CODEX_RESPONSES_WEBSOCKETS_BETA = 'responses_websockets=2026-02-06';
 

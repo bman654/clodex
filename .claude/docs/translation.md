@@ -179,6 +179,14 @@ hand-rolled per-provider translation. Preserved hard-won behavior:
   event (120s by default) or the configured total provider-call window (10m by default). True
   `generateText` calls enforce only the total window because they expose no event that can reset an
   idle clock.
+- **Sign in with ChatGPT routes (`chatGptBackend: 'siwc'`) state that every model reasons.** The
+  provider factory wraps them with `forceReasoning: true`, the option the effort path already sets.
+  Without it, a request with no `output_config.effort` left the SDK to guess from its own id list,
+  which has no gpt-6*: it guessed "not a reasoning model", forwarded `temperature`, and sent inline
+  system messages as `role: "system"` — all rejected on that route (captured in
+  `tests/chatgpt-siwc-wire.test.ts`). The Codex route is unchanged and still forwards both in that
+  case; whether the Codex backend rejects them has not been measured. Every Sign in with ChatGPT
+  model also goes through `provider.responses()`, whatever its id.
 - `modelPrefersResponsesApi()` selects `provider.responses(id)` for models requiring the Responses
   API (GPT-5.4+, GPT-5.5, `*-codex`, o-series); `provider.chat(id)` otherwise. Originator string is
   `clodex`.

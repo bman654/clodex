@@ -9,7 +9,12 @@ import {
   selectContextStop,
 } from '../context-modes.js';
 import { applyOAuthSeedContextMetadata, openAiPricingMetadata } from '../data/openai-oauth-models.js';
-import { isChatGptOAuthProvider } from './provider-kind.js';
+import {
+  chatGptBackendOf,
+  isChatGptOAuthProvider,
+  isChatGptSiwcProvider,
+  providerAuthCommand,
+} from './provider-kind.js';
 import { lookupKnownContextWindow } from '../context-window.js';
 import { cyberAccessProgramList } from '../daybreak.js';
 import type { LocalProvider, LocalProviderModel } from '../types.js';
@@ -66,6 +71,21 @@ export { openCodeGoPinnedApiUrl } from './resolve-template.js';
  */
 export function projectProviderCachedModels(provider: RegistryProvider): CachedModel[] {
   const cached = provider.modelsCache?.models ?? [];
+  if (isChatGptSiwcProvider(provider)) {
+    // Sign in with ChatGPT has no Codex client-version gate and no Responses-Lite
+    // request shape, so the catalog's Lite/version fields describe nothing this route
+    // sends. Drop them after the seed backfill: a route must never carry
+    // `useResponsesLite`, and no model may be hidden for a Codex version.
+    return applyOAuthSeedContextMetadata(cached).map(model => {
+      const {
+        useResponsesLite: _lite,
+        minimalClientVersion: _minimum,
+        withheldAtClientVersion: _withheld,
+        ...rest
+      } = model;
+      return rest;
+    });
+  }
   if (isChatGptOAuthProvider(provider)) {
     // Preserve unavailable entries in storage so a newer clodex pin restores them
     // without another refresh. All picker, patch and runtime catalogs use this view.
@@ -239,7 +259,7 @@ export function applySelectedOAuthAccount(
     }
     throw new Error(
       `Provider "${provider.id}" is set to use account "${stored}", but it has no named accounts. `
-      + 'Re-add the account with: clodex providers auth openai --account ' + stored
+      + `Re-add the account with: ${providerAuthCommand(provider.id)} --account ` + stored
       + ', or clear the selection with: clodex providers',
     );
   }
@@ -252,7 +272,7 @@ export function applySelectedOAuthAccount(
     throw new Error(
       fromEnvironment
         ? `CLODEX_OAUTH_ACCOUNT=${name}: provider "${provider.id}" has no account named "${name}" (available: ${available}). `
-          + 'Add it with: clodex providers auth openai --account ' + name
+          + `Add it with: ${providerAuthCommand(provider.id)} --account ` + name
         : `Provider "${provider.id}" is set to use account "${name}", which no longer exists (available: ${available}). `
           + 'Choose another with: clodex providers',
     );
@@ -272,6 +292,65 @@ export function applySelectedOAuthAccount(
     projected.modelsCache = account.modelsCache;
   }
   return projected;
+}
+
+export interface OAuthAccountSelectionResult {
+  /** Every provider, the selected slot applied; an excluded provider is returned disabled. */
+  providers: RegistryProvider[];
+  /** Providers left out of this launch, with the warning that explains why. */
+  excluded: Map<string, string>;
+}
+
+function hasOAuthSlot(provider: RegistryProvider, name: string): boolean {
+  return provider.enabled
+    && provider.authType === 'oauth'
+    && Object.prototype.hasOwnProperty.call(provider.authAccounts ?? {}, name);
+}
+
+/**
+ * Apply the account selection to every provider of a launch.
+ *
+ * `CLODEX_OAUTH_ACCOUNT` is one process-wide name, and two providers can now hold named
+ * slots (the Codex sign-in and Sign in with ChatGPT). When at least one of them has the
+ * named slot, a provider whose slot table lacks it is LEFT OUT of the launch — its
+ * models are unavailable, with one warning naming provider and account — rather than
+ * taking every other provider down with it. It is never run as its default identity
+ * instead: that silent substitution is what the per-provider rule exists to refuse.
+ * When no provider has the slot, `applySelectedOAuthAccount` decides exactly as before: a
+ * provider with slots throws, and one with no slots at all ignores the variable (with a
+ * warning) and keeps its default sign-in. Stored selections are unaffected: a broken one
+ * is still a hard error.
+ */
+export function applySelectedOAuthAccounts(
+  providers: RegistryProvider[],
+  selected: string | undefined = process.env[OAUTH_ACCOUNT_ENV],
+  warn?: (message: string) => void,
+): OAuthAccountSelectionResult {
+  const requested = selected?.trim().toLowerCase();
+  const someProviderHasSlot = requested
+    ? providers.some(provider => hasOAuthSlot(provider, requested))
+    : false;
+  const excluded = new Map<string, string>();
+  const applied = providers.map(provider => {
+    const slots = Object.keys(provider.authAccounts ?? {});
+    if (
+      requested
+      && someProviderHasSlot
+      && provider.enabled
+      && provider.authType === 'oauth'
+      && slots.length > 0
+      && !hasOAuthSlot(provider, requested)
+    ) {
+      const reason = `${OAUTH_ACCOUNT_ENV}=${requested}: provider "${provider.id}" has no account named "${requested}" `
+        + `(available: ${slots.sort().join(', ')}), so its models are unavailable for this launch. `
+        + `Add it with: ${providerAuthCommand(provider.id)} --account ${requested}`;
+      excluded.set(provider.id, reason);
+      warn?.(reason);
+      return { ...provider, enabled: false };
+    }
+    return applySelectedOAuthAccount(provider, selected, warn);
+  });
+  return { providers: applied, excluded };
 }
 
 /**
@@ -323,12 +402,14 @@ function materializeOne(
 
   if (!apiKey.trim() && !anonymous) return null;
 
+  const chatGptBackend = anonymous ? undefined : chatGptBackendOf(provider);
   return {
     id: provider.id,
     name: provider.name,
     apiKey,
     authRef: anonymous ? 'none:anonymous' : provider.authRef,
     authType: anonymous ? 'none' : provider.authType,
+    ...(chatGptBackend ? { chatGptBackend } : {}),
     headers: provider.api.headers,
     models,
   };

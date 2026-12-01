@@ -67,6 +67,10 @@ import { openCodeGoSessionHeaders } from './data/opencode-go-models.js';
 import { resolveContextWindow } from './context-window.js';
 import { listenTcpServer } from './listener-ready.js';
 import type { ModelRuntimeCompatibility } from './model-runtime-compatibility.js';
+import type { ChatGptBackend } from './registry/provider-kind.js';
+import { chatGptSiwcClientRefusal } from './chatgpt-terms.js';
+import { oauthRefreshFailureMessage } from './oauth/refresh-http.js';
+import { chatGptPlanTerminalCode, withChatGptPlanErrorHint } from './chatgpt-plan-errors.js';
 
 type ProxyLog = (message: string | (() => string)) => void;
 
@@ -251,6 +255,8 @@ export interface ProxyRoute {
   authType?: 'api' | 'oauth' | 'none';
   oauthAccountId?: string;
   providerData?: Record<string, unknown>;
+  /** ChatGPT-plan backend for an OAuth route (Codex sign-in or Sign in with ChatGPT). */
+  chatGptBackend?: ChatGptBackend;
   /** Resolves the current OAuth token before dispatch and once more after an upstream HTTP 401. */
   refreshToken?: (rejectedAccessToken?: string) => Promise<string | null>;
   supportedParameters?: string[];
@@ -444,6 +450,15 @@ export async function startProxyCatalog(
         return;
       }
       const route = resolvedRoute ?? defaultRoute;
+      // Sign in with ChatGPT models serve Claude Code only (see chatgpt-terms.ts). Checked
+      // on the RESOLVED route, so an alias, a clodex: id and the default-route fallback are
+      // all covered, and before anything — token counting included — is answered.
+      const siwcRefusal = chatGptSiwcClientRefusal(route, req.headers['user-agent']);
+      if (siwcRefusal) {
+        plog(() => `chatgpt route refused: model=${originalModel} client is not Claude Code`);
+        anthropicError(res, 403, siwcRefusal);
+        return;
+      }
       // The identity a translated response reports. A request that named a
       // route we honoured keeps its public id: substituting the canonical id broke
       // auto-compaction for patched/alias ids in the field. (The window lookup does
@@ -486,7 +501,9 @@ export async function startProxyCatalog(
           plog(() =>
             `oauth credential unavailable: ${err instanceof Error ? err.message : String(err)}`,
           );
-          anthropicError(res, 401, 'OAuth credential is unavailable');
+          // A token-endpoint refusal carries a bounded reason and the command that fixes it.
+          const reason = oauthRefreshFailureMessage(err);
+          anthropicError(res, 401, reason ? `OAuth credential is unavailable: ${reason}` : 'OAuth credential is unavailable');
           return;
         }
       }
@@ -683,6 +700,7 @@ export async function startProxyCatalog(
             authType: route.authType,
             oauthAccountId: route.oauthAccountId,
             providerData: route.providerData,
+            chatGptBackend: route.chatGptBackend,
             headers: route.headers,
             useResponsesLite: route.useResponsesLite,
             preferWebSockets: route.preferWebSockets,
@@ -801,13 +819,17 @@ export async function startProxyCatalog(
           const message = formatUpstreamError(err);
           const details = sdkUpstreamErrorDetails(err);
           const upstreamStatus = details?.statusCode ?? upstreamHttpStatus(err, message);
+          // A plan error OpenAI documents as final: no resend here, none by the client.
+          const planErrorCode = chatGptPlanTerminalCode(err);
+          let refreshFailure: string | undefined;
           const replacement = await resolveOAuthRetryReplacement(
-            openAiOAuth,
+            openAiOAuth && planErrorCode === undefined,
             upstreamStatus,
             sdkAttempt,
             res.headersSent,
             apiKey,
             route.refreshToken,
+            error => { refreshFailure = oauthRefreshFailureMessage(error); },
           );
           if (replacement) {
             apiKey = replacement;
@@ -823,12 +845,16 @@ export async function startProxyCatalog(
           );
           const contextLengthExceeded = upstreamStatus === 400
             && isContextLengthExceededError(err, message);
-          const clientMessage = contextLengthExceeded
-            ? anthropicPromptTooLongMessage(
-                anthropicBody,
-                resolveContextWindow(route.realModelId, route.contextWindow),
-              )
-            : message;
+          const clientMessage = planErrorCode !== undefined
+            ? withChatGptPlanErrorHint(message)
+            : refreshFailure
+              ? `${message} — OAuth credential is unavailable: ${refreshFailure}`
+              : contextLengthExceeded
+                ? anthropicPromptTooLongMessage(
+                    anthropicBody,
+                    resolveContextWindow(route.realModelId, route.contextWindow),
+                  )
+                : message;
           plog(() => `sdk error: ${message}${details?.errorContent ? ` — body: ${details.errorContent}` : ''}`);
           if (inferenceLogPath && upstreamStatus >= 400) {
             writeInferenceResponseErrorLog(inferenceLogPath, {
@@ -843,7 +869,9 @@ export async function startProxyCatalog(
             });
           }
           if (!res.headersSent) {
-            if (details?.retryAfterSeconds !== undefined) {
+            if (planErrorCode !== undefined) {
+              res.setHeader('x-should-retry', 'false');
+            } else if (details?.retryAfterSeconds !== undefined) {
               res.setHeader('retry-after', String(details.retryAfterSeconds));
             }
             anthropicError(
@@ -919,6 +947,9 @@ export interface SingleModelProxyOptions {
   authType?: 'api' | 'oauth' | 'none';
   oauthAccountId?: string;
   providerData?: Record<string, unknown>;
+  chatGptBackend?: ChatGptBackend;
+  /** OAuth token source; see `oauthRouteRefreshToken`. Without it the launch token never refreshes. */
+  refreshToken?: ProxyRoute['refreshToken'];
   modelFormat?: 'anthropic' | 'openai';
   supportedParameters?: string[];
   reasoning?: boolean;
@@ -958,8 +989,10 @@ export function singleModelProxyRoute(
     baseURL: sdk?.baseURL,
     providerId: sdk?.providerId,
     authType: sdk?.authType,
+    refreshToken: sdk?.refreshToken,
     oauthAccountId: sdk?.oauthAccountId,
     providerData: sdk?.providerData,
+    chatGptBackend: sdk?.chatGptBackend,
     supportedParameters: sdk?.supportedParameters,
     reasoning: sdk?.reasoning,
     interleavedReasoningField: sdk?.interleavedReasoningField,

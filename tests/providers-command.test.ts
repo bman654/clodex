@@ -159,8 +159,9 @@ describe('parseProvidersArgs', () => {
     expect(help).toContain('providers add');
     expect(help).toContain('providers remove');
     expect(help).toContain('refresh-models');
+    expect(help).toContain('auth chatgpt');
     expect(help).toContain('auth openai');
-    expect(help).toContain('auth openai --browser');
+    expect(help).toContain('deprecated');
     expect(help).not.toContain('import');
     expect(help).toContain('built-in provider');
   });
@@ -285,6 +286,17 @@ describe('providers auth command', () => {
     authenticateProviderMock.mockReset();
     logErrorMock.mockReset();
     logSuccessMock.mockReset();
+  });
+
+  it('passes --new-registration through to Sign in with ChatGPT, and only when given', async () => {
+    authenticateProviderMock.mockResolvedValue({ registryProvider: { name: 'ChatGPT' }, credentialCleanupPending: false });
+    expect(parseProvidersArgs(['auth', 'chatgpt', '--account', 'work', '--new-registration'])).toMatchObject({
+      subcommand: 'auth', removeId: 'chatgpt', authAccount: 'work', newRegistration: true,
+    });
+    await expect(runProvidersCommand(['auth', 'chatgpt', '--new-registration'])).resolves.toBe(0);
+    expect(authenticateProviderMock).toHaveBeenLastCalledWith('chatgpt', expect.objectContaining({ newRegistration: true }));
+    await runProvidersCommand(['auth', 'chatgpt']);
+    expect(authenticateProviderMock.mock.lastCall![1]).not.toHaveProperty('newRegistration');
   });
 
   it('does not report success when credential persistence rejects authentication', async () => {
@@ -1064,6 +1076,83 @@ describe('hub OAuth method picker', () => {
   });
 });
 
+describe('Sign in with ChatGPT entry points', () => {
+  let home: string;
+  const prevHome = process.env.CLODEX_HOME;
+
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), 'clodex-siwc-entry-'));
+    process.env.CLODEX_HOME = home;
+    selectMock.mockReset();
+    authenticateProviderMock.mockReset().mockResolvedValue({
+      registryProvider: openaiEntry({ id: 'chatgpt', templateId: 'chatgpt', name: 'ChatGPT', authType: 'oauth' }),
+      credentialCleanupPending: false,
+    });
+  });
+
+  afterEach(() => {
+    if (prevHome === undefined) delete process.env.CLODEX_HOME;
+    else process.env.CLODEX_HOME = prevHome;
+    rmSync(home, { recursive: true, force: true });
+    vi.restoreAllMocks();
+  });
+
+  function hubOptions(): Array<{ value: string; label: string }> {
+    return selectMock.mock.calls[0]?.[0].options as Array<{ value: string; label: string }>;
+  }
+
+  it('offers Sign in with ChatGPT first in the hub and signs in by browser without a method picker', async () => {
+    selectMock.mockResolvedValueOnce('auth-chatgpt').mockResolvedValueOnce('done');
+    await expect(runProvidersCommand([])).resolves.toBe(0);
+    const values = hubOptions().map(option => option.value);
+    expect(values).toContain('auth-chatgpt');
+    expect(values.indexOf('auth-chatgpt')).toBeLessThan(values.indexOf('auth-menu'));
+    expect(hubOptions().find(option => option.value === 'auth-menu')?.label).toContain('deprecated');
+    expect(authenticateProviderMock).toHaveBeenCalledWith('chatgpt', expect.objectContaining({ method: 'browser' }));
+    // Only the hub's own two selects: no device/browser question in between.
+    expect(selectMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps offering Sign in with ChatGPT when a Codex sign-in is configured', async () => {
+    withRegistryWriteLockSync(() => saveRegistry({
+      ...emptyRegistry(),
+      providers: [openaiEntry({ id: 'openai-oauth', name: 'OpenAI (ChatGPT)', authType: 'oauth', authRef: 'keyring:oauth:provider:openai-oauth' })],
+    }));
+    selectMock.mockResolvedValueOnce('done');
+    await runProvidersCommand([]);
+    const values = hubOptions().map(option => option.value);
+    expect(values).toContain('auth-chatgpt');
+    expect(values).toContain('auth-account');
+    expect(values).not.toContain('auth-menu');
+
+    selectMock.mockReset().mockResolvedValue('noop');
+    await runProvidersAdd();
+    const addValues = selectMock.mock.calls[0]?.[0].options.map((option: { value: string }) => option.value);
+    expect(addValues).toContain('chatgpt');
+    expect(addValues).not.toContain('oauth');
+  });
+
+  it('offers another ChatGPT account once Sign in with ChatGPT is configured', async () => {
+    withRegistryWriteLockSync(() => saveRegistry({
+      ...emptyRegistry(),
+      providers: [openaiEntry({ id: 'chatgpt', templateId: 'chatgpt', name: 'ChatGPT', authType: 'oauth', authRef: 'keyring:oauth:provider:chatgpt' })],
+    }));
+    selectMock.mockResolvedValueOnce('done');
+    await runProvidersCommand([]);
+    const values = hubOptions().map(option => option.value);
+    expect(values).toContain('auth-account-chatgpt');
+    expect(values).not.toContain('auth-chatgpt');
+    expect(values).toContain('auth-menu');
+  });
+
+  it('signs in with ChatGPT from providers add without asking for a method', async () => {
+    selectMock.mockResolvedValueOnce('chatgpt');
+    await expect(runProvidersAdd()).resolves.toBe(0);
+    expect(authenticateProviderMock).toHaveBeenCalledWith('chatgpt', expect.objectContaining({ method: 'browser' }));
+    expect(selectMock).toHaveBeenCalledOnce();
+  });
+});
+
 describe('providers add menu', () => {
   let home: string;
   const prevHome = process.env.CLODEX_HOME;
@@ -1092,7 +1181,7 @@ describe('providers add menu', () => {
     await runProvidersAdd();
 
     const options = selectMock.mock.calls[0]?.[0].options.map((option: { value: string }) => option.value);
-    expect(options).toEqual(['oauth', 'api:ollama-cloud', 'api:openai', 'api:opencode-go', 'custom']);
+    expect(options).toEqual(['chatgpt', 'oauth', 'api:ollama-cloud', 'api:openai', 'api:opencode-go', 'custom']);
   });
 
   it('adds OpenCode Go through the shared API-key flow', async () => {
@@ -1129,7 +1218,7 @@ describe('providers add menu', () => {
     await expect(runProvidersAdd()).resolves.toBe(0);
 
     const options = selectMock.mock.calls[0]?.[0].options.map((option: { value: string }) => option.value);
-    expect(options).toEqual(['oauth', 'api:ollama-cloud', 'api:openai', 'custom']);
+    expect(options).toEqual(['chatgpt', 'oauth', 'api:ollama-cloud', 'api:openai', 'custom']);
     expect(passwordMock).not.toHaveBeenCalled();
     expect(addTemplateMock).not.toHaveBeenCalled();
   });
@@ -1176,7 +1265,7 @@ describe('providers add menu', () => {
     await expect(runProvidersAdd()).resolves.toBe(0);
 
     const options = selectMock.mock.calls[0]?.[0].options.map((option: { value: string }) => option.value);
-    expect(options).toEqual(['oauth', 'api:ollama-cloud', 'api:openai', 'api:opencode-go', 'custom']);
+    expect(options).toEqual(['chatgpt', 'oauth', 'api:ollama-cloud', 'api:openai', 'api:opencode-go', 'custom']);
   });
 
   it('reports pending cleanup after an API-key provider is committed', async () => {

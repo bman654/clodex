@@ -1,7 +1,8 @@
-// src/registry/openai-oauth-catalog.ts — ChatGPT/Codex-plan OAuth model catalog discovery
+// src/registry/openai-oauth-catalog.ts — ChatGPT-plan OAuth model catalog discovery: the
+// Codex sign-in's 3-tier Codex catalog and Sign in with ChatGPT's public-API catalog
 
 import { readCodexClientVersion } from '../codex-client-version.js';
-import { CODEX_RESPONSES_LITE_VERSION } from '../constants.js';
+import { CODEX_RESPONSES_LITE_VERSION, CHATGPT_SIWC_API_BASE_URL, VERSION } from '../constants.js';
 import type { CachedModel } from './types.js';
 import {
   buildOpenAiOAuthModels,
@@ -168,6 +169,7 @@ async function fetchJsonWithAuth(
   url: string,
   accessToken: string,
   timeoutMs: number,
+  userAgent = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
 ): Promise<{ body: unknown | null; error?: string }> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -176,7 +178,7 @@ async function fetchJsonWithAuth(
       headers: {
         Accept: 'application/json',
         Authorization: `Bearer ${accessToken}`,
-        'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+        'User-Agent': userAgent,
       },
       signal: controller.signal,
     });
@@ -343,4 +345,51 @@ export async function refreshOpenAiOAuthModels(
     failureReason: credentialFailure ?? chatGptResult.error ?? codexResult.error,
     credentialRejected: credentialFailure !== undefined,
   };
+}
+
+/** Sign in with ChatGPT's catalog: the public API host's model list, read with the plan token. */
+export const CHATGPT_SIWC_MODELS_URL = `${CHATGPT_SIWC_API_BASE_URL}/models`;
+
+/**
+ * Discover Sign in with ChatGPT models. One authenticated `GET /v1/models` — the same
+ * account-scoped JSON the Codex catalog returns (verified live 2026-11-30), so it goes
+ * through the same parser and the same seed overlay. Deliberately absent, because this
+ * route has no client-version gate: the `client_version` query, the second fetch at the
+ * pinned version and its withheld markers, and the general ChatGPT-picker fallback.
+ * Unlike the Codex path, rows OpenAI marks `visibility: "hide"` are dropped.
+ * When the listing fails, the caller keeps an existing cache; with none, the seed list.
+ */
+/**
+ * Keep only the rows OpenAI lists for selection (`visibility: "list"`). A row without the
+ * field is kept; `hide` rows (internal models such as `codex-auto-review`) are dropped.
+ */
+function onlyListedRows(body: unknown): unknown {
+  if (!body || typeof body !== 'object') return body;
+  const record = body as Record<string, unknown>;
+  const listed = (rows: unknown) => (rows as unknown[]).filter(row => {
+    const visibility = row && typeof row === 'object' ? (row as Record<string, unknown>).visibility : undefined;
+    return visibility === undefined || visibility === 'list';
+  });
+  if (Array.isArray(record.models)) return { ...record, models: listed(record.models) };
+  if (Array.isArray(record.data)) return { ...record, data: listed(record.data) };
+  return body;
+}
+
+export async function refreshChatGptSiwcModels(accessToken: string): Promise<{
+  models: CachedModel[];
+  source: 'live' | 'seed';
+  failureReason?: string;
+  credentialRejected?: boolean;
+}> {
+  const TIMEOUT_MS = 10_000;
+  const seedById = new Map(buildOpenAiOAuthModels().map(m => [m.id, m]));
+  const result = await fetchJsonWithAuth(CHATGPT_SIWC_MODELS_URL, accessToken, TIMEOUT_MS, `clodex/${VERSION}`);
+  const entries = parseOpenAiModelEntries(onlyListedRows(result.body));
+  if (entries.length > 0) {
+    // Same listing semantics as the Codex catalog: every row is an agentic model.
+    return { models: entries.map(entry => buildDynamicOAuthModel(entry, seedById, true)), source: 'live' };
+  }
+  const failureReason = result.error ?? 'the model list was empty';
+  const credentialRejected = /(?:\brejected\b|\b401\b|\b403\b)/i.test(failureReason);
+  return { models: [...seedById.values()], source: 'seed', failureReason, credentialRejected };
 }

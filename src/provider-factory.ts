@@ -3,7 +3,13 @@
 // endpoint selection, and provider quirks.
 import type { LanguageModel } from 'ai';
 import { wrapLanguageModel, extractReasoningMiddleware } from 'ai';
-import { VERTEX_ANTHROPIC_NPM, CODEX_RESPONSES_LITE_VERSION, CODEX_RESPONSES_LITE_WS_URL } from './constants.js';
+import {
+  VERTEX_ANTHROPIC_NPM,
+  CODEX_RESPONSES_LITE_VERSION,
+  CODEX_RESPONSES_LITE_WS_URL,
+  CHATGPT_SIWC_API_BASE_URL,
+  CHATGPT_SIWC_RESPONSES_WS_URL,
+} from './constants.js';
 import { extractOpenAiAccountId } from './oauth/openai.js';
 import {
   createResponsesWebSocketFetch,
@@ -16,6 +22,9 @@ import {
 import { isCredentialBearingHeader } from './credential-headers.js';
 import { withAccessPrograms, type AccessPrograms } from './daybreak.js';
 import { OLLAMA_CLOUD_PROVIDER_ID } from './data/ollama-cloud-models.js';
+import type { ChatGptBackend } from './registry/provider-kind.js';
+import { siwcAccountPartition } from './oauth/chatgpt-siwc.js';
+import { asNonRetryableChatGptPlanError } from './chatgpt-plan-errors.js';
 import {
   transformOpenAiCompatibleRequestBody,
   type ModelRuntimeCompatibility,
@@ -104,8 +113,13 @@ export interface ProviderModelSpec {
   baseURL?: string;
   /** Provider id for naming openai-compatible instances (diagnostics only). */
   providerId?: string;
-  /** Registry authentication mode. OpenAI OAuth uses the ChatGPT Codex backend. */
+  /**
+   * Registry authentication mode. OpenAI OAuth reaches a ChatGPT-plan backend: the Codex
+   * backend unless `chatGptBackend` says Sign in with ChatGPT.
+   */
   authType?: 'api' | 'oauth' | 'none';
+  /** ChatGPT-plan backend for an OpenAI OAuth route; absent means the Codex backend. */
+  chatGptBackend?: ChatGptBackend;
   oauthAccountId?: string;
   providerData?: Record<string, unknown>;
   /** Google Vertex AI — uses Application Default Credentials, not apiKey. */
@@ -165,11 +179,85 @@ async function loadSdkProviderFactory(npm: string): Promise<SdkProviderFactory> 
   return cached;
 }
 
+/**
+ * Sign in with ChatGPT: the user's ChatGPT plan on the public API host.
+ *
+ * Differs from the Codex route below in exactly these ways, each verified live:
+ * - `api.openai.com/v1` over `wss://api.openai.com/v1/responses`, bearer token only —
+ *   no `ChatGPT-Account-Id` (the token carries no account id), no `originator`, and no
+ *   Responses-Lite `version`/`x-openai-internal-codex-responses-lite` headers, so the
+ *   WebSocket transport never applies the Lite request shape either;
+ * - every model is a Responses model (Chat Completions answers 401), whatever its id;
+ * - every model is a reasoning model. The SDK re-derives that from its own id list,
+ *   which has no gpt-6*, and when it guesses "no" it forwards `temperature`/`top_p` and
+ *   sends inline instructions as `role: "system"` — all three rejected on this route.
+ *   `forceReasoning` states the answer, exactly as the effort path already does. The SDK
+ *   still keeps `temperature`/`top_p` for an effort of `none` on models it lists as
+ *   supporting them (gpt-5.1–5.6), so both are also dropped outright: this route rejects
+ *   them whatever the effort;
+ * - a plan error OpenAI documents as final (`chatgpt-plan-errors.ts`) is not retried.
+ * Everything else — the WebSocket continuation, prompt cache key, encrypted reasoning
+ * replay, service tier and Daybreak programs — is the shared OAuth behaviour.
+ */
+async function createChatGptSiwcLanguageModel(
+  createOpenAI: typeof import('@ai-sdk/openai').createOpenAI,
+  spec: ProviderModelSpec,
+): Promise<LanguageModel> {
+  const openai = createOpenAI({
+    apiKey: spec.apiKey,
+    baseURL: CHATGPT_SIWC_API_BASE_URL,
+    ...(spec.headers ? { headers: spec.headers } : {}),
+    fetch: withAccessPrograms(
+      createResponsesWebSocketFetch(CHATGPT_SIWC_RESPONSES_WS_URL, spec.onDebug, {
+        providerId: spec.providerId ?? 'chatgpt',
+        accountId: siwcAccountPartition(spec.apiKey),
+        onDiagnostic: spec.onWebSocketDiagnostic,
+        chatGptSiwc: true,
+      }),
+      spec.accessPrograms,
+    ),
+  });
+  return wrapLanguageModel({
+    model: openai.responses(spec.modelId) as Parameters<typeof wrapLanguageModel>[0]['model'],
+    middleware: {
+      transformParams: async ({ params }) => {
+        const { temperature: _temperature, topP: _topP, ...rest } = params;
+        return {
+          ...rest,
+          providerOptions: {
+            ...params.providerOptions,
+            openai: { ...params.providerOptions?.openai, forceReasoning: true },
+          },
+        };
+      },
+      // A plan error OpenAI documents as final (usage limit, eligibility) must not be
+      // resent by the AI SDK's retry; see chatgpt-plan-errors.ts.
+      wrapGenerate: async ({ doGenerate }) => {
+        try {
+          return await doGenerate();
+        } catch (error) {
+          throw asNonRetryableChatGptPlanError(error);
+        }
+      },
+      wrapStream: async ({ doStream }) => {
+        try {
+          return await doStream();
+        } catch (error) {
+          throw asNonRetryableChatGptPlanError(error);
+        }
+      },
+    },
+  }) as unknown as LanguageModel;
+}
+
 export async function createLanguageModel(spec: ProviderModelSpec): Promise<LanguageModel> {
   const { npm, modelId, apiKey, baseURL } = spec;
 
   if (npm === '@ai-sdk/openai') {
     const { createOpenAI } = await import('@ai-sdk/openai');
+    if (spec.authType === 'oauth' && spec.chatGptBackend === 'siwc') {
+      return createChatGptSiwcLanguageModel(createOpenAI, spec);
+    }
     const useResponsesEndpoint = shouldUseOpenAiResponsesEndpoint(modelId);
     const tokenAccountId = spec.authType === 'oauth'
       ? extractOpenAiAccountId({ access_token: apiKey })?.trim()

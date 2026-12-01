@@ -13,13 +13,34 @@ import {
 } from './model-aliases.js';
 import { isSdkMigratedNpm } from './provider-factory.js';
 import { resolveAliasDaybreak } from './daybreak.js';
-import { aliasModelId } from './proxy.js';
+import { aliasModelId, singleModelProxyRoute } from './proxy.js';
 import type { ProxyModelAlias, ProxyRoute } from './proxy.js';
 import type {
   FavoriteModel,
   LocalProvider,
   LocalProviderModel,
 } from './types.js';
+
+/**
+ * The credential-aware token source an OAuth route re-reads before every dispatch and
+ * once more after an upstream 401, so a refreshed or rotated token is picked up.
+ * Every route builder carries this — a route without it keeps the launch-time access
+ * token until it expires (an hour on Sign in with ChatGPT).
+ */
+export function oauthRouteRefreshToken(
+  lp: Pick<LocalProvider, 'id' | 'authType' | 'authRef'>,
+): ProxyRoute['refreshToken'] {
+  if (lp.authType !== 'oauth' || !lp.authRef) return undefined;
+  const authRef = lp.authRef;
+  return rejectedAccessToken => rejectedAccessToken === undefined
+    ? resolveProviderCredential(lp.id, authRef)
+    : resolveProviderCredential(
+        lp.id,
+        authRef,
+        undefined,
+        { rejectedAccessToken },
+      );
+}
 
 export function localModelToRoute(lp: LocalProvider, model: LocalProviderModel): ProxyRoute | null {
   if (model.modelFormat === 'anthropic' && !model.baseUrl) return null;
@@ -38,17 +59,9 @@ export function localModelToRoute(lp: LocalProvider, model: LocalProviderModel):
     baseURL: model.apiBaseUrl,
     providerId: lp.id,
     authType: lp.authType,
-    refreshToken: lp.authType === 'oauth' && lp.authRef
-      ? rejectedAccessToken => rejectedAccessToken === undefined
-        ? resolveProviderCredential(lp.id, lp.authRef!)
-        : resolveProviderCredential(
-            lp.id,
-            lp.authRef!,
-            undefined,
-            { rejectedAccessToken },
-          )
-      : undefined,
+    refreshToken: oauthRouteRefreshToken(lp),
     oauthAccountId: lp.oauthAccountId,
+    chatGptBackend: lp.chatGptBackend,
     providerData: lp.providerData,
     headers: lp.headers,
     supportedParameters: model.supportedParameters,
@@ -59,6 +72,45 @@ export function localModelToRoute(lp: LocalProvider, model: LocalProviderModel):
     compatibility: model.compatibility,
     cyberAccessPrograms: model.cyberAccessPrograms,
   };
+}
+
+/**
+ * The route an explicit single-model endpoint launch serves (`clodex claude --endpoint
+ * --provider … --model …` on a translated model). Built here, beside
+ * `localModelToRoute`, so the two launch shapes carry the same provider identity: the
+ * OAuth token source and the ChatGPT backend went missing from the single-model literal
+ * once already.
+ */
+export function singleModelSdkRoute(
+  lp: LocalProvider,
+  model: LocalProviderModel,
+  apiKey: string,
+): ProxyRoute {
+  return singleModelProxyRoute(
+    model.completionsUrl ?? '',
+    model.id,
+    model.contextWindow,
+    {
+      npm: model.npm,
+      baseURL: model.apiBaseUrl,
+      upstreamModelId: model.upstreamModelId,
+      providerId: lp.id,
+      authType: lp.authType,
+      refreshToken: oauthRouteRefreshToken(lp),
+      oauthAccountId: lp.oauthAccountId,
+      chatGptBackend: lp.chatGptBackend,
+      supportedParameters: model.supportedParameters,
+      reasoning: model.reasoning,
+      interleavedReasoningField: model.interleavedReasoningField,
+      useResponsesLite: model.useResponsesLite,
+      preferWebSockets: model.preferWebSockets,
+      compatibility: model.compatibility,
+      headers: lp.headers,
+      pricingBoundary: model.pricingBoundary,
+      cyberAccessPrograms: model.cyberAccessPrograms,
+    },
+    apiKey,
+  );
 }
 
 export function makeRouteResolver(

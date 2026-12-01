@@ -150,7 +150,7 @@ export interface RegistryProvider {
   authType?: 'api' | 'oauth' | 'none';
   /**
    * Named OAuth account slots beyond the default credential
-   * (`clodex providers auth openai --account <name>`). Each slot owns a
+   * (`clodex providers auth chatgpt|openai --account <name>`). Each slot owns a
    * disjoint credential-store lineage; CLODEX_OAUTH_ACCOUNT selects one for a
    * launch without replacing the provider-owned default credential.
    */

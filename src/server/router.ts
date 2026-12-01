@@ -24,6 +24,8 @@ import {
   estimateAnthropicInputTokens,
 } from '../anthropic-endpoints.js';
 import { resolveProviderCredential } from '../env.js';
+import { oauthRefreshFailureMessage } from '../oauth/refresh-http.js';
+import { chatGptPlanTerminalCode, withChatGptPlanErrorHint } from '../chatgpt-plan-errors.js';
 import { reportPricingBoundaryCrossing } from '../pricing-boundary.js';
 import { routeUnavailableMessage } from '../route-unavailable.js';
 import {
@@ -66,6 +68,11 @@ import {
 import { withResponsesWebSocketDiagnosticContext } from '../oauth/responses-websocket.js';
 import { openCodeGoSessionHeaders } from '../data/opencode-go-models.js';
 import { listenTcpServer, tcpListenerUrlHost } from '../listener-ready.js';
+import {
+  CHATGPT_SIWC_OPENAI_GATEWAY_REFUSAL,
+  chatGptSiwcClientRefusal,
+  isChatGptSiwcRoute,
+} from '../chatgpt-terms.js';
 
 export interface ServerOptions {
   host: string;
@@ -81,6 +88,11 @@ export interface ServerOptions {
    * auto-compaction/context-window echo invariant).
    */
   aliasNames?: ReadonlySet<string>;
+  /**
+   * The same for the OpenAI-format endpoint, whose aliases can differ: one that collides
+   * only with a Sign in with ChatGPT id is active there. Defaults to `aliasNames`.
+   */
+  openAiAliasNames?: ReadonlySet<string>;
   /** When set, append structured debug lines to this file path. */
   debugLogPath?: string;
   /** When set, append privacy-minimal inference routing records as JSONL. */
@@ -134,8 +146,10 @@ async function resolveModelApiKey(
             { rejectedAccessToken },
           );
     } catch (cause) {
+      // A token-endpoint refusal carries a bounded reason and the command that fixes it.
+      const reason = oauthRefreshFailureMessage(cause);
       throw new Error(
-        `OAuth credential is unavailable for ${model.providerId}`,
+        `OAuth credential is unavailable for ${model.providerId}${reason ? `: ${reason}` : ''}`,
         { cause },
       );
     }
@@ -240,7 +254,8 @@ async function routeRequest(req: IncomingMessage, res: ServerResponse, options: 
     }
 
     if (req.method === 'GET' && pathname === '/openai/v1/models') {
-      sendJson(res, 200, formatOpenAIModels(options.catalog.list()));
+      // Sign in with ChatGPT models are never offered on the OpenAI-format endpoint.
+      sendJson(res, 200, formatOpenAIModels(options.catalog.list().filter(model => !isChatGptSiwcRoute(model))));
       return;
     }
 
@@ -284,6 +299,7 @@ async function handleAnthropicMessages(
     plog(`model not found: ${body.model}`);
     return;
   }
+  if (refuseNonClaudeCodeSiwc(req, res, model, plog)) return;
   const requestId = randomUUID();
   const claudeSessionIdHeader = Array.isArray(req.headers['x-claude-code-session-id'])
     ? req.headers['x-claude-code-session-id'][0]
@@ -517,13 +533,17 @@ async function handleAnthropicMessages(
         const message = formatUpstreamError(err);
         const details = sdkUpstreamErrorDetails(err);
         const candidateStatus = details?.statusCode ?? upstreamHttpStatus(err, message);
+        // A plan error OpenAI documents as final: no resend here, none by the client.
+        const planErrorCode = chatGptPlanTerminalCode(err);
+        let refreshFailure: string | undefined;
         const replacement = await resolveOAuthRetryReplacement(
-          openAiOAuth,
+          openAiOAuth && planErrorCode === undefined,
           candidateStatus,
           sdkAttempt,
           res.headersSent,
           apiKey,
           rejectedAccessToken => resolveModelApiKey(model, options.apiKey, rejectedAccessToken),
+          error => { refreshFailure = oauthRefreshFailureMessage(error); },
         );
         if (replacement) {
           apiKey = replacement;
@@ -534,12 +554,16 @@ async function handleAnthropicMessages(
         const { statusCode: status, retryAfterSeconds } = auditSdkError(options, body.model, model, err, message);
         const contextLengthExceeded = status === 400
           && isContextLengthExceededError(err, message);
-        const clientMessage = contextLengthExceeded
-          ? anthropicPromptTooLongMessage(
-              body,
-              resolveContextWindow(upstreamModelId(model), model.contextWindow),
-            )
-          : message;
+        const clientMessage = planErrorCode !== undefined
+          ? withChatGptPlanErrorHint(message)
+          : refreshFailure
+            ? `${message} — OAuth credential is unavailable: ${refreshFailure}`
+            : contextLengthExceeded
+              ? anthropicPromptTooLongMessage(
+                  body,
+                  resolveContextWindow(upstreamModelId(model), model.contextWindow),
+                )
+              : message;
         plog(`sdk error npm=${model.npm} upstream=${upstreamModelId(model)}: ${message}`);
         if (!res.headersSent) {
           if (contextLengthExceeded) {
@@ -549,7 +573,8 @@ async function handleAnthropicMessages(
               request_id: requestId,
             });
           } else {
-            if (retryAfterSeconds !== undefined) res.setHeader('retry-after', String(retryAfterSeconds));
+            if (planErrorCode !== undefined) res.setHeader('x-should-retry', 'false');
+            else if (retryAfterSeconds !== undefined) res.setHeader('retry-after', String(retryAfterSeconds));
             sendJson(res, status === 500 ? 502 : status, { error: { message: clientMessage } });
           }
         } else {
@@ -602,6 +627,7 @@ async function handleAnthropicCountTokens(
     plog(`model not found: ${body.model}`);
     return;
   }
+  if (refuseNonClaudeCodeSiwc(req, res, model, plog)) return;
 
   // Keep the sibling messages route's format contract: a catalog entry this
   // server cannot serve must not be answered with a token count either.
@@ -682,8 +708,26 @@ async function handleOpenAIChatCompletions(
     return;
   }
 
-  const model = lookupModel(res, options.catalog, body.model);
+  // Resolved against the catalog without Sign in with ChatGPT models, so an id serves the
+  // model /openai/v1/models advertises for it. An id that only a Sign in with ChatGPT model
+  // answers to (raw, canonical, masked or alias) is refused, before any credential is read
+  // or upstream contacted.
+  const openAiCatalog = options.catalog.openAi ?? options.catalog;
+  const fullMatch = typeof body.model === 'string' && !openAiCatalog.get(body.model)
+    ? options.catalog.get(body.model)
+    : undefined;
+  if (isChatGptSiwcRoute(fullMatch)) {
+    plog(`chatgpt model refused on the OpenAI-format endpoint: ${body.model}`);
+    sendJson(res, 403, { error: { message: CHATGPT_SIWC_OPENAI_GATEWAY_REFUSAL, type: 'permission_error' } });
+    return;
+  }
+  const model = lookupModel(res, openAiCatalog, body.model);
   if (!model) return;
+  // Reached when the catalog has no OpenAI-side view (one built by createModelCatalog).
+  if (isChatGptSiwcRoute(model)) {
+    sendJson(res, 403, { error: { message: CHATGPT_SIWC_OPENAI_GATEWAY_REFUSAL, type: 'permission_error' } });
+    return;
+  }
 
   // An OpenAI-format body carries no Claude metadata block, so the session id can
   // only come from the header Claude Code sends. Absent one, openCodeGoSessionHeaders
@@ -784,7 +828,12 @@ async function handleOpenAIChatCompletions(
   const params = translateOpenAiRequest(body as unknown as OpenAiRequest, { openAiOAuth });
   if (goSessionHeaders) params.headers = { ...params.headers, ...goSessionHeaders };
   const clientWantsStream = Boolean(body.stream);
-  const responseModelId = getResponseModelId(body.model, model, options);
+  const responseModelId = getResponseModelId(
+    body.model,
+    model,
+    options,
+    options.openAiAliasNames ?? options.aliasNames,
+  );
 
   plog(() => `sdk-openai npm=${npm} upstream=${upstreamModelId(model)} responseModel=${responseModelId} stream=${clientWantsStream}`);
 
@@ -830,6 +879,7 @@ async function handleOpenAIChatCompletions(
       const message = formatUpstreamError(err);
       const details = sdkUpstreamErrorDetails(err);
       const candidateStatus = details?.statusCode ?? upstreamHttpStatus(err, message);
+      let refreshFailure: string | undefined;
       const replacement = await resolveOAuthRetryReplacement(
         openAiOAuth,
         candidateStatus,
@@ -837,6 +887,7 @@ async function handleOpenAIChatCompletions(
         res.headersSent,
         apiKey,
         rejectedAccessToken => resolveModelApiKey(model, options.apiKey, rejectedAccessToken),
+        error => { refreshFailure = oauthRefreshFailureMessage(error); },
       );
       if (replacement) {
         apiKey = replacement;
@@ -848,7 +899,9 @@ async function handleOpenAIChatCompletions(
       plog(`sdk error npm=${model.npm} upstream=${upstreamModelId(model)}: ${message}`);
       if (!res.headersSent) {
         if (retryAfterSeconds !== undefined) res.setHeader('retry-after', String(retryAfterSeconds));
-        sendJson(res, status === 500 ? 502 : status, { error: { message } });
+        sendJson(res, status === 500 ? 502 : status, {
+          error: { message: refreshFailure ? `${message} — OAuth credential is unavailable: ${refreshFailure}` : message },
+        });
       } else {
         res.write(`data: ${JSON.stringify({ error: { message, type: 'upstream_error', code: status } })}\n\n`);
         res.end();
@@ -856,6 +909,20 @@ async function handleOpenAIChatCompletions(
       break;
     }
   }
+}
+
+/** Anthropic-format half of the Claude-Code-only boundary; true when it answered. */
+function refuseNonClaudeCodeSiwc(
+  req: IncomingMessage,
+  res: ServerResponse,
+  model: ServerModelInfo,
+  plog: PLog,
+): boolean {
+  const refusal = chatGptSiwcClientRefusal(model, req.headers['user-agent']);
+  if (!refusal) return false;
+  plog(`chatgpt model refused: ${model.id} client is not Claude Code`);
+  sendJson(res, 403, { type: 'error', error: { type: 'permission_error', message: refusal } });
+  return true;
 }
 
 function lookupModel(res: ServerResponse, catalog: ModelCatalog, modelId: unknown): ServerModelInfo | null {
@@ -904,6 +971,7 @@ async function getOrInitLanguageModel(
       providerId: model.providerId ?? model.sourceBackend,
       authType: model.authType,
       oauthAccountId: model.oauthAccountId,
+      chatGptBackend: model.chatGptBackend,
       headers: model.headers,
       useResponsesLite: model.useResponsesLite,
       preferWebSockets: model.preferWebSockets,
@@ -919,11 +987,16 @@ async function getOrInitLanguageModel(
   return cached.languageModel;
 }
 
-function getResponseModelId(bodyModel: unknown, model: ServerModelInfo, options: ServerOptions): string {
+function getResponseModelId(
+  bodyModel: unknown,
+  model: ServerModelInfo,
+  options: ServerOptions,
+  aliasNames: ReadonlySet<string> | undefined = options.aliasNames,
+): string {
   // Echo invariant: a saved short alias is echoed back verbatim even when masking
   // is on, so the id a client sees back is the id it sent. The window lookup itself
   // does not read the response body — see `.claude/docs/claude-code-internals.md`.
-  if (typeof bodyModel === 'string' && options.aliasNames?.has(bodyModel)) return bodyModel;
+  if (typeof bodyModel === 'string' && aliasNames?.has(bodyModel)) return bodyModel;
   return options.gateway?.maskGatewayIds
     ? gatewayDisplayName(model, options.gateway)
     : (typeof bodyModel === 'string' ? bodyModel : model.id);

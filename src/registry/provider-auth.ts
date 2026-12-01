@@ -1,4 +1,5 @@
-// provider-auth.ts — clodex providers auth (native OpenAI device-code flow)
+// provider-auth.ts — clodex providers auth: Sign in with ChatGPT (`chatgpt`, browser) and the
+// deprecated Codex-client sign-in (`openai`, device code or browser)
 
 import { printOAuthBrowserPanel, printOAuthStepsPanel } from '../ui.js';
 import pc from 'picocolors';
@@ -7,12 +8,20 @@ import open from 'open';
 import {
   probeProviderCredentialStore,
   provisionProviderCredential,
+  readStoredProviderOAuthCredential,
   resolveProviderCredentialWithSource,
   saveProviderCredential,
 } from '../env.js';
 import { OAUTH_ACCOUNT_ENV } from '../oauth-account-selection.js';
 import { credentialInstanceAuthRef } from '../credential-helper.js';
 import { runOpenAiBrowserFlow, runOpenAiDeviceCodeFlow } from '../oauth/openai.js';
+import {
+  revokeSiwcRefreshToken,
+  runSiwcBrowserFlow,
+  SIWC_CLIENT_ID_KEY,
+  siwcClientIdFromCredential,
+  siwcRemoteSignInHint,
+} from '../oauth/chatgpt-siwc.js';
 import {
   supportsNativeOAuth,
   tokensToStoredCredential,
@@ -36,6 +45,9 @@ import {
 } from './lock.js';
 import { refreshProviderModelsWithCredential } from './refresh-models.js';
 import { OAUTH_ACCOUNT_NAME_RE, type RegistryProvider } from './types.js';
+import { CHATGPT_SIWC_PROVIDER_ID, providerAuthCommand } from './provider-kind.js';
+
+export { providerAuthCommand } from './provider-kind.js';
 import {
   getOAuthAccountSlot,
   providerDefaultAuthRef,
@@ -48,6 +60,12 @@ export type ProviderAuthMethod = 'native' | 'browser';
 
 export interface ProviderAuthOptions {
   method?: ProviderAuthMethod;
+  /**
+   * Sign in with ChatGPT only: register the slot anew instead of re-authorizing the app
+   * registration its current sign-in holds — the repair when re-authorizing keeps failing,
+   * for example because the sign-in is for another ChatGPT account.
+   */
+  newRegistration?: boolean;
   /** Named account slot; stores a disjoint credential without touching the default. */
   account?: string;
 }
@@ -74,7 +92,14 @@ const OPENAI_DISPLAY = 'OpenAI ChatGPT Plus/Pro';
 const PROVIDER_DISPLAY: Record<NativeOAuthProviderId, string> = {
   openai: OPENAI_DISPLAY,
   'openai-oauth': OPENAI_DISPLAY,
+  chatgpt: 'ChatGPT',
 };
+
+
+/** One line steering Codex sign-in users to the supported flow. */
+export const CODEX_SIGN_IN_DEPRECATION_NOTE =
+  'The Codex sign-in (clodex providers auth openai) is deprecated. '
+  + 'Use Sign in with ChatGPT instead: clodex providers auth chatgpt';
 
 function openBrowser(url: string): void {
   open(url).catch(() => {});
@@ -100,6 +125,92 @@ async function runNativeDeviceCode(providerId: NativeOAuthProviderId): Promise<S
   } catch (err) {
     spinner.stop('');
     throw err;
+  }
+}
+
+/**
+ * Sign in with ChatGPT. A slot that already holds a sign-in re-authorizes the client its
+ * sign-in registered (so ChatGPT shows one connection per slot, not one per sign-in);
+ * an empty slot registers a new one.
+ */
+async function runChatGptSiwcSignIn(
+  savedClientId: string | undefined,
+  account: string | undefined,
+  heldClientId?: string,
+): Promise<StoredOAuthCredential> {
+  const label = PROVIDER_DISPLAY.chatgpt;
+  // The user approves clodex — the app asking — not ChatGPT.
+  printOAuthBrowserPanel(`${label} — Sign in with ChatGPT`, label, 'Approve clodex in ChatGPT');
+
+  const spinner = p.spinner();
+  spinner.start('Opening your browser...');
+
+  try {
+    const { tokens, clientId } = await runSiwcBrowserFlow(({ url }) => {
+      spinner.stop('');
+      p.log.info(`If the browser did not open, visit: ${pc.cyan(url)}`);
+      p.log.info(pc.dim(siwcRemoteSignInHint(callbackPortOf(url))));
+      openBrowser(url);
+      spinner.start('Waiting for sign-in in your browser...');
+    }, { savedClientId, account, ...(heldClientId ? { heldClientId } : {}) });
+    spinner.stop(pc.green('Signed in with ChatGPT'));
+    // No accountId: these tokens carry no ChatGPT account id and send no account header.
+    return tokensToStoredCredential(tokens, undefined, undefined, { [SIWC_CLIENT_ID_KEY]: clientId });
+  } catch (err) {
+    spinner.stop('');
+    throw err;
+  }
+}
+
+/** The loopback port an authorize URL's redirect_uri names (1455 unless it was busy). */
+function callbackPortOf(authorizeUrl: string): string | undefined {
+  try {
+    const redirect = new URL(authorizeUrl).searchParams.get('redirect_uri');
+    return redirect ? new URL(redirect).port || undefined : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The sign-in a slot holds now, as what revoking it needs, if it holds a usable one. */
+async function currentSiwcSignIn(
+  authRef: string | undefined,
+): Promise<{ refreshToken: string; clientId: string } | undefined> {
+  if (!authRef) return undefined;
+  try {
+    const stored = await readStoredProviderOAuthCredential(authRef);
+    const clientId = stored ? siwcClientIdFromCredential(stored) : undefined;
+    return stored?.refresh && clientId ? { refreshToken: stored.refresh, clientId } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * After `--new-registration` saved its sign-in: the sign-in that save displaced (captured
+ * under the same lock) is still a live grant at OpenAI, so sign it out (best effort) and say
+ * where its entry stays listed.
+ * Only when the registration really changed — revoking a token of the client just signed
+ * in may end that client's whole grant (see crud.ts).
+ */
+async function retireReplacedSiwcRegistration(
+  replaced: { refreshToken: string; clientId: string } | undefined,
+  cred: StoredOAuthCredential,
+): Promise<void> {
+  if (!replaced || replaced.clientId === siwcClientIdFromCredential(cred)) return;
+  await revokeSiwcRefreshToken(replaced.refreshToken, replaced.clientId).catch(() => false);
+  p.log.info('The earlier clodex entry stays listed in ChatGPT\'s settings; you can disable it there.');
+}
+
+/** The issued client id of the sign-in a slot holds now, if it holds a usable one. */
+async function savedSiwcClientId(authRef: string | undefined): Promise<string | undefined> {
+  if (!authRef) return undefined;
+  try {
+    const stored = await readStoredProviderOAuthCredential(authRef);
+    return stored ? siwcClientIdFromCredential(stored) : undefined;
+  } catch {
+    // Unreadable: register anew rather than fail the sign-in that would repair it.
+    return undefined;
   }
 }
 
@@ -136,7 +247,7 @@ async function upsertOAuthAccountSlot(
     const entry = registry.providers.find(pr => pr.id === registryId);
     if (!entry) {
       throw new Error(
-        `Provider "${registryId}" is not configured yet — run the default sign-in first: clodex providers auth openai`,
+        `Provider "${registryId}" is not configured yet — run the default sign-in first: ${providerAuthCommand(registryId)}`,
       );
     }
     const previousAuthRef = getOAuthAccountSlot(entry, account)?.authRef;
@@ -192,6 +303,7 @@ export async function saveNativeOAuthCredential(
  */
 function oauthDisplayName(registryId: string, fallbackName: string): string {
   if (registryId === 'openai-oauth') return 'OpenAI (ChatGPT)';
+  if (registryId === CHATGPT_SIWC_PROVIDER_ID) return 'ChatGPT';
   return fallbackName;
 }
 
@@ -291,11 +403,22 @@ async function persistNativeOAuthCredential(
   providerId: string,
   cred: StoredOAuthCredential,
   accountName?: string,
-): Promise<{ registryProvider: RegistryProvider; credentialCleanupPending: boolean }> {
+  /**
+   * `--new-registration`: also return the Sign in with ChatGPT sign-in this save displaces,
+   * read under the same locks that publish the new one — so two overlapping runs on one
+   * slot each see the sign-in the other just saved, not the one both started from.
+   */
+  captureDisplacedSiwc = false,
+): Promise<{
+  registryProvider: RegistryProvider;
+  credentialCleanupPending: boolean;
+  displacedSiwcSignIn?: { refreshToken: string; clientId: string };
+}> {
   const registryId = toOAuthRegistryId(providerId);
   const account = accountName
     ? `oauth:provider:${registryId}:account:${accountName}`
     : `oauth:provider:${registryId}`;
+  let displacedSiwcSignIn: { refreshToken: string; clientId: string } | undefined;
   const registryProvider = await withProviderMutationLock(registryId, async () => {
     const existingAuthRef = await withRegistryWriteLock(
       () => {
@@ -307,13 +430,13 @@ async function persistNativeOAuthCredential(
         }
         if (accountName && !existing) {
           throw new Error(
-            `Provider "${registryId}" is not configured yet — run the default sign-in first: clodex providers auth openai`,
+            `Provider "${registryId}" is not configured yet — run the default sign-in first: ${providerAuthCommand(registryId)}`,
           );
         }
         if (accountName && existing?.authType !== 'oauth') {
           throw new Error(
             `Provider "${registryId}" does not currently have a default OAuth sign-in — `
-            + 'run clodex providers auth openai without --account first.',
+            + `run ${providerAuthCommand(registryId)} without --account first.`,
           );
         }
         return accountName
@@ -323,6 +446,7 @@ async function persistNativeOAuthCredential(
     );
     const authRef = credentialInstanceAuthRef(account);
     return withCredentialMutationLock(authRef, async () => {
+      if (captureDisplacedSiwc) displacedSiwcSignIn = await currentSiwcSignIn(existingAuthRef);
       await journalCredentialWrite(authRef);
       let diagMsg = '';
       const saved =
@@ -357,6 +481,7 @@ async function persistNativeOAuthCredential(
   return {
     registryProvider,
     credentialCleanupPending,
+    ...(displacedSiwcSignIn ? { displacedSiwcSignIn } : {}),
   };
 }
 
@@ -368,7 +493,14 @@ export async function authenticateProvider(
   const accountName = options.account === undefined ? undefined : validateOAuthAccountName(options.account);
 
   if (!supportsNativeOAuth(providerId)) {
-    throw new Error('OAuth sign-in is only available for openai (ChatGPT Plus/Pro).');
+    throw new Error('OAuth sign-in is available for chatgpt (Sign in with ChatGPT) and the deprecated openai Codex sign-in.');
+  }
+  const siwc = registryId === CHATGPT_SIWC_PROVIDER_ID;
+  if (siwc && options.method === 'native') {
+    throw new Error(`Sign in with ChatGPT has no device-code flow — it signs in through your browser. ${siwcRemoteSignInHint()}`);
+  }
+  if (options.newRegistration && !siwc) {
+    throw new Error('--new-registration applies only to clodex providers auth chatgpt.');
   }
 
   if (accountName) {
@@ -379,16 +511,17 @@ export async function authenticateProvider(
     const existing = loadRegistryStrict().providers.find(provider => provider.id === registryId);
     if (!existing) {
       throw new Error(
-        `Provider "${registryId}" is not configured yet — run the default sign-in first: clodex providers auth openai`,
+        `Provider "${registryId}" is not configured yet — run the default sign-in first: ${providerAuthCommand(registryId)}`,
       );
     }
     if (existing.authType !== 'oauth') {
       throw new Error(
         `Provider "${registryId}" does not currently have a default OAuth sign-in — `
-        + 'run clodex providers auth openai without --account first.',
+        + `run ${providerAuthCommand(registryId)} without --account first.`,
       );
     }
   }
+  if (!siwc) p.log.info(CODEX_SIGN_IN_DEPRECATION_NOTE);
 
   let storeDiagMsg = '';
   const storeReady = await probeProviderCredentialStore(oauthAuthRef(registryId), msg => {
@@ -401,10 +534,35 @@ export async function authenticateProvider(
     );
   }
 
-  const cred = options.method === 'browser'
-    ? await runNativeBrowserSignIn(providerId)
-    : await runNativeDeviceCode(providerId);
-  const persisted = await persistNativeOAuthCredential(providerId, cred, accountName);
+  let cred: StoredOAuthCredential;
+  if (siwc) {
+    // Re-authorize the slot's own registration when it has one; the slot is read
+    // here, before the ceremony, and the locked save below stays authoritative.
+    const current = loadRegistryStrict().providers.find(provider => provider.id === registryId);
+    const slotAuthRef = current?.authType === 'oauth'
+      ? accountName
+        ? getOAuthAccountSlot(current, accountName)?.authRef
+        : providerDefaultAuthRef(current)
+      : undefined;
+    const slotClientId = await savedSiwcClientId(slotAuthRef);
+    cred = await runChatGptSiwcSignIn(
+      options.newRegistration ? undefined : slotClientId,
+      accountName,
+      options.newRegistration ? slotClientId : undefined,
+    );
+  } else {
+    cred = options.method === 'browser'
+      ? await runNativeBrowserSignIn(providerId)
+      : await runNativeDeviceCode(providerId);
+  }
+  const persisted = await persistNativeOAuthCredential(
+    providerId,
+    cred,
+    accountName,
+    siwc && options.newRegistration === true,
+  );
+  // After the save, never before: a revoked token is dead at once.
+  await retireReplacedSiwcRegistration(persisted.displacedSiwcSignIn, cred);
 
   const refreshSpinner = p.spinner();
   refreshSpinner.start('Refreshing model list...');
@@ -454,20 +612,44 @@ export function providerAuthHelpText(): string {
   return `${pc.bold('clodex providers auth')} — sign in with OAuth
 
 ${pc.bold('Usage:')}
-  clodex providers auth openai
-  clodex providers auth openai --browser
-  clodex providers auth openai --account work
+  clodex providers auth chatgpt
+  clodex providers auth chatgpt --account work
+  clodex providers auth chatgpt [--account work] --new-registration
+  clodex providers auth openai            (deprecated)
+  clodex providers auth openai --browser  (deprecated)
 
-${pc.bold('Device code (works on SSH/VPS):')}
-  openai   ChatGPT Plus/Pro (device code at auth.openai.com/codex/device)
+${pc.bold('Sign in with ChatGPT (recommended):')}
+  chatgpt   Uses your ChatGPT plan through OpenAI's Sign in with ChatGPT. Signs
+            in through a browser on THIS machine (--browser is accepted and
+            changes nothing); there is no device code, because ChatGPT redirects
+            back to 127.0.0.1. Over SSH, forward the callback port first —
+            ssh -L 1455:127.0.0.1:1455 <host> — then open the printed URL in
+            your local browser (if 1455 was busy, forward the port shown in the
+            URL's redirect_uri). OpenAI's terms let clodex offer these models to
+            Claude Code only. You can disable clodex any time in ChatGPT's
+            settings. While it is disabled, model requests are refused with a
+            usage-limit message; signing in and token refresh still work.
 
-${pc.bold('Browser sign-in:')}
-  --browser   sign in through your browser instead of a device code — use this
-              when your workspace admin has disabled device code authorization.
-              Needs a local browser, so it does not work over plain SSH.
+  Signing in again reuses the same app registration. If that keeps failing,
+  for example because the sign-in is for a different ChatGPT account:
+  --new-registration   register the slot anew. clodex may then appear twice in
+                       ChatGPT's settings; the earlier entry can be disabled
+                       there.
+
+${pc.bold('Codex sign-in (deprecated):')}
+  openai    ChatGPT Plus/Pro through the Codex client's sign-in. Still works;
+            switch to chatgpt. Device code by default (works on SSH/VPS);
+            --browser signs in through your browser instead — use it when your
+            workspace admin has disabled device code authorization.
 
 ${pc.bold('Named accounts:')}
   --account <name>   store an additional ChatGPT account under a named slot
                      (the default sign-in is untouched). Select one at launch:
-                     CLODEX_OAUTH_ACCOUNT=work clodex claude`;
+                     CLODEX_OAUTH_ACCOUNT=work clodex claude
+                     The variable covers both ChatGPT sign-ins. If one has the
+                     account, the other is left out of the launch if it has
+                     named accounts but not this one (with a warning). If
+                     neither has it, a sign-in with named accounts fails the
+                     launch. A sign-in with no named accounts ignores the
+                     variable and uses its default sign-in.`;
 }

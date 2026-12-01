@@ -1,5 +1,6 @@
 /**
- * OpenAI Daybreak cybersecurity access programs on ChatGPT/Codex OAuth routes:
+ * OpenAI Daybreak cybersecurity access programs on ChatGPT-plan OAuth routes (the
+ * Codex sign-in and Sign in with ChatGPT alike):
  * https://developers.openai.com/api/docs/guides/daybreak
  *
  * The Codex model catalog advertises, per model and per account, which programs
@@ -77,7 +78,7 @@ export function resolveAliasDaybreak(
 ): AliasDaybreak {
   if (alias.daybreak !== true) return { kind: 'off' };
   if (!isOpenAiOAuthRoute(target)) {
-    return { kind: 'unavailable', reason: 'Daybreak needs a ChatGPT/Codex sign-in (openai-oauth)' };
+    return { kind: 'unavailable', reason: 'Daybreak needs a ChatGPT sign-in (chatgpt or openai-oauth)' };
   }
   if (target.cyberAccessPrograms === undefined) {
     return {

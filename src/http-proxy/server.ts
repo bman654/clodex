@@ -905,6 +905,11 @@ function forwardToAdapter(
         'Content-Type': 'application/json',
         'Content-Length': String(rawBody.length),
         'x-api-key': adapter.token,
+        // The adapter serves Sign in with ChatGPT routes to Claude Code only, and the
+        // client's User-Agent is how it tells (chatgpt-terms.ts).
+        ...(typeof req.headers['user-agent'] === 'string'
+          ? { 'user-agent': req.headers['user-agent'] }
+          : {}),
         ...(typeof req.headers['x-claude-code-session-id'] === 'string'
           ? { 'x-claude-code-session-id': req.headers['x-claude-code-session-id'] }
           : {}),

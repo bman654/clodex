@@ -1002,6 +1002,6 @@ describe('authenticateProvider', () => {
   });
 
   it('rejects non-OpenAI providers', async () => {
-    await expect(authenticateProvider('xai')).rejects.toThrow('only available for openai');
+    await expect(authenticateProvider('xai')).rejects.toThrow('available for chatgpt (Sign in with ChatGPT)');
   });
 });

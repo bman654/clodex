@@ -17,11 +17,30 @@ import { getTemplateById } from './provider-templates.js';
 import type { LocalProvider } from './types.js';
 import type { ServerModelInfo } from './server/models.js';
 
+/** Account-selection warnings already printed by this process. */
+const printedSelectionWarnings = new Set<string>();
+
+/**
+ * Whether this process already printed `message` as an account-selection warning, so a
+ * caller that would repeat it as an error can point back to it instead.
+ */
+export function selectionWarningAlreadyPrinted(message: string): boolean {
+  return printedSelectionWarnings.has(message);
+}
+
 export async function fetchProviderCatalog(
   opts?: { agent?: CompatibilityAgent },
 ): Promise<LoadedRegistryProviders> {
   const warn = (message: string) => console.warn(message);
-  return loadRegistryProviders(warn, { ...opts, warn });
+  // One launch can load the catalog more than once (`clodex server` reads it for the
+  // upstream key and again for the models); an account-selection warning describes the
+  // process's environment, so it is printed once.
+  const warnOnce = (message: string) => {
+    if (printedSelectionWarnings.has(message)) return;
+    printedSelectionWarnings.add(message);
+    warn(message);
+  };
+  return loadRegistryProviders(warn, { ...opts, warn: warnOnce });
 }
 
 export function providersForPicker(providers: LocalProvider[]): LocalProvider[] {
@@ -111,8 +130,12 @@ export type AccountSelection =
   | { kind: 'default'; latentOrphan?: string; inactiveReason?: AccountSelectionInactiveReason; credentialOverride?: ProviderCredentialOverrideState }
   /** Launches on this named slot. */
   | { kind: 'slot'; name: string; fromEnvironment: boolean; latentOrphan?: string; inactiveReason?: AccountSelectionInactiveReason; credentialOverride?: ProviderCredentialOverrideState }
-  /** Cannot be honoured: this selector names no such slot. */
-  | { kind: 'broken'; name: string; fromEnvironment: boolean; latentOrphan?: string; inactiveReason?: AccountSelectionInactiveReason; credentialOverride?: ProviderCredentialOverrideState };
+  /**
+   * Cannot be honoured: this selector names no such slot. `leftOut` — the selector comes
+   * from the environment and another provider has the slot, so a launch leaves THIS
+   * provider out (its models unavailable) instead of failing (`applySelectedOAuthAccounts`).
+   */
+  | { kind: 'broken'; name: string; fromEnvironment: boolean; leftOut?: true; latentOrphan?: string; inactiveReason?: AccountSelectionInactiveReason; credentialOverride?: ProviderCredentialOverrideState };
 
 export type ActiveAccount =
   | AccountSelection
@@ -157,6 +180,8 @@ export function resolveActiveAccount(
     'id' | 'authRef' | 'authAccounts' | 'activeAuthAccount' | 'authType' | 'enabled'
   >,
   env: NodeJS.ProcessEnv = process.env,
+  /** The registry's providers, to tell a left-out provider from a failed launch. */
+  peers: ReadonlyArray<Pick<import('./registry/types.js').RegistryProvider, 'id' | 'authAccounts' | 'authType' | 'enabled'>> = [],
 ): ActiveAccount {
   const slots = provider.authAccounts ?? {};
   const has = (name: string) => Object.prototype.hasOwnProperty.call(slots, name);
@@ -184,10 +209,17 @@ export function resolveActiveAccount(
       // table it is ignored, exactly as applySelectedOAuthAccount ignores it;
       // a stored selector remains independently authoritative and may fail.
       if (Object.keys(slots).length > 0) {
+        const leftOut = peers.some(peer => (
+          peer.id !== provider.id
+          && peer.enabled
+          && peer.authType === 'oauth'
+          && Object.prototype.hasOwnProperty.call(peer.authAccounts ?? {}, environmentSelection)
+        ));
         return {
           kind: 'broken',
           name: environmentSelection,
           fromEnvironment: true,
+          ...(leftOut ? { leftOut: true as const } : {}),
           ...latentOrphan,
         };
       }
@@ -249,7 +281,7 @@ export async function resolveProvidersForDisplay(): Promise<ProviderDisplayEntry
     // here too; showing the stored one while a variable overrides it would
     // misreport the live identity in exactly the persistent shell this feature
     // is meant to make visible.
-    const effective = resolveActiveAccount(provider);
+    const effective = resolveActiveAccount(provider, process.env, reg.providers);
     const selection = effective.kind === 'credential-override'
       ? effective.selection
       : effective;
@@ -270,7 +302,8 @@ export async function resolveProvidersForDisplay(): Promise<ProviderDisplayEntry
       ? selection.name
       : undefined;
     const accountOverrideApplies = selection.kind !== 'default' && selection.fromEnvironment;
-    // A broken selection is the reason every launch for this provider fails,
+    // A broken selection is the reason every launch for this provider fails (or, when
+    // another provider has that account, why this one is left out of the launch),
     // so it is the LAST thing the listing should hide — and it is read from the
     // shared resolver rather than re-derived here, which is how the detail hint
     // drifted out of step in the first place.
@@ -319,11 +352,12 @@ export async function resolveProvidersForDisplay(): Promise<ProviderDisplayEntry
           : selection.inactiveReason === 'non-oauth'
             ? `${PROVIDER_DEFAULT_ACCOUNT_LABEL} (OAuth selection inactive; provider is not OAuth)`
             : `${PROVIDER_DEFAULT_ACCOUNT_LABEL} (active)`;
+    const leftOut = selection.kind === 'broken' && selection.leftOut === true;
     const brokenConsequence = selection.inactiveReason === 'disabled'
-      ? 'will fail if this provider is enabled'
+      ? leftOut ? 'would be left out of launches if enabled' : 'will fail if this provider is enabled'
       : selection.inactiveReason === 'non-oauth'
         ? 'ignored because this provider is not OAuth'
-        : 'every launch fails';
+        : leftOut ? 'left out of launches; its models are unavailable' : 'every launch fails';
     const accountList = [
       defaultLabel,
       ...accountNames.map(label),
@@ -397,6 +431,7 @@ export function localProvidersToServerModels(localProviders: LocalProvider[]): S
       authRef: provider.authRef,
       authType: provider.authType,
       oauthAccountId: provider.oauthAccountId,
+      chatGptBackend: provider.chatGptBackend,
       contextWindow: model.contextWindow,
       pricingBoundary: model.pricingBoundary,
       supportedParameters: model.supportedParameters,

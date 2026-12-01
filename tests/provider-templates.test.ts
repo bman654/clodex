@@ -27,9 +27,20 @@ describe('provider templates', () => {
     expect(getTemplateById('groq')).toBeUndefined();
   });
 
-  it('lists only the OpenAI OAuth template for discovery surfaces', () => {
-    expect(listVisibleOAuthTemplates().map(t => t.id)).toEqual(['openai-oauth']);
-    expect(listVisibleOAuthTemplates(['openai-oauth']).map(t => t.id)).not.toContain('openai-oauth');
+  it('lists the two ChatGPT sign-in templates for discovery surfaces, each hidden only by itself', () => {
+    expect(listVisibleOAuthTemplates().map(t => t.id)).toEqual(['chatgpt', 'openai-oauth']);
+    expect(listVisibleOAuthTemplates(['openai-oauth']).map(t => t.id)).toEqual(['chatgpt']);
+    expect(listVisibleOAuthTemplates(['chatgpt']).map(t => t.id)).toEqual(['openai-oauth']);
+  });
+
+  it('keeps Sign in with ChatGPT on its own template, off the API-key add list', () => {
+    const template = getTemplateById('chatgpt');
+    expect(template).toMatchObject({
+      authType: 'oauth',
+      npm: '@ai-sdk/openai',
+      defaultBaseUrl: 'https://api.openai.com/v1',
+    });
+    expect(listAddableTemplates().map(t => t.id)).not.toContain('chatgpt');
   });
 
   it('excludes already-configured providers from addable list', () => {

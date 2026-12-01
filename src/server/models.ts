@@ -8,6 +8,8 @@ import type { FreeStatus } from '../free-models.js';
 import type { ModelAlias } from '../types.js';
 import type { ModelRuntimeCompatibility } from '../model-runtime-compatibility.js';
 import { resolveAliasDaybreak, type AccessPrograms, type CyberAccessProgram } from '../daybreak.js';
+import type { ChatGptBackend } from '../registry/provider-kind.js';
+import { isChatGptSiwcRoute } from '../chatgpt-terms.js';
 
 export interface GatewayModelOptions {
   maskGatewayIds?: boolean;
@@ -41,6 +43,8 @@ export interface ServerModelInfo {
   authRef?: string;
   authType?: 'api' | 'oauth' | 'none';
   oauthAccountId?: string;
+  /** ChatGPT-plan backend for an OAuth model (Codex sign-in or Sign in with ChatGPT). */
+  chatGptBackend?: ChatGptBackend;
   supportedParameters?: string[];
   reasoning?: boolean;
   interleavedReasoningField?: string;
@@ -74,6 +78,13 @@ export interface ModelCatalog {
   list: () => ServerModelInfo[];
   /** Why a saved alias this catalog will not serve is refused, if it is one. */
   refusal?: (id: string) => string | undefined;
+  /**
+   * The catalog the OpenAI-format endpoint resolves ids against: the same models minus
+   * Sign in with ChatGPT ones, which that endpoint never serves. Present only when the
+   * catalog holds such a model. Without it, a bare id both sign-ins publish would resolve
+   * to whichever was added last — refused on an id `/openai/v1/models` advertises.
+   */
+  openAi?: ModelCatalog;
 }
 
 const CREATED_AT_ISO = '2025-01-01T00:00:00Z';
@@ -180,6 +191,12 @@ export function createGatewayModelCatalog(
   models: ServerModelInfo[],
   opts?: GatewayModelOptions,
   modelAliases?: ModelAlias[],
+  /**
+   * Aliases for the `openAi` view, when they differ: one that collides with a Sign in with
+   * ChatGPT model id is inactive on the Anthropic side but still valid on the OpenAI side,
+   * which never serves that model. Defaults to `modelAliases`.
+   */
+  openAiModelAliases?: ModelAlias[],
 ): ModelCatalog {
   const byId = new Map<string, ServerModelInfo>();
   for (const model of models) {
@@ -206,10 +223,14 @@ export function createGatewayModelCatalog(
     else refusals.set(alias.name, daybreak.reason);
   }
 
+  const openAiModels = models.filter(model => !isChatGptSiwcRoute(model));
   return {
     get: (id: string) => byId.get(id),
     list: () => [...models],
     refusal: (id: string) => refusals.get(id),
+    ...(openAiModels.length === models.length
+      ? {}
+      : { openAi: createGatewayModelCatalog(openAiModels, opts, openAiModelAliases ?? modelAliases) }),
   };
 }
 
@@ -245,7 +266,8 @@ export function buildDedupedModelRows(models: ServerModelInfo[], opts?: GatewayM
     const row: ModelCatalogRow = {
       name: model.name,
       anthropicId: exposedGatewayAliasId(model, opts),
-      openaiId: model.id,
+      // Not served on /openai/v1 (chatgpt-terms.ts), so no id to advertise there.
+      openaiId: isChatGptSiwcRoute(model) ? '(Claude Code only)' : model.id,
     };
     const key = `${row.name}\u0000${row.anthropicId}\u0000${row.openaiId}`;
     if (seen.has(key)) continue;

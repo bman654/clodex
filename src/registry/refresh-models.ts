@@ -37,8 +37,8 @@ import {
 import { OAUTH_ACCOUNT_ENV } from '../oauth-account-selection.js';
 import type { CachedModel, ProviderRegistry, RegistryProvider } from './types.js';
 import { applyOAuthSeedContextMetadata } from '../data/openai-oauth-models.js';
-import { refreshOpenAiOAuthModels } from './openai-oauth-catalog.js';
-import { isChatGptOAuthProvider } from './provider-kind.js';
+import { refreshChatGptSiwcModels, refreshOpenAiOAuthModels } from './openai-oauth-catalog.js';
+import { isChatGptOAuthProvider, isChatGptSiwcProvider } from './provider-kind.js';
 import { classifyFreeStatus, isFreeStatus } from '../free-models.js';
 import { isAnonymousProvider, isLegacyAnonymousCustomEndpoint } from './materialize.js';
 import { OPENCODE_GO_PROVIDER_NAME } from '../data/opencode-go-models.js';
@@ -59,9 +59,10 @@ export interface RefreshModelsResult {
 
 /**
  * OAuth model refresh:
- * - OpenAI OAuth: Fetch from chatgpt.com/backend-api/models using the OAuth access token.
- *   Falls back to static seed on network failure or unexpected response format.
- *   Note: api.openai.com/v1/models rejects OAuth tokens — never call that endpoint here.
+ * - Codex sign-in (openai-oauth): the ChatGPT Codex catalog on chatgpt.com. Falls back to
+ *   the static seed on network failure or an unexpected response. api.openai.com/v1/models
+ *   rejects Codex sign-in tokens — never call that endpoint for this provider.
+ * - Sign in with ChatGPT (chatgpt): api.openai.com/v1/models, which its tokens are minted for.
  */
 async function refreshOAuthProvider(
   provider: RegistryProvider,
@@ -73,6 +74,7 @@ async function refreshOAuthProvider(
   failureReason?: string;
   credentialRejected?: boolean;
 }> {
+  if (isChatGptSiwcProvider(provider)) return refreshChatGptSiwcModels(accessToken);
   const tpl = provider.templateId ?? provider.id;
   if (tpl === 'openai' || tpl === 'openai-oauth') {
     // `provider` is the refresh's cacheProvider: its cache belongs to the account being refreshed.
@@ -81,8 +83,13 @@ async function refreshOAuthProvider(
   throw new Error(`refreshOAuthProvider: unsupported template "${tpl}"`);
 }
 
-function warningSuffix(models: CachedModel[]): string {
-  const warning = codexClientVersionWarning(applyOAuthSeedContextMetadata(models));
+/** Codex client-version warnings apply to the Codex sign-in only; SIWC has no such gate. */
+function codexVersionWarningFor(provider: RegistryProvider, models: CachedModel[]): string | undefined {
+  return isChatGptSiwcProvider(provider) ? undefined : codexClientVersionWarning(models);
+}
+
+function warningSuffix(provider: RegistryProvider, models: CachedModel[]): string {
+  const warning = codexVersionWarningFor(provider, applyOAuthSeedContextMetadata(models));
   return warning ? ` ${warning}` : '';
 }
 
@@ -368,9 +375,9 @@ export async function refreshProviderModels(
     let baseUrl: string | undefined;
     let oauthFallbackReason: string | undefined;
 
-    if (isChatGptOAuthProvider(provider)) {
-      // OAuth tokens are not valid API keys for the developer endpoints.
-      // OpenAI: ChatGPT JWT rejected by api.openai.com; no /v1/models on ChatGPT backend.
+    if (isChatGptOAuthProvider(provider) || isChatGptSiwcProvider(provider)) {
+      // ChatGPT-plan tokens are not API keys: each sign-in lists models from its own
+      // catalog (refreshOAuthProvider), never through the API-key discovery below.
       if (!apiKey) {
         return {
           id: provider.id,
@@ -401,7 +408,7 @@ export async function refreshProviderModels(
           cacheProvider,
           `Live model discovery failed${failureDetail} — kept your existing cached model list instead of `
           + "overwriting it with clodex's built-in fallback list. Try refreshing again later."
-          + warningSuffix(cacheProvider.modelsCache!.models),
+          + warningSuffix(provider, cacheProvider.modelsCache!.models),
         );
       }
       if (oauthResult.source === 'seed') {
@@ -511,8 +518,8 @@ export async function refreshProviderModels(
       ok: true,
       modelCount: enriched.length,
       previousModelCount: hadPreviousRefresh ? previousModelCount : undefined,
-      reason: isChatGptOAuthProvider(provider)
-        ? [oauthFallbackReason, codexClientVersionWarning(models)].filter(Boolean).join(' ') || undefined
+      reason: isChatGptOAuthProvider(provider) || isChatGptSiwcProvider(provider)
+        ? [oauthFallbackReason, codexVersionWarningFor(provider, models)].filter(Boolean).join(' ') || undefined
         : undefined,
     };
   } catch (err) {

@@ -490,6 +490,21 @@ export async function runServerCommand(options: ServerCommandOptions = {}): Prom
     ...collidingAliasNames,
   ]);
   const modelAliases = normalizedAliases.aliases.filter(alias => !inactiveAliasNames.has(alias.name));
+  // The OpenAI-format endpoint resolves against a view without Sign in with ChatGPT models,
+  // so an alias that only collides with one of those ids stays valid there.
+  const openAiBaseCatalog = baseCatalog.openAi ?? baseCatalog;
+  const openAiInactiveAliasNames = new Set([
+    ...targetUnavailableAliases.map(({ alias }) => alias.name),
+    ...normalizedAliases.accepted
+      .filter(({ alias }) => openAiBaseCatalog.get(alias.name) !== undefined)
+      .map(({ alias }) => alias.name),
+  ]);
+  const openAiModelAliases = normalizedAliases.aliases.filter(alias => !openAiInactiveAliasNames.has(alias.name));
+  // Whether the OpenAI-format endpoint actually resolves the alias: it is active there and
+  // its target is a model that endpoint serves (never a Sign in with ChatGPT one).
+  const openAiModels = openAiBaseCatalog.list();
+  const resolvesOnOpenAi = (alias: { name: string; providerId: string; modelId: string }) => !openAiInactiveAliasNames.has(alias.name)
+    && gatewayAliasTarget(openAiModels, alias) !== undefined;
   const aliasWarnings = [
     ...normalizedAliases.rejections.map(rejection => (
       `${JSON.stringify(rejection.alias.name)} — ${describeModelAliasRejection(rejection.reason)}`
@@ -497,8 +512,12 @@ export async function runServerCommand(options: ServerCommandOptions = {}): Prom
     ...targetUnavailableAliases.flatMap(({ sources }) => sources.map(source => (
       `${JSON.stringify(source.name)} — target unavailable`
     ))),
-    ...collidingAliases.flatMap(({ sources }) => sources.map(source => (
-      `${JSON.stringify(source.name)} — conflicts with a catalog model id`
+    ...collidingAliases.flatMap(({ alias, sources }) => sources.map(source => (
+      // Colliding only with a Sign in with ChatGPT id: inactive on the Anthropic side alone.
+      resolvesOnOpenAi(alias)
+        ? `${JSON.stringify(source.name)} — conflicts with a catalog model id on the Anthropic endpoint `
+          + '(still active on the OpenAI endpoint)'
+        : `${JSON.stringify(source.name)} — conflicts with a catalog model id`
     ))),
     ...daybreakUnavailableAliases.flatMap(({ sources, reason }) => sources.map(source => (
       `${JSON.stringify(source.name)} — ${reason}`
@@ -519,9 +538,10 @@ export async function runServerCommand(options: ServerCommandOptions = {}): Prom
     port: options.port ?? DEFAULT_SERVER_PORT,
     apiKey,
     serverPassword,
-    catalog: createGatewayModelCatalog(models, gateway, modelAliases),
+    catalog: createGatewayModelCatalog(models, gateway, modelAliases, openAiModelAliases),
     gateway,
     aliasNames: new Set(modelAliases.map(alias => alias.name)),
+    openAiAliasNames: new Set(openAiModelAliases.map(alias => alias.name)),
     inferenceLogPath,
     webSocketDiagnosticsLogPath,
   });

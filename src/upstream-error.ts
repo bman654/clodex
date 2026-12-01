@@ -157,9 +157,33 @@ function errorCodeValue(record: Record<string, unknown>): string | undefined {
 }
 
 /**
+ * Sign in with ChatGPT's documented plan-usage error codes and the statuses OpenAI documents
+ * for them. Matched EXACTLY (whole code), not by substring. The usage-limit code,
+ * `subscription_sharing_usage_limit_exceeded`, is absent on purpose: the mirrored
+ * `usage_limit` rule below already makes it a 429.
+ */
+const SUBSCRIPTION_SHARING_STATUS: ReadonlyMap<string, number> = new Map([
+  ['subscription_sharing_user_not_eligible', 403],
+  ['subscription_sharing_route_not_supported', 403],
+  ['subscription_sharing_unsupported_capability', 400],
+  ['subscription_sharing_invalid_user', 401],
+  ['subscription_sharing_usage_unavailable', 503],
+  ['subscription_sharing_user_unavailable', 503],
+]);
+
+function subscriptionSharingStatus(discriminator: string): number | undefined {
+  for (const token of discriminator.split(/\s+/)) {
+    const status = SUBSCRIPTION_SHARING_STATUS.get(token);
+    if (status !== undefined) return status;
+    if (token.startsWith('chatpass_v2_')) return 403;
+  }
+  return undefined;
+}
+
+/**
  * Real HTTP status behind a frame.
  *
- * Deliberately mirrors `@ai-sdk/openai`'s own `getStatusCode`: substring
+ * Mirrors `@ai-sdk/openai`'s own `getStatusCode` (with one exception, below): substring
  * discriminators rather than an exact-match table, and 500 when nothing
  * matches. That keeps a mid-stream frame classified IDENTICALLY to the same
  * frame arriving pre-output (which the SDK maps itself), and it degrades
@@ -172,12 +196,23 @@ function errorCodeValue(record: Record<string, unknown>): string | undefined {
  *
  * clodex's own synthetic frames set `code` to the stringified status, so that
  * exact channel is preferred over any discriminator.
+ *
+ * The one exception to the mirror: Sign in with ChatGPT's documented
+ * `subscription_sharing_*` / `chatpass_v2_*` codes are checked first, by exact code. The
+ * SDK has no rule for them, so mirroring would land eligibility and capability refusals
+ * on the retryable 500 default (and `…_invalid_user` on 400 through /invalid/), and the
+ * client would spend its retry budget on an answer that cannot change. A frame carrying
+ * an HTTP `status`, and every HTTP error, keeps that status; a statusless frame that
+ * arrives BEFORE output is still mapped by the SDK's own rule (see the section comment
+ * above), so for that one shape the pre/post-output split remains.
  */
 export function frameStatusCode(code: string | undefined, discriminator: string): number {
   if (code !== undefined && /^\d{3}$/.test(code)) {
     const numeric = Number(code);
     if (numeric >= 400 && numeric <= 599) return numeric;
   }
+  const subscriptionStatus = subscriptionSharingStatus(discriminator);
+  if (subscriptionStatus !== undefined) return subscriptionStatus;
   // Mirrored ordering, quirks included: `invalid_api_key` matches /invalid/
   // before any auth check and so reports 400 here exactly as it does in the
   // SDK. Diverging would reintroduce the pre/post-output split this avoids,

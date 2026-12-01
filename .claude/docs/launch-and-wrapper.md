@@ -14,7 +14,10 @@ Both `clodex claude` and `clodex server` support:
 - **proxy** — selective MITM of `api.anthropic.com` (`src/http-proxy/`): Claude Code keeps its
   normal Anthropic auth; request model ids matching `clodex:{provider}:{model}`
   (`HTTP_PROXY_MODEL_PREFIX` in `src/http-proxy/routes.ts`) or saved aliases
-  (`src/model-aliases.ts`) route to OpenAI; everything else passes through untouched.
+  (`src/model-aliases.ts`) route to OpenAI; everything else passes through untouched. Routed
+  requests go to the same per-launch gateway (`startProxyCatalog`) endpoint mode uses, and the MITM
+  forwards the client's `User-Agent` with them: that gateway serves Sign in with ChatGPT (`chatgpt`)
+  models to Claude Code only (`src/chatgpt-terms.ts`; see `registry-and-server.md`).
 
 **Defaults:** `resolveBridgeMode(command, explicit, {persist})` in `src/config.ts` —
 `claudeBridgeMode`/`serverBridgeMode` prefs. An explicit `--endpoint`/`--proxy` applies to that run
