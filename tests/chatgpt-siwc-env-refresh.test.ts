@@ -74,7 +74,9 @@ describe('a refused refresh names the sign-in to repeat', () => {
     store.set(account, stale({ clientId: 'oaiapp_slot' }));
     vi.mocked(global.fetch).mockResolvedValueOnce(new Response(JSON.stringify({ error: 'invalid_grant' }), { status: 400 }));
     const error = await resolveProviderCredential('chatgpt', `helper:v1:${FRESH_HELPER}:${account}`).catch(err => err as Error);
-    expect(error.message).toMatch(new RegExp(`${hint.replace(/[-]/g, '\\$&')}$`));
+    // A suffix check, not a regex: the hint must END the message, so the default
+    // sign-in's hint is not satisfied by a message that goes on to name a slot.
+    expect(error.message.endsWith(hint), error.message).toBe(true);
     // A refresh refusal is fixed by signing in again, not by registering anew.
     expect(error.message).not.toContain('--new-registration');
   });
