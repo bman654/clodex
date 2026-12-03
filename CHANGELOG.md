@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.22.1](https://github.com/bman654/clodex/compare/v2.22.0...v2.22.1) (2026-12-03)
+
+
+### Bug Fixes
+
+* **patch:** make clodex patch work on Claude Code 2.1.335 instead of failing on all platforms ([#353](https://github.com/bman654/clodex/issues/353)) ([8fc26b1](https://github.com/bman654/clodex/commit/8fc26b142453f2b16271180a171afe43bea1213c))
+
 ## [2.22.0](https://github.com/bman654/clodex/compare/v2.21.9...v2.22.0) (2026-12-01)
 
 
