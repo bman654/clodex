@@ -295,6 +295,19 @@ its only reference in its module besides its declaration is `Bg`'s call. PATCH 7
 of `Bg`, which keeps the lookup ahead of the env override and the clamp, as it was in `rg`. A lookup
 in `T1` would land behind the clamp.
 
+**2.1.335 dropped the options object's default** (verified all eight builds; darwin-arm64 names):
+
+```js
+function jh(e,n,r){let g=sB(e,n,r?.context1mBeta??qft(e));return mVa(g,r?.longContextCredits)?Bx:g}
+function mVa(e,n=Lgt()){return n&&Nk()===void 0&&e>Bx}
+```
+
+Behaviour is unchanged: a consumer that passes no options object — most of them; the model-facts
+record still passes explicit flags — gets the beta flag from `qft(e)`, as the old default did, and
+`r?.longContextCredits` is `undefined`, so the clamp's own default reads the same latch (now after
+the inner call rather than before it). The inner resolver is still reachable only through the
+wrapper, and the adapter trio below is the same shape (`Zzn`/`jw`/`LXt`).
+
 **The clamp has a second application, on the stored window.** The model-facts record (`kl()`)
 stores `Bg(…,{longContextCredits:!1})`, unclamped, and is then read through one adapter in another
 module, which imports the clamp from `Bg`'s module under the same name:
@@ -337,7 +350,7 @@ It lives on the in-memory host: it survives `/clear` and in-process resume, the 
 key, no Claude.ai OAuth or gateway token) does not satisfy the auth precondition, so by reading the
 gate it is not set there; that was not observed on a live session.
 
-## The shared child-environment builder (verified 2.1.221, re-verified 2.1.239, 2.1.260, 2.1.290, 2.1.304 and 2.1.321)
+## The shared child-environment builder (verified 2.1.221, re-verified 2.1.239, 2.1.260, 2.1.290, 2.1.304, 2.1.321 and 2.1.335)
 
 The shared child-env builder — `pH()` in 2.1.221, with 14 call sites there and 16 in every 2.1.239
 build. The split that matters for bridge isolation:
@@ -364,7 +377,10 @@ three env sources from a helper returning
 `{proxyEnv:…getAgentProxyEnv?.()??{},settingsEnvForChildren:…,ownEnv:process.env}` and destructures
 them, spreads the destructured `ownEnv` where it used to spread `process.env`
 (`c={...n,...s}`), and picks its returned copy with a condition
-(`d=(N||a)&&x()!=="windows"?b:{...c}`). That is why PATCH 10's anchor
+(`d=(N||a)&&x()!=="windows"?b:{...c}`), and `qs(e)` (darwin-arm64) in 2.1.335, which makes a call
+before its opening `let` (`function qs(e){b();let{proxyEnv:n,…`; `b()` adds the session access
+token, read through the typed env accessor, and the session ingress token to a redaction set unless
+an early-out skips both, and writes no environment). That is why PATCH 10's anchor
 identifies the function by landmarks inside its body that survive all of that — the agent-proxy env
 it folds in (`getAgentProxyEnv`, spelled inline by every measured builder from 2.1.246 to 2.1.314,
 and the destructured `proxyEnv:` key from 2.1.321, with the
@@ -375,7 +391,13 @@ required-literal, nested-function
 and brace-balance checks — rather than by counting bindings or by naming a statement upstream is
 free to delete.
 
-**Two paths overlay the child env AFTER PATCH 10's restore, and neither is inside the builder.**
+**Two paths overlay the child env AFTER PATCH 10's restore from outside the builder.** (A third
+overlay sits inside it: from 2.1.323 the helper also returns `personsValues`, which the builder lays
+over the restored copy. It is always empty in 2.1.323 and 2.1.325; in 2.1.335 it is built from Claude
+Code's hybrid-connection registry and a second imported source (`Ie()`: `aWn()` and `Bmn()`). A
+review READ of the 2.1.335 bundle, not executed, found a key enters only when a settings source or a
+host `env.set` call spells the value currently in `process.env`, and the child then gets Claude
+Code's routed value; it found no path from clodex's launch env alone.)
 The merge is `{...<restored>,...<settingsColour>,...<agentProxy>,...<remote>}` (from 2.1.290:
 settings env for children laid over a copy of `<restored>`, then `{...<agentProxy>,...<remote>}`
 assigned over that), so the agent-proxy helper wins over the reverted values. Its active branch returns Claude Code's own proxy and is

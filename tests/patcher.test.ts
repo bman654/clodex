@@ -723,8 +723,8 @@ describe('PATCH_TRANSFORMS_VERSION', () => {
       .join('\n');
     const digest = createHash('sha256').update(source).digest('hex');
     expect({ version: PATCH_TRANSFORMS_VERSION, digest }).toEqual({
-      version: 20,
-      digest: '6419bf1d7b5833afab36a68f9d48b4eb2fd563edfd5577c02ebf2ea0a325acf4',
+      version: 21,
+      digest: 'f98ed4c39ae038bb78e60ce77a718a17400cff955388ab761d914bd2d398e3bf',
     });
   });
 });
@@ -4295,6 +4295,159 @@ describe('patch script identity naming', () => {
 
     it('refuses a bundle that carries both resolver shapes rather than guess', () => {
       expect(() => applyClodexPatches(`${source}\n${CONTEXT_RESOLVER}`, config)).toThrow(
+        'clodex patch: ambiguous anchor: PATCH 7: per-model context window',
+      );
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // PATCH 7 against the wrapper Claude Code 2.1.335 ships.
+  //
+  // 2.1.335 dropped the default on the wrapper's options object and reads it
+  // through optional chaining: the beta flag falls back to a call on the model,
+  // the credits flag to the clamp's own default parameter. The anchor required
+  // the default, matched nothing, and `clodex patch` refused all eight builds.
+  // ---------------------------------------------------------------------------
+  describe('PATCH 7 against a wrapper whose options object has no default', () => {
+    // Verbatim from the 2.1.335 darwin-arm64 bundle, as are the clamp and the adapter
+    // trio. The inner function is cut down to its env-override head and a fall-through;
+    // the other seven builds differ only in minified names.
+    const WRAPPER = 'function jh(e,n,r){let g=sB(e,n,r?.context1mBeta??qft(e));'
+      + 'return mVa(g,r?.longContextCredits)?Bx:g}';
+    const INNER = 'function sB(e,n,r){let g=Nk();if(g!==void 0)return g;return Mk(e,r)}';
+    const ADAPTER = 'function Zzn(e){return qft(e.model)?e.modelContextWindowWithoutContext1m:e.modelContextWindow}'
+      + 'function jw(e){return LXt(e)?Bx:Zzn(e)}function LXt(e){return mVa(Zzn(e))}';
+    const source = CLAUDE_FIXTURE.replace(CONTEXT_RESOLVER, `${WRAPPER}\n${INNER}\n${ADAPTER}`);
+    beforeAll(() => {
+      expect(source, 'the fixture must carry the 2.1.335 wrapper').toContain(WRAPPER);
+      expect(source).not.toContain(CONTEXT_RESOLVER);
+    });
+
+    // 2.1.335's clamp, `function mVa(e,n=Lgt()){return n&&Nk()===void 0&&e>Bx}`, with the
+    // latch set and no env override: a caller that passes no flag gets the latch.
+    const clamp = (window: number, blocked: boolean = true) => blocked && window > 200_000;
+
+    /** The patched wrapper, pulled back out of the bundle and RUN against stubbed callees. */
+    function wrapperFrom(patched: string, inner: (...a: unknown[]) => number, fallback: (m: unknown) => boolean) {
+      const declaration = patched
+        .split('\n')
+        .find(line => line.startsWith('function jh(') && line.includes('/*ccpatch:ctx*/'));
+      expect(declaration).toBeDefined();
+      const make = new Function('qft', 'sB', 'mVa', 'Bx', `${declaration}; return jh;`) as (
+        qft: (m: unknown) => boolean,
+        sB: (...a: unknown[]) => number,
+        mVa: typeof clamp,
+        Bx: number,
+      ) => (model: unknown, betas?: unknown, opts?: unknown) => unknown;
+      return make(fallback, inner, clamp, 200_000);
+    }
+
+    it('applies at the wrapper, ahead of the env override and the credits clamp', () => {
+      const patched = applyClodexPatches(source, config);
+
+      expect(patched.results).toContainEqual({ status: 'OK', name: 'PATCH 7: per-model context window' });
+      expect(patched.content).toContain('function jh(e,n,r){/*ccpatch:ctx*/');
+      expect(patched.content).toContain(INNER);
+      const calls: unknown[][] = [];
+      const fallbacks: unknown[] = [];
+      const resolve = wrapperFrom(
+        patched.content,
+        (...a) => { calls.push(a); return 400_000; },
+        m => { fallbacks.push(m); return false; },
+      );
+      // Consumers pass no options object. A baked window wins even though the clamp would cut it.
+      expect(resolve('sol', [])).toBe(272_000);
+      expect(resolve('  SOL  ', [])).toBe(272_000);
+      expect(resolve('clodex:openai:mystery', [])).toBe(128_000);
+      expect(calls).toHaveLength(0);
+      expect(fallbacks).toHaveLength(0);
+      // An unbaked model is Claude Code's business: the fallback picks the beta flag and the
+      // clamp's own default applies the latch; explicit flags reach both unchanged.
+      expect(resolve('claude-sonnet-4-6', [])).toBe(200_000);
+      expect(resolve('claude-sonnet-4-6', [], { context1mBeta: true, longContextCredits: false })).toBe(400_000);
+      expect(calls).toEqual([
+        ['claude-sonnet-4-6', [], false],
+        ['claude-sonnet-4-6', [], true],
+      ]);
+      expect(fallbacks).toEqual(['claude-sonnet-4-6']);
+    });
+
+    it('exempts a table model from the clamp applied to its stored window', () => {
+      const patched = applyClodexPatches(source, config);
+
+      expect(patched.content).toContain('function LXt(e){/*ccpatch:ctx-credits*/');
+      expect(patched.content.match(/\/\*ccpatch:ctx-credits\*\//g)).toHaveLength(1);
+      const line = patched.content.split('\n').find(l => l.includes('function LXt(e){/*ccpatch:ctx-credits*/'));
+      const { jw } = new Function('qft', 'mVa', 'Bx', `${line}; return { jw };`)(
+        () => false, clamp, 200_000,
+      ) as { jw: (facts: unknown) => number };
+      const facts = (model: string, window: number) => ({
+        model,
+        modelContextWindow: window,
+        modelContextWindowWithoutContext1m: window,
+      });
+      expect(jw(facts('sol', 272_000))).toBe(272_000);
+      expect(jw(facts('clodex:openai:mystery', 1_000_000))).toBe(1_000_000);
+      expect(jw(facts('claude-opus-4-7', 1_000_000))).toBe(200_000);
+      expect(jw(facts('claude-sonnet-4-6', 180_000))).toBe(180_000);
+    });
+
+    it('refreshes both copies of the table and keeps the build\'s parameter names', () => {
+      const renamed = source
+        .replace(WRAPPER, 'function Kh(a,i,o){let u=tB(a,i,o?.context1mBeta??Wft(a));'
+          + 'return nVa(u,o?.longContextCredits)?Cx:u}')
+        .replace('function LXt(e){return mVa(Zzn(e))}', 'function LXt(a){return nVa(Zzn(a))}');
+      const once = applyClodexPatches(renamed, config).content;
+      expect(once).toContain('function Kh(a,i,o){/*ccpatch:ctx*/');
+      expect(once).toContain('[String(a||"").trim().toLowerCase()]');
+      expect(once).toContain('function LXt(a){/*ccpatch:ctx-credits*/');
+
+      const updated = applyClodexPatches(once, {
+        ...config,
+        'clodex:openai:mystery': { context: 131_072, display: 'Mystery (OpenAI)' },
+      });
+      expect(updated.results).toContainEqual({ status: 'OK', name: 'PATCH 7: per-model context window (refresh)' });
+      expect(updated.content.match(/\/\*ccpatch:ctx\*\//g)).toHaveLength(1);
+      expect(updated.content.match(/\/\*ccpatch:ctx-credits\*\//g)).toHaveLength(1);
+      const tables = [...updated.content.matchAll(/\/\*ccpatch:ctx(?:-credits)?\*\/(?:var _ccw=\(|if\(\()(\{[^{}]*\})\)/g)]
+        .map(m => JSON.parse(m[1]!) as Record<string, number>);
+      expect(tables).toHaveLength(2);
+      for (const t of tables) expect(t['clodex:openai:mystery']).toBe(131_072);
+      expect(updated.content).toContain('[String(a||"").trim().toLowerCase()]');
+      expect(updated.content).toContain('[String(a.model||"").trim().toLowerCase()]');
+    });
+
+    // Without the default, what pins the wrapper is the body alone: all three parameters
+    // reach the inner call, the beta flag's fallback reads the model, the clamp reads the
+    // bound result and the options object, the unclamped branch returns the bound result,
+    // and the two option keys are the ones Claude Code spells. Each decoy breaks one link.
+    it.each([
+      { link: 'the model reaches the inner call', from: 'sB(e,n,', to: 'sB(n,n,' },
+      { link: 'the betas reach the inner call', from: 'sB(e,n,', to: 'sB(e,e,' },
+      { link: 'the options object feeds the inner call', from: 'r?.context1mBeta', to: 'q?.context1mBeta' },
+      { link: 'the beta fallback reads the model', from: '??qft(e)', to: '??qft(n)' },
+      { link: 'the optional-chained beta flag has a fallback', from: '??qft(e)', to: '' },
+      { link: 'the inner call reads context1mBeta', from: 'r?.context1mBeta', to: 'r?.context2mBeta' },
+      { link: 'the clamp reads the bound result', from: 'mVa(g,', to: 'mVa(t,' },
+      { link: 'the clamp reads the options object', from: 'r?.longContextCredits', to: 'q?.longContextCredits' },
+      { link: 'the clamp reads longContextCredits', from: 'r?.longContextCredits', to: 'r?.shortContextCredits' },
+      { link: 'the unclamped branch returns the bound result', from: '?Bx:g}', to: '?Bx:t}' },
+    ])('does not bind a lookalike in which $link fails', ({ from, to }) => {
+      const decoy = WRAPPER.replace('function jh(', 'function Dcy(').replace(from, to);
+      expect(decoy).not.toContain(from);
+
+      const patched = applyClodexPatches(`${source}\n${decoy}`, config);
+
+      expect(patched.results).toContainEqual({ status: 'OK', name: 'PATCH 7: per-model context window' });
+      expect(patched.content).toContain(decoy);
+      expect(patched.content.match(/\/\*ccpatch:ctx\*\//g)).toHaveLength(1);
+      expect(patched.content).toContain('function jh(e,n,r){/*ccpatch:ctx*/');
+    });
+
+    it('refuses a bundle that carries both wrapper spellings rather than guess', () => {
+      const older = 'function Bg(e,n,r={context1mBeta:oat(e),longContextCredits:XDe()}){'
+        + 'let s=T1(e,n,r.context1mBeta);return qYs(s,r.longContextCredits)?cD:s}';
+      expect(() => applyClodexPatches(`${source}\n${older}`, config)).toThrow(
         'clodex patch: ambiguous anchor: PATCH 7: per-model context window',
       );
     });

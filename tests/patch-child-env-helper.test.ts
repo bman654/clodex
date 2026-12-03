@@ -286,3 +286,77 @@ describe('PATCH 10 on the 2.1.321 helper-fed child-env builder', () => {
     );
   });
 });
+
+// Claude Code 2.1.335 calls a helper before the builder's opening `let` —
+// `function qs(e){b();let{proxyEnv:n,…}=ge(),…`, where `b()` adds session tokens to a redaction
+// set — and the head, which required the `let` right after `{`, refused all eight builds.
+describe('PATCH 10 on a builder that makes a call before its opening let', () => {
+  const LEAD = 'register();';
+  const LEAD_BUILDER = BUILDER.replace('function childEnv(x){', 'function childEnv(x){' + LEAD);
+
+  /** Run the patched helper and builder, recording when `register` runs and when the env is read. */
+  function executeWithLead(source: string, env: NodeJS.ProcessEnv, order: string[]): NodeJS.ProcessEnv {
+    const line = source.split('\n').find(l => l.startsWith('function envSources('));
+    expect(line).toBeDefined();
+    const childEnv = Function(
+      'process', 'settings', 'accessor', 'remote', 'platform', 'register',
+      `${line!};return childEnv;`,
+    )(
+      { get env() { order.push('env'); return env; } },
+      { getAgentProxyEnv: () => ({}), settingsEnvForChildren: {} },
+      {},
+      () => ({}),
+      () => 'macos',
+      () => { order.push('register'); },
+    ) as () => NodeJS.ProcessEnv;
+    return childEnv();
+  }
+
+  it('patches after the leading call, and the builder still makes it first', () => {
+    const result = applyClodexPatches(fixture321(LEAD_BUILDER), CONFIG);
+
+    expect(result.results.find(r => r.name === PATCH_10)?.status).toBe('OK');
+    expect(result.content).toContain('function childEnv(x){' + LEAD + MARKER);
+    expect(result.content).toContain(
+      'let{proxyEnv:e,settingsEnvForChildren:c,_clodexOwnEnv:w=_clodexChildEnv}=envSources(),',
+    );
+
+    const order: string[] = [];
+    const env = executeWithLead(result.content, { ...injectedEnv(), CLAUDE_CODE_OAUTH_TOKEN: 'secret' }, order);
+    expectRestored(env);
+    expect(env['CLAUDE_CODE_OAUTH_TOKEN'], 'native filtering still runs').toBeUndefined();
+    expect(order[0]).toBe('register');
+    expect(order.filter(o => o === 'register')).toHaveLength(1);
+  });
+
+  // A minifier joins two leading calls with a comma; two separate statements are admitted too.
+  it.each(['register(),register();', 'register();register();'])('admits more than one leading call: %s', lead => {
+    const builder = BUILDER.replace('function childEnv(x){', 'function childEnv(x){' + lead);
+    const result = applyClodexPatches(fixture321(builder), CONFIG);
+    expect(result.results.find(r => r.name === PATCH_10)?.status).toBe('OK');
+    expect(result.content).toContain('function childEnv(x){' + lead + MARKER);
+  });
+
+  it('is idempotent', () => {
+    const once = patched(fixture321(LEAD_BUILDER));
+    const twice = applyClodexPatches(once, CONFIG);
+    expect(twice.results.find(r => r.name === PATCH_10)?.status).toBe('SKIP');
+    expect(twice.content).toBe(once);
+  });
+
+  // Only statements made of zero-argument calls are admitted; any other statement still refuses.
+  it.each([
+    { lead: 'register(process.env);', what: 'a call with an argument' },
+    { lead: 'x=process.env;', what: 'an assignment' },
+    { lead: 'var q=1;', what: 'a declaration' },
+    { lead: 'var q=register();', what: 'a declaration initialised by a call' },
+    { lead: 'q=register();', what: 'an assignment from a call' },
+    { lead: 'if(x)register();', what: 'a conditional' },
+    { lead: 'a.register();', what: 'a member call' },
+    { lead: 'register(),x=1;', what: 'a call joined to an assignment' },
+  ])('refuses $what before the let', ({ lead }) => {
+    const builder = BUILDER.replace('function childEnv(x){', 'function childEnv(x){' + lead);
+    expect(builder).not.toBe(BUILDER);
+    expect(() => patched(fixture321(builder))).toThrow(REFUSED);
+  });
+});

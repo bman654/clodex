@@ -169,8 +169,23 @@ import {
  * bundles from 2.1.208 to 2.1.323 the output is byte-identical to version 19's,
  * and a 2.1.325 install was never patched. It is bumped because the anchor and
  * the replacement changed.
+ *
+ * 21 — PATCH 7 and PATCH 10 both stopped recognising Claude Code 2.1.335 on all
+ * eight published builds, and because both are required `clodex patch` refused
+ * the install. PATCH 7's wrapper lost the default on its options object and
+ * reads it through optional chaining
+ * (`function jh(e,n,r){let g=sB(e,n,r?.context1mBeta??qft(e));…}`), so the
+ * anchor, which required the `={context1mBeta:…,longContextCredits:…}` default,
+ * matched nothing; the default is now optional and the body may read the object
+ * either way. PATCH 10's child-env builder now calls a token-registration
+ * helper before its opening `let` (`function qs(e){b();let{proxyEnv:n,…`), and
+ * the head required the `let` first; zero-argument calls are now admitted there.
+ * On all 115 measured bundle files of 42 releases from 2.1.208 to 2.1.325, and
+ * on the darwin-arm64, linux-x64 and win32-x64 builds of 2.1.334, the output is
+ * byte-identical to version 20's, and a 2.1.335 install was never patched. It
+ * is bumped because the anchors changed.
  */
-export const PATCH_TRANSFORMS_VERSION = 20;
+export const PATCH_TRANSFORMS_VERSION = 21;
 
 export interface PatchScriptModelEntry {
   alias?: string;
@@ -785,6 +800,17 @@ export function applyClodexPatches(source: string, config: PatchScriptModelConfi
   // the clamp, which a lookup in the inner function would land behind. The two
   // option keys are object properties, not minified names, and the body must
   // thread all three parameters and the bound result unchanged.
+  //
+  // Claude Code 2.1.335 dropped the options object's default and reads it
+  // through optional chaining instead, the beta flag falling back to a call on
+  // the model parameter and the credits flag to the clamp's own default:
+  //   function jh(e,n,r){let g=sB(e,n,r?.context1mBeta??qft(e));
+  //     return mVa(g,r?.longContextCredits)?Bx:g}
+  // Same function, same place in the call graph, so the wrapper alternative
+  // accepts either spelling: the default is optional, but when present it must
+  // still spell both keys; and an optional-chained beta flag must fall back to a
+  // call on the model parameter. Most consumers pass no options object; the
+  // model-facts record passes explicit flags, as it did before.
   // ---------------------------------------------------------------------------
   if (Object.keys(CONTEXT_BY_KEY).length) {
     const MARKER = '/*ccpatch:ctx*/';
@@ -843,8 +869,8 @@ export function applyClodexPatches(source: string, config: PatchScriptModelConfi
       );
     } else {
       // One regex, two alternatives, so applyOnce's exactly-one count spans both
-      // shapes: groups 1-4 are the pre-2.1.325 resolver, 5-11 the 2.1.325 wrapper.
-      const resolver = /(function [\w$]+\(([\w$]+),([\w$]+)\)\{)(let [\w$]+=[\w$]+\(\);if\([\w$]+!==void 0\)return [\w$]+;if\([\w$]+\(\2,\3\)\)return [\w$]+;return [\w$]+\(\2,\3\)\})|(function [\w$]+\(([\w$]+),([\w$]+),([\w$]+)=\{context1mBeta:[^{}]*,longContextCredits:[^{}]*\}\)\{)(let ([\w$]+)=[\w$]+\(\6,\7,\8\.context1mBeta\);return ([\w$]+)\(\10,\8\.longContextCredits\)\?[\w$]+:\10\})/g;
+      // shapes: groups 1-4 are the pre-2.1.325 resolver, 5-11 the 2.1.325+ wrapper.
+      const resolver = /(function [\w$]+\(([\w$]+),([\w$]+)\)\{)(let [\w$]+=[\w$]+\(\);if\([\w$]+!==void 0\)return [\w$]+;if\([\w$]+\(\2,\3\)\)return [\w$]+;return [\w$]+\(\2,\3\)\})|(function [\w$]+\(([\w$]+),([\w$]+),([\w$]+)(?:=\{context1mBeta:[^{}]*,longContextCredits:[^{}]*\})?\)\{)(let ([\w$]+)=[\w$]+\(\6,\7,\8(?:\.context1mBeta|\?\.context1mBeta\?\?[\w$]+\(\6\))\);return ([\w$]+)\(\10,\8\??\.longContextCredits\)\?[\w$]+:\10\})/g;
       // Settle the adapter first, so a split resolver without one is reported as a
       // PATCH 7 failure rather than a PATCH 7 success followed by a second entry.
       const shapes = [...js.matchAll(resolver)];
@@ -1095,6 +1121,19 @@ export function applyClodexPatches(source: string, config: PatchScriptModelConfi
   //     it ending inside a longer name. On every 2.1.321 build that third
   //     alternative adds exactly one head candidate, the builder; on all 88 earlier
   //     bundles it adds none that changes the output.
+  //
+  //     2.1.335 put a statement in front of that `let`: the builder now opens
+  //     `function qs(e){b();let{proxyEnv:n,…}=ge(),…`, where `b()` adds the
+  //     session access token (read through the typed env accessor) and the
+  //     session ingress token to a redaction set, unless an early-out skips both;
+  //     it writes no environment. So the opening `let` may
+  //     be preceded by statements made only of zero-argument calls — `b();`, or
+  //     the `a(),b();` a minifier would make of two — kept in a group of their own
+  //     so the brace walk still starts at the function's `{` and the body still
+  //     opens with the `let` the `ownEnv` binding check reads. The restore only
+  //     declares function-local bindings, so where it sits relative to those calls
+  //     changes nothing they see; it goes after them so the builder's own
+  //     statements keep their order.
   //
   //     The pair produced no extra candidates in the corpus. Over 27 real bundles
   //     (2.1.238, 2.1.246, 2.1.252, 2.1.257, 2.1.259 and all eight 2.1.260 builds)
@@ -1354,8 +1393,8 @@ export function applyClodexPatches(source: string, config: PatchScriptModelConfi
     }
     applyOnce(
       patchName,
-      /(function [\w$]+\([\w$]*\)\{)(let[ {[](?:[^;{}]|\{[^;{}]*\})*?(?:\{[^;{}]*)?(?:getAgentProxyEnv|[\w$]+\(process\.env\.CLAUDE_CODE_REMOTE\)\?|(?<![\w$])proxyEnv:)(?:(?!\}\s*function )[\s\S])*?\)return process\.env;let (?:(?:[^;{}]|\{[^;{}]*\})*?,)??([\w$]+)=[^;{},]*?\{(?:(?!\}\s*function )[\s\S])*?return \3)(\})/,
-      (match, head, body, _copyVar, tail) => {
+      /(function [\w$]+\([\w$]*\)\{)((?:[\w$]+\(\)(?:,[\w$]+\(\))*;)*)(let[ {[](?:[^;{}]|\{[^;{}]*\})*?(?:\{[^;{}]*)?(?:getAgentProxyEnv|[\w$]+\(process\.env\.CLAUDE_CODE_REMOTE\)\?|(?<![\w$])proxyEnv:)(?:(?!\}\s*function )[\s\S])*?\)return process\.env;let (?:(?:[^;{}]|\{[^;{}]*\})*?,)??([\w$]+)=[^;{},]*?\{(?:(?!\}\s*function )[\s\S])*?return \4)(\})/,
+      (match, head, lead, body, _copyVar, tail) => {
         // The tail is found lazily, so it can stop in the wrong place in EITHER
         // direction, and both are silent without this check:
         //   * short — a nested `return <copy>}` ends the match inside the
@@ -1452,7 +1491,7 @@ export function applyClodexPatches(source: string, config: PatchScriptModelConfi
           + '&&_clodexCurrent===_clodexInjected){if(_clodexOriginal===null)'
           + 'delete _clodexChildEnv[_clodexKey];else '
           + '_clodexChildEnv[_clodexKey]=_clodexOriginal}}}}catch(_clodexError){}}';
-        return head! + restore + restoredBody + tail!;
+        return head! + lead! + restore + restoredBody + tail!;
       },
       { marker, required: true },
     );
