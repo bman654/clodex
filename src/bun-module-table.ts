@@ -53,6 +53,13 @@ export const BUN_BLOB_FLAGS = {
    * Claude Code 2.1.310.
    */
   HAS_LINKED_BYTECODE_PAYLOAD: 1 << 13,
+  /**
+   * The blob carries a compiled program, and the executable runs that image instead of the
+   * JavaScript modules. First set by Claude Code 2.1.339, whose binaries are compiled ahead of
+   * time: every JavaScript module is listed with empty contents, because its source was compiled
+   * into native code and no longer travels in the blob.
+   */
+  HAS_COMPILED_PROGRAM: 1 << 14,
 } as const;
 
 /**
@@ -125,6 +132,11 @@ export interface BunModuleNames {
    * `BUN_BLOB_FLAGS` names the ones clodex reasons about.
    */
   flags: number;
+  /**
+   * Whether the blob carries a compiled program and therefore no JavaScript source to patch.
+   * Set from `BUN_BLOB_FLAGS.HAS_COMPILED_PROGRAM`.
+   */
+  hasCompiledProgram: boolean;
 }
 
 /** A `{ offset, length }` pair out of a module struct, blob-relative. */
@@ -263,6 +275,7 @@ function parseBunModuleNamesAtUnchecked(fd: number, offsetsAt: number): BunModul
     byteCount: Number(byteCount),
     compileExecArgv: { offset: compileExecArgvOffset, length: compileExecArgvLength },
     flags,
+    hasCompiledProgram: (flags & BUN_BLOB_FLAGS.HAS_COMPILED_PROGRAM) !== 0,
   };
 }
 
@@ -277,6 +290,22 @@ export function listBunModuleNames(path: string): string[] | null {
   const fd = openSync(path, 'r');
   try {
     return readBunModuleNames(fd, statSync(path).size)?.names ?? null;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Whether `path` is a Claude Code build compiled ahead of time (2.1.339 and later), which carries
+ * a native image instead of the JavaScript source every clodex patch site edits.
+ *
+ * Read-only, and false whenever the blob cannot be read: an npm `cli.js` has no Bun blob and is
+ * still a patchable JavaScript install.
+ */
+export function isAotCompiledClaude(path: string): boolean {
+  const fd = openSync(path, 'r');
+  try {
+    return readBunModuleNames(fd, statSync(path).size)?.hasCompiledProgram ?? false;
   } finally {
     closeSync(fd);
   }
@@ -325,6 +354,12 @@ export function readBunJavaScriptModules(path: string): BunModuleSnapshot[] | nu
   try {
     const parsed = readBunModuleNames(fd, statSync(path).size);
     if (!parsed) return null;
+    // An ahead-of-time build (2.1.339+) lists its JavaScript modules with empty contents: the
+    // source was compiled into the native image and is not in the blob at all. Reporting the empty
+    // list as a bundle would hand an empty document to the patch transforms and fail at the first
+    // required site with "anchor not found" — the wrong cause, pointing at a patch drift that does
+    // not exist. Null routes the caller to the AOT refusal instead.
+    if (parsed.hasCompiledProgram) return null;
     const modules: BunModuleSnapshot[] = [];
     for (let index = 0; index < parsed.names.length; index++) {
       if (parsed.loaders[index] !== BUN_JAVASCRIPT_LOADER) continue;

@@ -3,7 +3,9 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  BUN_BLOB_FLAGS,
   listBunModuleNames,
+  readBunJavaScriptModules,
   readBunModuleTable,
   tweakccRecognizesModuleName,
 } from '../src/bun-module-table.js';
@@ -154,5 +156,26 @@ describe('Bun module table reader', () => {
     ]) {
       expect(tweakccRecognizesModuleName(name)).toBe(false);
     }
+  });
+
+  describe('ahead-of-time builds (Claude Code 2.1.339+)', () => {
+    it('reports the compiled-program flag', () => {
+      withBinary(binaryWithNames(NAMES, { flags: BUN_BLOB_FLAGS.HAS_COMPILED_PROGRAM }), path => {
+        expect(readBunModuleTable(path)).toMatchObject({ hasCompiledProgram: true });
+      });
+      withBinary(binaryWithNames(NAMES), path => {
+        expect(readBunModuleTable(path)).toMatchObject({ hasCompiledProgram: false });
+      });
+    });
+
+    // 2.1.339 lists its JavaScript modules with EMPTY contents and runs a compiled image. Treating
+    // that list as a bundle hands the patch transforms an empty document and fails at PATCH 1 with
+    // "anchor not found" — a wrong cause. No bundle must be reported instead.
+    it('does not report the empty JavaScript modules as a patchable bundle', () => {
+      withBinary(binaryWithNames(NAMES, { flags: BUN_BLOB_FLAGS.HAS_COMPILED_PROGRAM }),
+        path => {
+          expect(readBunJavaScriptModules(path)).toBeNull();
+        });
+    });
   });
 });

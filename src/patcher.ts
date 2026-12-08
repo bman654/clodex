@@ -91,6 +91,7 @@ import {
   writableModuleIndex,
   type ClaudeBundle,
 } from './bun-bundle.js';
+import { isAotCompiledClaude } from './bun-module-table.js';
 import {
   backupDir,
   collectPristineFacts,
@@ -859,6 +860,24 @@ function discardLocalPatchOutcome(
   };
 }
 
+/**
+ * Why `clodex patch` cannot touch a Claude Code 2.1.339+ build.
+ *
+ * Those binaries are compiled ahead of time: their JavaScript source is compiled into a native
+ * image and is absent from the Bun blob, so every patch site has nothing to edit. The old failure
+ * mode was `PATCH 1: Agent tool model enum — anchor not found`, which reads as a drifted anchor and
+ * sends the user looking for a clodex update that does not exist. Name the real cause and the
+ * working route instead.
+ */
+function describeAotPatchRefusal(version: string): string {
+  return `Claude Code ${version} is compiled ahead of time (AOT): its JavaScript source is compiled `
+    + 'into a native image, so there is nothing for clodex to patch. This is a Claude Code 2.1.339+ '
+    + 'packaging change, not a damaged clodex install. Model aliases, extra /model rows and '
+    + 'Agent-tool model selection need a JavaScript build such as 2.1.337: install one with '
+    + '`claude install 2.1.337`, then run `clodex patch`. `clodex claude --endpoint` still works '
+    + 'without the patch.';
+}
+
 export async function applyPatch(
   binaryPath: string,
   version: string,
@@ -879,6 +898,9 @@ export async function applyPatch(
   /** What tied `backup` to this install, carried into the manifest. */
   const pristine: { provenance: 'established' | 'assumed' } = { provenance: 'established' };
   try {
+    if (isAotCompiledClaude(binaryPath)) {
+      return { ok: false, message: describeAotPatchRefusal(version) };
+    }
     mkdirSync(backupDir(), { recursive: true });
 
     // tweakcc's lib entry pulls in its interactive-picker deps (ink/react), so
@@ -1440,6 +1462,11 @@ export async function runPatchCommand(opts: {
   }
   const { binaryPath, version } = target;
 
+  if (isAotCompiledClaude(binaryPath)) {
+    p.log.error(describeAotPatchRefusal(version));
+    return 1;
+  }
+
   if (opts.localPatches !== undefined) {
     savePreferences({ localPatchesEnabled: opts.localPatches });
   }
@@ -1561,6 +1588,19 @@ export async function runLaunchPatchCheck(opts: { agentStdout?: boolean; dryRun?
       return;
     }
     const resolved = target;
+
+    // Patching cannot succeed on an AOT build, so do not offer or attempt it. Say why once in dim
+    // text; the full explanation and the downgrade route belong to `clodex patch`.
+    if (isAotCompiledClaude(resolved.binaryPath)) {
+      if (!opts.agentStdout) {
+        console.error(pc.dim(
+          `clodex: claude ${resolved.version} is compiled ahead of time with no JavaScript to `
+          + 'patch, so clodex model aliases are unavailable in it. Run `clodex patch` for the '
+          + 'full explanation.',
+        ));
+      }
+      return;
+    }
 
     const localPatches = inspectLocalPatchSource(
       loadPreferences().localPatchesEnabled === true,

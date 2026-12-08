@@ -34,6 +34,8 @@ import {
   resolveClaudeBinaryForPatch,
 } from '../src/patcher.js';
 import { installProvenancePath, readInstallProvenance } from '../src/patch-backup.js';
+import { BUN_BLOB_FLAGS } from '../src/bun-module-table.js';
+import { buildFakeNativeClaude } from './bun-blob-fixture.js';
 import { LEGACY_LAUNCHERS, NATIVE_LAUNCHERS } from './helpers/npm-launchers.js';
 
 const NATIVE_PLACEHOLDER_BYTES = readFileSync(fileURLToPath(
@@ -143,6 +145,25 @@ function installClaude(version: string, bundle = PRISTINE_BUNDLE): string {
 }
 
 /**
+ * A Claude Code 2.1.339-shaped install: a Bun blob that announces a compiled program and lists its
+ * JavaScript modules with no contents, exactly as the AOT build does.
+ */
+function installAotClaude(version: string): string {
+  const real = join(home, '.local', 'share', 'claude', 'versions', version);
+  mkdirSync(join(real, '..'), { recursive: true });
+  writeFileSync(real, buildFakeNativeClaude(version, [
+    { name: '/$bunfs/root/cli', contents: '' },
+    { name: '/$bunfs/root/src/plugins/functionHooks/hooks-worker/hooks-worker.js', contents: '' },
+  ], { flags: BUN_BLOB_FLAGS.HAS_COMPILED_PROGRAM }), { mode: 0o755 });
+  chmodSync(real, 0o755);
+  const link = join(home, '.local', 'bin', 'claude');
+  mkdirSync(join(home, '.local', 'bin'), { recursive: true });
+  if (existsSync(link)) rmSync(link);
+  symlinkSync(real, link);
+  return realpathSync(real);
+}
+
+/**
  * A SECOND same-version install with different bytes — the npm platform package
  * beside a native install, which is the shape issue #199 turns destructive.
  */
@@ -240,6 +261,24 @@ describe('runPatchCommand patch-target overrides', () => {
     const output = logs.join('\n');
     expect(output).toMatch(/TWEAKCC_CC_INSTALLATION_PATH is set to/);
     expect(output).toMatch(/will not look for another Claude Code instead/);
+  });
+
+  // Claude Code 2.1.339 compiles its JavaScript into a native image and leaves empty module
+  // entries behind. Before this check that reached the patch transforms, which failed at PATCH 1
+  // with "anchor not found" — the same message as a real anchor drift.
+  it('refuses an ahead-of-time build and names the JavaScript version to install', async () => {
+    const real = installAotClaude('2.1.339');
+    const pristineBytes = readFileSync(real);
+
+    expect(await runPatchCommand({})).toBe(1);
+
+    expect(readFileSync(real)).toEqual(pristineBytes);
+    expect(readPatchManifest()).toBeNull();
+    const output = logs.join('\n');
+    expect(output).toMatch(/compiled ahead of time \(AOT\)/);
+    expect(output).toMatch(/claude install 2\.1\.337/);
+    expect(output).not.toMatch(/PATCH 1/);
+    expect(output).not.toMatch(/anchor not found/);
   });
 });
 
