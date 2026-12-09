@@ -36,6 +36,8 @@ export interface ClaudeNativePlaceholderInfo {
   nativePackageState: ClaudeNativePackageState;
   /** Absolute, verified path to the wrapper package's installer when available. */
   installScriptPath: string | null;
+  /** The wrapper package's `version`, from its `package.json`; null when that cannot be read. */
+  packageVersion: string | null;
 }
 
 /** Copied from Anthropic's install.cjs so the native package key cannot diverge. */
@@ -69,15 +71,28 @@ function inspectNativePackage(binaryPath: string): ClaudeNativePlaceholderInfo {
 
   let manifest: {
     name?: unknown;
+    version?: unknown;
     optionalDependencies?: Record<string, unknown>;
   };
   try {
     manifest = JSON.parse(readFileSync(packageJsonPath, 'utf8')) as typeof manifest;
-    if (manifest.name !== CLAUDE_PACKAGE || !statSync(installScriptPath).isFile()) {
-      return { nativePackageState: 'unknown', installScriptPath: null };
+    if (manifest.name !== CLAUDE_PACKAGE) {
+      return { nativePackageState: 'unknown', installScriptPath: null, packageVersion: null };
     }
   } catch {
-    return { nativePackageState: 'unknown', installScriptPath: null };
+    return { nativePackageState: 'unknown', installScriptPath: null, packageVersion: null };
+  }
+  // The placeholder cannot answer `--version`, so the package it came with says which Claude Code
+  // this is.
+  const packageVersion = typeof manifest.version === 'string' && /^\d+\.\d+\.\d+/.test(manifest.version)
+    ? manifest.version
+    : null;
+  try {
+    if (!statSync(installScriptPath).isFile()) {
+      return { nativePackageState: 'unknown', installScriptPath: null, packageVersion };
+    }
+  } catch {
+    return { nativePackageState: 'unknown', installScriptPath: null, packageVersion };
   }
 
   const nativePackage = `${CLAUDE_PACKAGE}-${getPlatformKey()}`;
@@ -86,16 +101,16 @@ function inspectNativePackage(binaryPath: string): ClaudeNativePlaceholderInfo {
     || typeof manifest.optionalDependencies !== 'object'
     || typeof manifest.optionalDependencies[nativePackage] !== 'string'
   ) {
-    return { nativePackageState: 'unknown', installScriptPath };
+    return { nativePackageState: 'unknown', installScriptPath, packageVersion };
   }
 
   try {
     // install.cjs uses require.resolve from this package. createRequire gives the
     // same lookup roots, including npm siblings and pnpm's linked layout.
     createRequire(installScriptPath).resolve(`${nativePackage}/package.json`);
-    return { nativePackageState: 'present', installScriptPath };
+    return { nativePackageState: 'present', installScriptPath, packageVersion };
   } catch {
-    return { nativePackageState: 'missing', installScriptPath };
+    return { nativePackageState: 'missing', installScriptPath, packageVersion };
   }
 }
 

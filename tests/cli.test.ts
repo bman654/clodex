@@ -1,5 +1,6 @@
 // tests/cli.test.ts
 import { describe, it, expect, vi, afterEach } from 'vitest';
+import { stripVTControlCharacters } from 'node:util';
 import * as p from '@clack/prompts';
 import { parseArgs, rootHelpText, claudeHelpText, serverHelpText, modelsHelpText, patchHelpText, installVscodeLauncherHelpText, main, runClaudeCommand } from '../src/cli.js';
 import { VERSION } from '../src/constants.js';
@@ -308,6 +309,35 @@ describe('help text', () => {
     expect(patchHelpText()).toContain('--disable-local-patches');
     expect(patchHelpText()).toContain('local-patches.mjs');
     expect(patchHelpText()).toContain('executes trusted JavaScript');
+  });
+
+  it('describes clodex patch as deprecated and the mod as its replacement', () => {
+    // Help text is hard-wrapped, so compare with every run of whitespace collapsed.
+    const flat = (text: string) => stripVTControlCharacters(text).replace(/\s+/g, ' ');
+    const patch = flat(patchHelpText());
+    expect(patch).toContain('Deprecated: clodex patch will be removed in a future release.');
+    expect(patch).toContain('From Claude Code 2.1.324, clodex claude and clodex-claude load clodex\'s '
+      + 'Claude Code mod instead, which changes nothing in the binary, and leave it out of a binary that '
+      + 'carries a clodex patch: run clodex patch --restore to return to stock.');
+    expect(patch).toContain('"claudeMod": "off"');
+    expect(patch).toContain('CLODEX_CLAUDE_MOD=off');
+    expect(patch).toContain('From 2.1.339 Claude Code is compiled ahead of time and contains no '
+      + 'JavaScript to patch, so clodex patch says so and changes nothing.');
+    expect(patch).toContain('Below Claude Code 2.1.324, run clodex patch again after every claude update.');
+    expect(flat(rootHelpText())).toContain('patch Deprecated: patch Claude Code below 2.1.324 so clodex '
+      + 'models are first-class (2.1.324 and later use clodex\'s Claude Code mod)');
+    expect(rootHelpText()).not.toMatch(/Examples:[\s\S]*clodex patch/);
+    const claude = flat(claudeHelpText());
+    expect(claude).toContain('On Claude Code 2.1.324 and later, clodex loads its Claude Code mod so agents '
+      + 'can use those names too. On older versions, run clodex patch');
+    expect(claude).not.toContain('Run clodex patch to make those names first-class');
+    expect(flat(modelsHelpText())).toContain('On Claude Code 2.1.324 and later, clodex\'s Claude Code mod '
+      + 'lets agents use them with no change to the binary. Below 2.1.324, the deprecated clodex patch');
+    const vscode = flat(installVscodeLauncherHelpText());
+    expect(vscode).toContain('clodex-claude loads clodex\'s Claude Code mod into the extension\'s Claude '
+      + 'Code 2.1.324 or later');
+    expect(vscode).toContain('instead, without the mod');
+    expect(vscode).toContain('below 2.1.324, re-run clodex patch after updates');
   });
 
   it('marks direct provider/model launches as endpoint mode', () => {

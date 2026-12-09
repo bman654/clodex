@@ -35,6 +35,7 @@ import {
   renderLauncherSource,
   runCsc,
   runInstallVscodeLauncherCommand,
+  successReport,
 } from '../src/vscode-launcher.js';
 import { installVscodeLauncherHelpText, main, parseArgs, rootHelpText } from '../src/cli.js';
 import { BOUNDED_NODE_CHILD } from './helpers/bounded-child.js';
@@ -89,6 +90,22 @@ function writeWrapperScript(): string {
   writeFileSync(script, '// wrapper');
   return script;
 }
+
+describe('successReport', () => {
+  it('names the mod for 2.1.324 and later and keeps the patch advice for the picker', () => {
+    const text = successReport({
+      ok: true, exePath: 'C:\\x\\clodex-claude.exe', cscPath: 'csc.exe', nodePath: 'node.exe', wrapperScriptPath: 'w.js',
+    }).join(' ').replace(/\s+/g, ' ');
+    expect(text).toContain('On Claude Code 2.1.324 and later, clodex-claude loads clodex\'s Claude Code mod '
+      + 'into the extension\'s claude.exe, so agents can use clodex models without `clodex patch`.');
+    expect(text).toContain('(deprecated, and impossible from 2.1.339)');
+    expect(text).toContain('without the mod, when the two builds match');
+    expect(text).toContain('Below 2.1.324, re-run `clodex patch` after either the extension or the CLI updates');
+    expect(text).toContain('From 2.1.324, keep the mod switched on instead of patching: unset '
+      + 'CLODEX_CLAUDE_MOD=off and remove "claudeMod": "off" from config.json if either is set.');
+    expect(text).not.toMatch(/(?<!Below 2\.1\.324, )re-run `clodex patch` after/i);
+  });
+});
 
 describe('findCsc', () => {
   it('prefers the 64-bit framework directory and the newest v4 runtime inside it', () => {
@@ -411,7 +428,7 @@ describe('clodex install-vscode-launcher command', () => {
     expect(output).toMatch(/switching Node versions/);
     expect(output).toMatch(/clodex server --proxy/);
     expect(output).toMatch(/claudeCode.environmentVariables/);
-    expect(output).toMatch(/runs that patched\ninstall in place of the extension's bundled claude\.exe when the two builds match/);
+    expect(output).toMatch(/runs that\npatched install in place of the extension's bundled claude\.exe, without the mod, when the\ntwo builds match/);
     expect(output).not.toMatch(/not enabled on Windows/);
   });
 

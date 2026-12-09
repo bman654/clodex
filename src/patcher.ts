@@ -38,7 +38,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import pc from 'picocolors';
 import * as p from '@clack/prompts';
-import { getAppHome } from './paths.js';
+import { getAppHome, getConfigPath } from './paths.js';
 import {
   getPatchManifestPath,
   readPatchManifest,
@@ -92,6 +92,7 @@ import {
   readInstallProvenance,
   recordBackupProvenance,
   sha256File,
+  afterReinstall,
   tweakccMirrorBackupPath,
   type PristineFacts,
   type PristinePlan,
@@ -105,8 +106,15 @@ import {
 import { buildDesiredPatchConfig, type DesiredPatchConfig } from './claude-identities.js';
 import { publishFileByRename } from './publish-file.js';
 import { classifyBunJavaScript } from './bun-aot.js';
-import { readBunJavaScriptModules } from './bun-module-table.js';
-import { isQueryOnlyLaunch, type ClaudeModPlan } from './claude-mod-inject.js';
+import { readBunJavaScriptModuleLengths } from './bun-module-table.js';
+import {
+  claudeModSwitchedOffAdvice,
+  isQueryOnlyLaunch,
+  reachesClaudeModFloor,
+  readClaudeModSwitch,
+  type ClaudeModPlan,
+} from './claude-mod-inject.js';
+import { reportAotPatchTarget, warnPatchDeprecatedForVersion } from './patch-deprecation.js';
 import {
   applyClodexPatches,
   formatPatchSiteLine,
@@ -278,6 +286,8 @@ export type ClaudePatchTarget =
       binaryPath: string;
       nativePackageState: ClaudeNativePackageState;
       installScriptPath: string | null;
+      /** The npm package's version, as its `package.json` gives it; null when unreadable. */
+      packageVersion: string | null;
     }
   | {
       ok: false;
@@ -353,15 +363,34 @@ export function takeIgnoredLaunchOverride(): { used: string; ignored: string } |
   return ignored;
 }
 
-export function resolveClaudeBinaryForPatch(): ClaudePatchTarget {
-  const envOverride = process.env['TWEAKCC_CC_INSTALLATION_PATH']?.trim() || null;
+/** Where the patch target is looked for, in order; `null` when nothing is there to look at. */
+function patchTargetSource(envOverride: string | null): string | null {
   const nativeSymlink = join(homedir(), '.local', 'bin', 'claude');
+  return envOverride
+    || (existsSync(nativeSymlink) ? nativeSymlink : null)
+    || findClaudeBinary();
+}
+
+/** The program a path names: its real path, followed through an npm launcher. `null` if unreadable. */
+function programBehind(path: string): string | null {
+  try {
+    const followed = resolveThroughNpmShims(realpathSync(path));
+    return followed.ok ? followed.path : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * `known` is a binary whose version the caller has already read (a launch reads the one it
+ * starts): when it is the patch target, that version is used rather than asking the binary again.
+ */
+export function resolveClaudeBinaryForPatch(known?: { path: string; version: string }): ClaudePatchTarget {
+  const envOverride = process.env['TWEAKCC_CC_INSTALLATION_PATH']?.trim() || null;
   if (envOverride && !existsSync(envOverride)) {
     return { ok: false, reason: 'patch-target-missing', declaredPath: envOverride };
   }
-  const source = envOverride
-    || (existsSync(nativeSymlink) ? nativeSymlink : null)
-    || findClaudeBinary();
+  const source = patchTargetSource(envOverride);
   if (!source) return { ok: false, reason: 'binary-not-found' };
   let resolved: string;
   try {
@@ -416,7 +445,9 @@ export function resolveClaudeBinaryForPatch(): ClaudePatchTarget {
       ...placeholder,
     };
   }
-  const version = getClaudeVersionForBinary(resolved);
+  const version = known !== undefined && programBehind(known.path) === resolved
+    ? known.version
+    : getClaudeVersionForBinary(resolved);
   if (!version) return { ok: false, reason: 'version-unknown', binaryPath: resolved };
   return { ok: true, binaryPath: resolved, version };
 }
@@ -453,16 +484,17 @@ export function describePatchTargetFailure(
         : 'clodex could not determine whether the platform-native package is installed. If it is, '
           + `run ${installer}; otherwise reinstall Claude Code without \`--ignore-scripts\` / `
           + '`--omit=optional`.';
+    // From the mod's floor there is nothing to re-patch for; an unreadable version counts as there.
     const retry = command === 'restore'
-      ? 'Then run `clodex patch --restore` again.'
+      ? ' Then run `clodex patch --restore` again.'
       : command === 'launch'
-        ? 'Then run the command again.'
-        : 'Then run `clodex patch` again.';
+        ? ' Then run the command again.'
+        : reachesClaudeModFloor(target.packageVersion) ? '' : ' Then run `clodex patch` again.';
     const restore = command === 'restore'
       ? ` If you need to restore by hand, pristine backups are in ${backupDir()}.`
       : '';
     return `${target.binaryPath} is Claude Code's npm placeholder, not its native binary, so the `
-      + `npm install is incomplete. ${remedy} ${retry}${restore} If this is a custom wrapper `
+      + `npm install is incomplete. ${remedy}${retry}${restore} If this is a custom wrapper `
       + 'rather than the npm placeholder, set TWEAKCC_CC_INSTALLATION_PATH to the native Claude '
       + 'Code binary.';
   }
@@ -526,7 +558,9 @@ function verifyPristineSource(
     message: `Refusing to use ${plan.backupPath} as the pristine source for claude ${version}: it reports `
       + `${backupVersion ? `version ${backupVersion}` : 'no version at all'}. `
       + 'That backup predates content-addressed backup names and does not hold this version\'s bytes. '
-      + 'Remove it (or reinstall Claude Code), then run `clodex patch`.',
+      + (reachesClaudeModFloor(version)
+        ? 'Remove it, and reinstall Claude Code to get a pristine binary.'
+        : 'Remove it (or reinstall Claude Code), then run `clodex patch`.'),
   };
 }
 
@@ -541,7 +575,8 @@ function describePoisonedPristineSource(backupPath: string, version: string): st
     + 'so they are not pristine and patching them would stack a patch on a patch. '
     + `That backup was recorded as pristine for claude ${version} by an older clodex, which `
     + 'snapshotted whatever binary was live when no backup existed. '
-    + `Delete ${backupPath}, reinstall Claude Code, then run \`clodex patch\`.`;
+    + `Delete ${backupPath}${reachesClaudeModFloor(version) ? ' and' : ','} reinstall Claude Code`
+    + `${afterReinstall(version, ', then run `clodex patch`')}.`;
 }
 
 function requiredEffortPatchFailures(results: PatchSiteResult[]): PatchSiteResult[] {
@@ -699,7 +734,7 @@ export async function applyPatch(
         p.log.warn(
           `${binaryPath} carries no clodex patch marker but does look like a patch from a clodex `
           + 'older than the effort patch sites. Treating it as pristine; if `/model` shows stale '
-          + 'entries afterwards, reinstall Claude Code and run `clodex patch` again.',
+          + `entries afterwards, reinstall Claude Code${afterReinstall(version, ' and run `clodex patch` again')}.`,
         );
       }
       plan = planInspectedPristineSource(facts, { patched: isPatchedClaudeSource(loaded.source) });
@@ -1164,9 +1199,13 @@ function runRestoreCommand(target: ClaudePatchTarget): number {
   return 0;
 }
 
-/** One loud warning per editor whose Claude Code extension differs from what was just patched. */
+/**
+ * One loud warning per editor whose Claude Code extension differs from what was just patched,
+ * except an extension the mod covers (2.1.324+ with the mod switch on).
+ */
 function warnOnEditorExtensionDrift(binaryPath: string, version: string): void {
-  for (const warning of claudeExtensionDriftWarnings({ binaryPath, version })) p.log.warn(warning);
+  const warnings = claudeExtensionDriftWarnings({ binaryPath, version });
+  for (const warning of warnings) p.log.warn(warning);
 }
 
 export async function runPatchCommand(opts: {
@@ -1188,11 +1227,24 @@ export async function runPatchCommand(opts: {
   // own rules: it must still work on a binary that no longer runs.
   if (opts.restore) return runRestoreCommand(target);
 
+  // Issue #356: an AOT-compiled build has nothing to patch. Before any write — preference, lock,
+  // backup or manifest — and never in front of `--restore`. Read from the file's bytes, so a build
+  // whose `--version` failed (not executable here, say) still gets the answer rather than an error.
+  if (!target.ok && target.reason === 'version-unknown'
+    && isAotCompiledClaudeBinary(target.binaryPath)) {
+    reportAotPatchTarget({ version: null, binaryPath: target.binaryPath });
+    return 0;
+  }
   if (!target.ok) {
     p.log.error(describePatchTargetFailure(target));
     return 1;
   }
   const { binaryPath, version } = target;
+
+  if (isAotCompiledClaudeBinary(binaryPath)) {
+    reportAotPatchTarget({ version, binaryPath });
+    return 0;
+  }
 
   if (opts.localPatches !== undefined) {
     savePreferences({ localPatchesEnabled: opts.localPatches });
@@ -1207,7 +1259,8 @@ export async function runPatchCommand(opts: {
     p.log.warn(
       `No context window metadata for ${id} — Claude Code will assume the 200k default. `
       + 'Refresh the provider\'s models, then set a window with '
-      + '`clodex models --context <model=stop> --save`, then re-run `clodex patch`.',
+      + '`clodex models --context <model=stop> --save`'
+      + (reachesClaudeModFloor(version) ? '.' : ', then re-run `clodex patch`.'),
     );
   }
   reportRejectedModelAliases(desired.rejectedAliasRejections);
@@ -1233,6 +1286,7 @@ export async function runPatchCommand(opts: {
     // The reporter's case in #257: the extension updated, the CLI did not, and this is the run
     // that would otherwise say all is well.
     warnOnEditorExtensionDrift(binaryPath, version);
+    warnPatchDeprecatedForVersion(version);
     return 0;
   }
 
@@ -1285,6 +1339,7 @@ export async function runPatchCommand(opts: {
       for (const line of outcome.detailLines ?? []) p.log.info(pc.dim(line));
     }
     warnOnEditorExtensionDrift(binaryPath, version);
+    warnPatchDeprecatedForVersion(version);
     return 0;
   } finally {
     release();
@@ -1293,14 +1348,57 @@ export async function runPatchCommand(opts: {
 
 // ── Launch-time check ───────────────────────────────────────────────────────
 
-/** Said once at launch when the binary carries a clodex patch for an older configuration. */
-export const STALE_PATCH_WITH_MOD_NOTICE = 'this Claude Code binary carries an out-of-date clodex patch. Run '
-  + '`clodex patch --restore` to use the clodex mod, or `clodex patch` to refresh it.';
+/**
+ * Said once at launch when the binary carries a clodex patch for an older configuration. Only a
+ * binary at the mod's floor is ever planned as patched, and there the mod replaces the patch, so
+ * the remedy is restoring the binary, never refreshing the patch.
+ */
+export function stalePatchWithModNotice(launchedPath: string | undefined, platform: NodeJS.Platform = process.platform): string {
+  return 'this Claude Code binary carries an out-of-date clodex patch, and clodex does not load its '
+    + `Claude Code mod into a patched binary. Run ${restoreCommandFor(launchedPath, platform)} to return `
+    + 'Claude Code to stock so the mod can load.';
+}
+
+/** A shell's single-quoted literal: POSIX sh, or PowerShell (which also closes on curly quotes). */
+function singleQuoted(value: string, platform: NodeJS.Platform): string {
+  return platform === 'win32'
+    ? `'${value.replace(/['\u2018\u2019\u201A\u201B]/g, '$&$&')}'`
+    : `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * The `clodex patch --restore` that restores `launchedPath`, the binary a launch starts. A bare
+ * `--restore` targets what `clodex patch` resolves (TWEAKCC_CC_INSTALLATION_PATH, then
+ * `~/.local/bin/claude`, then the PATH lookup), which need not be the launched binary
+ * (CLODEX_CLAUDE_PATH chooses that), so the command names it whenever the two differ. On Windows the
+ * command is PowerShell's, and removes the variable again however the restore ends.
+ */
+export function restoreCommandFor(launchedPath: string | undefined, platform: NodeJS.Platform = process.platform): string {
+  const launched = launchedPath === undefined ? null : programBehind(launchedPath);
+  const envOverride = process.env['TWEAKCC_CC_INSTALLATION_PATH']?.trim() || null;
+  const bareSource = envOverride && !existsSync(envOverride) ? null : patchTargetSource(envOverride);
+  const bare = bareSource === null ? null : programBehind(bareSource);
+  if (launched === null || launched === bare) return '`clodex patch --restore`';
+  // The patch target's resolver trims the variable, so a path with whitespace at either end cannot
+  // pass through it: name the file instead of printing a command that restores another one.
+  if (launched !== launched.trim()) {
+    return `\`clodex patch --restore\` for the Claude Code at ${JSON.stringify(launched)} (its path `
+      + 'begins or ends with whitespace, which TWEAKCC_CC_INSTALLATION_PATH cannot carry, so point that '
+      + 'variable at a symlink to it)';
+  }
+  const quoted = singleQuoted(launched, platform);
+  return platform === 'win32'
+    // `finally` clears the variable even when the restore stops on a terminating error or Ctrl+C;
+    // try/finally reads the same in Windows PowerShell 5.1 and pwsh.
+    ? `\`try { $env:TWEAKCC_CC_INSTALLATION_PATH = ${quoted}; clodex patch --restore } `
+      + 'finally { Remove-Item Env:TWEAKCC_CC_INSTALLATION_PATH }` in PowerShell'
+    : `\`TWEAKCC_CC_INSTALLATION_PATH=${quoted} clodex patch --restore\``;
+}
 
 /** Whether a binary is an AOT-compiled Claude Code build, which has nothing to patch. */
 export function isAotCompiledClaudeBinary(path: string): boolean {
   try {
-    return classifyBunJavaScript(readBunJavaScriptModules(path), 0).aotCompiled;
+    return classifyBunJavaScript(readBunJavaScriptModuleLengths(path), 0).aotCompiled;
   } catch {
     return false;
   }
@@ -1347,12 +1445,24 @@ export function launchBinaryPatchState(
 /**
  * Cheap patch-state probe for `clodex claude`:
  *  - the clodex mod is in place and loaded for this launch (`modLoaded`): nothing to say, never a
- *    prompt. A planned mod that could not be written is not loaded, and the check speaks as below.
+ *    prompt.
  *  - the mod is left out because the binary is patched: silent when the patch is current, one
- *    notice when it was made for an older configuration.
- *  - otherwise (below the mod's floor, or the mod switched off), on a build that can be patched:
+ *    notice when it was made for an older configuration, whose restore command targets the
+ *    launched binary (`claudePath`).
+ *  - the mod is switched off and the launched binary is at the floor or of unknown version (as the
+ *    plan read it; never probed again here): one line says how to switch it back on, whatever the
+ *    favorites, and nothing more. The patch target never decides this: it may not be the binary
+ *    the launch starts.
+ *  - the mod was planned but could not be set up (`inject` not loaded, or `no-mod`): the launch
+ *    has already warned (`prepareClaudeModLaunch`), and its binary is at the floor or of unknown
+ *    version. An unknown version is read as at the floor, as the plan reads it, because patch advice
+ *    there is wrong for every release the mod covers: nothing more is said, never a prompt.
+ *  - a patch target at the mod's floor or newer is never offered the patch, and nothing is said:
+ *    only a launch below the floor gets that far, and the mod would not load into it anyway.
+ *  - with stdout reserved for an agent, nothing past the lines above is said, so nothing is read.
+ *  - otherwise (below the mod's floor), on a build that can be patched:
  *    - TTY: offer to patch (y/N); declining continues the launch.
- *    - non-TTY (or agent stdout mode): one-line notice, never prompt, never block.
+ *    - non-TTY: one-line notice, never prompt, never block.
  *    - concurrent launches: the lock loser prints a notice and continues.
  */
 export async function runLaunchPatchCheck(
@@ -1363,6 +1473,14 @@ export async function runLaunchPatchCheck(
     modLoaded?: boolean;
     /** The arguments Claude Code is started with. */
     args?: readonly string[];
+    /** The binary the launch starts, whose version `mod` carries when it read one. */
+    claudePath?: string;
+    /**
+     * The real path of the file `mod`'s version was read from (`planClaudeModLaunch`). The version
+     * is paired with this file, never with `claudePath` resolved again: a symlink an update
+     * repointed since would pair the old version with the new file.
+     */
+    versionFile?: string | null;
   } = {},
 ): Promise<void> {
   if (opts.modLoaded === true) return;
@@ -1371,15 +1489,40 @@ export async function runLaunchPatchCheck(
   if (isQueryOnlyLaunch(opts.args ?? [])) return;
   if (opts.mod?.kind === 'skip' && opts.mod.reason === 'patched') {
     if (opts.mod.patchState === 'stale-config' && !opts.agentStdout) {
-      console.error(pc.dim(`clodex: ${STALE_PATCH_WITH_MOD_NOTICE}`));
+      console.error(pc.dim(`clodex: ${stalePatchWithModNotice(opts.claudePath)}`));
     }
     return;
   }
+  if (opts.mod?.kind === 'inject' || (opts.mod?.kind === 'skip' && opts.mod.reason === 'no-mod')) return;
+  if (opts.mod?.kind === 'skip' && opts.mod.reason === 'switch-off' && reachesClaudeModFloor(opts.mod.version)) {
+    if (!opts.agentStdout) {
+      try {
+        const modSwitch = readClaudeModSwitch(process.env, loadPreferences().claudeMod);
+        if (modSwitch.kind === 'off') {
+          console.error(pc.dim(`clodex: ${claudeModSwitchedOffAdvice(modSwitch, getConfigPath())}`));
+        }
+      } catch {
+        // Advice must never break a launch.
+      }
+    }
+    return;
+  }
+  // Nothing below speaks or prompts with stdout reserved for an agent, so nothing below is run.
+  if (opts.agentStdout) return;
   try {
     const desired = buildDesiredPatchConfig();
     if (Object.keys(desired.config).length === 0) return; // nothing to patch
 
-    const target = resolveClaudeBinaryForPatch();
+    // The launch has read its own binary's version; when the file it read it from is the patch
+    // target too, it is not asked again.
+    const launchedVersion = opts.mod?.kind === 'skip' && (opts.mod.reason === 'switch-off' || opts.mod.reason === 'below-floor')
+      ? opts.mod.version
+      : null;
+    const target = resolveClaudeBinaryForPatch(
+      opts.versionFile && launchedVersion !== null
+        ? { path: opts.versionFile, version: launchedVersion }
+        : undefined,
+    );
     if (!target.ok) {
       // A patch check must never break a launch. "Not found" is silent (the user
       // may not use the patcher at all); every other resolution failure is worth
@@ -1407,6 +1550,11 @@ export async function runLaunchPatchCheck(
       binarySize: statSync(resolved.binaryPath).size,
     });
     if (state === 'current') return;
+    // From the floor the mod replaces the patch, and from 2.1.339 there is nothing to patch at all,
+    // so a patch target there is never offered the patch. Only a launch below the floor gets here
+    // (every launch at or above it, or of unknown version, returned above), and the mod would not
+    // load into that launch even switched on, so there is nothing to say about the switch either.
+    if (reachesClaudeModFloor(resolved.version)) return;
     // An AOT-compiled build has no JavaScript to patch: offering to patch it can only fail.
     if (isAotCompiledClaudeBinary(resolved.binaryPath)) return;
 

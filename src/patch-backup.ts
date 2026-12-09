@@ -64,6 +64,7 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { reachesClaudeModFloor } from './claude-mod-inject.js';
 
 /** Hex characters of the sha256 embedded in a content-addressed backup name. */
 export const BACKUP_SHA_PREFIX_LENGTH = 16;
@@ -460,13 +461,22 @@ export type ResolvedPristinePlan = Exclude<PristinePlan, { action: 'inspect' }>;
 /** Restoring pristine bytes either works from an established backup, or fails. */
 export type RestorePlan = Extract<PristinePlan, { action: 'restore' } | { action: 'error' }>;
 
+/**
+ * `patchTail`, the part of "reinstall Claude Code" advice that sends the user back to `clodex patch`,
+ * below the mod's floor only. From the floor clodex loads its Claude Code mod into a stock binary
+ * instead, so the advice stops at the reinstall. An unknown version is read as at the floor.
+ */
+export function afterReinstall(version: string | null, patchTail: string): string {
+  return reachesClaudeModFloor(version) ? '' : patchTail;
+}
+
 function noBackupMessage(facts: PristineFacts): string {
   const corrupt = facts.corruptBackups?.length
     ? ` (${facts.corruptBackups.length} backup file(s) for this version failed integrity checks and were ignored)`
     : '';
   return `clodex holds no pristine backup of claude ${facts.version} it can attribute to `
     + `${facts.binaryPath}: none was found in ${backupDir()}${corrupt}. If that binary is patched, `
-    + 'reinstall Claude Code to get a pristine one and run `clodex patch` again. If it was never '
+    + `reinstall Claude Code to get a pristine one${afterReinstall(facts.version, ' and run `clodex patch` again')}. If it was never `
     + 'patched, there is nothing to restore.';
 }
 
@@ -494,7 +504,7 @@ function recordedBackupGoneMessage(facts: PristineFacts, manifest: PatchManifest
   return `The patch manifest records ${named} as the pristine content of ${facts.binaryPath}, and clodex `
     + `cannot use it: it is missing from ${backupDir()}, failed its integrity check, or holds a `
     + `different claude version${corrupt}. ${others}`
-    + 'Reinstall Claude Code to get a pristine binary, then run `clodex patch`.';
+    + `Reinstall Claude Code to get a pristine binary${afterReinstall(facts.version, ', then run `clodex patch`')}.`;
 }
 
 /** A manifest for a DIFFERENT install cannot vouch for anything in the backup directory. */
@@ -551,7 +561,7 @@ function manifestContradictsRecordMessage(
     + 'reaches exactly this state — so clodex will not pick one. Delete whichever of these records is '
     + `stale to decide it: ${recorded.map(backup => installProvenancePath(backup.path, facts.binaryPath)).join(', ')}. `
     + `Or reinstall the Claude Code at ${facts.binaryPath} and delete both: a pristine install needs `
-    + 'no backup, and `clodex patch` will record its own.';
+    + `no backup${afterReinstall(facts.version, ', and `clodex patch` will record its own')}.`;
 }
 
 /** Bytes this machine has already handed to a DIFFERENT install, as a guess. */
@@ -718,8 +728,7 @@ function selectRestoreSource(facts: PristineFacts): RestorePlan {
           + 'They do not hold the same bytes, so clodex cannot tell which one is pristine. '
           + 'If this machine has more than one Claude Code install, both are probably genuine — one '
           + `per install — and deleting either one is a guess. Reinstall the Claude Code at `
-          + `${facts.binaryPath} instead: a pristine install needs no backup, and \`clodex patch\` `
-          + 'will record its own.',
+          + `${facts.binaryPath} instead: a pristine install needs no backup${afterReinstall(facts.version, ', and `clodex patch` will record its own')}.`,
       };
     }
     // Prefer a self-validating name when both spellings hold the same bytes.

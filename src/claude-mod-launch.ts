@@ -17,7 +17,7 @@ import {
   readShippedClaudeMod,
   type MaterialisedClaudeMod,
 } from './claude-mod-package.js';
-import { claudeVersionForLaunch } from './claude-version-cache.js';
+import { readClaudeVersionForLaunch } from './claude-version-cache.js';
 import { loadPreferences } from './config.js';
 import { launchBinaryPatchState } from './patcher.js';
 
@@ -26,24 +26,33 @@ import { launchBinaryPatchState } from './patcher.js';
  * and patch state, and the shipped mod. The version comes from the cache when the binary is the one
  * it records, and a probe's answer is recorded there, except on a dry run, which writes nothing. A
  * launch that only asks for the version or the help is not probed.
+ *
+ * `versionFile` is the real path of the file the version was read from (null when none was read,
+ * or the file changed while it was asked), for the patch check to pair with that version.
  */
 export async function planClaudeModLaunch(
   claudePath: string,
   options: { dryRun?: boolean; args?: readonly string[] } = {},
-): Promise<ClaudeModPlan> {
-  if (claudeModSwitchedOff(process.env, loadPreferences().claudeMod)) return { kind: 'skip', reason: 'switch-off' };
-  const version = isQueryOnlyLaunch(options.args ?? [])
-    ? null
-    : await claudeVersionForLaunch(claudePath, { write: options.dryRun !== true });
+): Promise<{ plan: ClaudeModPlan; versionFile: string | null }> {
+  // Read before the switch: a switched-off launch's advice depends on the version it starts.
+  const { version, file: versionFile } = isQueryOnlyLaunch(options.args ?? [])
+    ? { version: null, file: null }
+    : await readClaudeVersionForLaunch(claudePath, { write: options.dryRun !== true });
+  if (claudeModSwitchedOff(process.env, loadPreferences().claudeMod)) {
+    return { plan: { kind: 'skip', reason: 'switch-off', version }, versionFile };
+  }
   // Below the floor nothing is injected, so the patch state (a full hash of a patched binary) is
   // never read there.
-  if (version !== null && !reachesClaudeModFloor(version)) return { kind: 'skip', reason: 'below-floor', version };
-  return planClaudeMod({
+  if (version !== null && !reachesClaudeModFloor(version)) {
+    return { plan: { kind: 'skip', reason: 'below-floor', version }, versionFile };
+  }
+  const plan = planClaudeMod({
     switchedOff: false,
     version,
     patchState: launchBinaryPatchState(claudePath, version),
     shipped: readShippedClaudeMod(),
   });
+  return { plan, versionFile };
 }
 
 /**

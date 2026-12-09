@@ -18,7 +18,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { probeClaudeVersion, TASKKILL_TIMEOUT_MS } from '../src/claude-binary.js';
-import { claudeVersionCachePath, claudeVersionForLaunch, isNativeClaudeCodeBinary } from '../src/claude-version-cache.js';
+import {
+  claudeVersionCachePath,
+  claudeVersionForLaunch,
+  isNativeClaudeCodeBinary,
+  readClaudeVersionForLaunch,
+} from '../src/claude-version-cache.js';
 import { buildBunBlob } from './bun-blob-fixture.js';
 
 // What the launcher's exit would cut off: every canceller registered, and whether it was withdrawn.
@@ -384,5 +389,31 @@ describe('claudeVersionForLaunch', () => {
     writeFileSync(forwarder, '@echo off\r\n"C:\\tools\\claude\\2.1.340\\claude.exe" %*\r\n');
     expect(isNativeClaudeCodeBinary(forwarder)).toBe(false);
     expect(isNativeClaudeCodeBinary(join(root, 'missing'))).toBe(false);
+  });
+});
+
+describe('readClaudeVersionForLaunch', () => {
+  it('names the real file the version was read from, probed or cached', async () => {
+    const claude = fakeClaude('claude', '2.1.340');
+    const link = join(root, 'link');
+    symlinkSync(claude, link);
+    expect(await readClaudeVersionForLaunch(link, { env })).toEqual({ version: '2.1.340', file: claude });
+    expect(await readClaudeVersionForLaunch(link, { env })).toEqual({ version: '2.1.340', file: claude });
+    expect(runs(claude)).toBe(1);
+  });
+
+  it('names no file when the symlink is repointed while the version is asked', async () => {
+    const next = fakeClaude('next', '2.1.341');
+    const link = join(root, 'link');
+    const moving = join(root, 'moving');
+    // Answers, and repoints the symlink it was started through, as an update landing then would.
+    writeFileSync(moving, [
+      '#!/bin/sh',
+      `ln -sfn ${JSON.stringify(next)} ${JSON.stringify(link)}`,
+      'echo "2.1.323 (Claude Code)"',
+      '',
+    ].join('\n'), { mode: 0o755 });
+    symlinkSync(moving, link);
+    expect(await readClaudeVersionForLaunch(link, { env })).toEqual({ version: '2.1.323', file: null });
   });
 });

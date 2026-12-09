@@ -439,7 +439,8 @@ ${pc.bold('Root options:')}
 ${pc.bold('Commands:')}
   claude      Launch Claude Code bridged to configured model providers
   server      Run a foreground gateway (endpoint or proxy mode)
-  patch       Patch the Claude Code binary so clodex models are first-class
+  patch       Deprecated: patch Claude Code below 2.1.324 so clodex models are
+              first-class (2.1.324 and later use clodex's Claude Code mod)
   models      Manage favorite models and aliases (max ${MAX_MODEL_CATALOG})
   favorites   Alias for models
   providers   Add or sign in to model providers
@@ -461,7 +462,6 @@ ${pc.bold('Examples:')}
   clodex claude
   clodex claude --proxy
   clodex models
-  clodex patch
   clodex server
   clodex claude -c
   clodex claude -- --print "hello"`;
@@ -494,7 +494,8 @@ ${pc.bold('Options:')}
                saved. It reaches Claude Code through the exported catalog, so a
                binary patched by clodex patch keeps its baked window until you
                save the stop with clodex models --context <model=stop> --save
-               and re-run clodex patch
+               and, below Claude Code 2.1.324, re-run clodex patch (from 2.1.324,
+               run clodex patch --restore so the mod loads instead)
   --help       Show this command help
   --version    Show version
 
@@ -519,7 +520,9 @@ ${pc.bold('Proxy mode:')}
   Claude Code with its normal Anthropic login. Favorite clodex models are
   available by typing /model clodex:<provider-id>:<model-id>.
   Save short names with clodex models --alias, and run --list to print them.
-  Run clodex patch to make those names first-class inside Claude Code.
+  On Claude Code 2.1.324 and later, clodex loads its Claude Code mod so agents
+  can use those names too. On older versions, run clodex patch to make them
+  first-class inside Claude Code.
 
 ${pc.bold(CONTEXT_GUARD_HELP_TITLE)}
 ${CONTEXT_GUARD_HELP_BODY}
@@ -666,8 +669,10 @@ ${pc.bold('Behavior:')}
 ${pc.bold('How it works:')}
   claude and server use the global favorites list.
   Favorites appear in the /model switch menu (endpoint mode) and are routable
-  by name in proxy mode. clodex patch bakes favorites + aliases into the
-  Claude Code binary so they pass model validation and report real context.
+  by name in proxy mode. On Claude Code 2.1.324 and later, clodex's Claude
+  Code mod lets agents use them with no change to the binary. Below 2.1.324,
+  the deprecated clodex patch bakes favorites + aliases into the Claude Code
+  binary so they pass model validation and report real context.
 
 ${pc.bold('Context stops and cost:')}
   Some providers price large prompts in bands: GPT-5.6 and GPT-6 bill the full request at
@@ -693,6 +698,15 @@ Patch the installed Claude Code binary so clodex favorites and aliases are
 first-class: accepted by the Agent tool, listed in /model, resolved to their
 real ids, and reporting the correct context window.
 
+${pc.bold('Deprecated:')} clodex patch will be removed in a future release.
+  From Claude Code 2.1.324, clodex claude and clodex-claude load clodex's
+  Claude Code mod instead, which changes nothing in the binary, and leave it
+  out of a binary that carries a clodex patch: run clodex patch --restore to
+  return to stock. The mod can be switched off with "claudeMod": "off" in
+  ~/.clodex/config.json or CLODEX_CLAUDE_MOD=off. From 2.1.339 Claude Code is
+  compiled ahead of time and contains no JavaScript to patch, so clodex patch
+  says so and changes nothing.
+
 ${pc.bold('Usage:')}
   clodex patch
   clodex patch --restore
@@ -716,12 +730,15 @@ ${pc.bold('Behavior:')}
   Local patches execute after the built-ins as an all-or-none set. Enabling
   them executes trusted JavaScript from local-patches.mjs with your full user
   permissions. Local failures are reported but never block the built-ins.
-  Run clodex patch again after every claude update.
+  Below Claude Code 2.1.324, run clodex patch again after every claude update.
 
   An editor launching Claude Code through clodex-claude runs this patched
   install only when its Claude Code extension is the same build. When an
-  installed extension is a different version, clodex patch warns and prints the
-  commands that align them. Editors checked:
+  installed extension below 2.1.324 is a different version, clodex patch warns
+  and prints the commands that align them. From 2.1.324 clodex-claude loads
+  the mod into the extension's own Claude Code instead, so clodex patch says
+  nothing, or, with the mod switched off, how to switch it back on.
+  Editors checked:
     ${CHECKED_EDITORS_DESCRIPTION}`;
 }
 
@@ -750,9 +767,12 @@ ${pc.bold('Behavior:')}
   a running clodex server --proxy. Node and Claude Code are tied to the launcher
   with a Windows job object so that cancelling a chat leaves no stray processes;
   if Windows refuses the job object the launcher says so on stderr and runs anyway.
-  As on macOS and Linux, clodex-claude then runs your clodex-patched install in
-  place of the bundled claude.exe when the two builds match, so clodex models
-  appear in the extension's model picker; re-run clodex patch after updates.
+  As on macOS and Linux, clodex-claude loads clodex's Claude Code mod into the
+  extension's Claude Code 2.1.324 or later, so agents can use clodex models.
+  When you have a clodex-patched install of the same build, it runs that in
+  place of the bundled claude.exe instead, without the mod, so clodex models
+  appear in the extension's model picker; below 2.1.324, re-run clodex patch
+  after updates.
   Like clodex patch, it warns when an installed Claude Code extension is a
   different version from the Claude Code clodex last patched.
 
@@ -1464,10 +1484,10 @@ export async function runClaudeCommand(parsed: ParsedArgs): Promise<number> {
   });
 
   // clodex's Claude Code mod, from this package, on Claude Code 2.1.324 and later. It replaces the
-  // patch, so the launch-time patch check stays quiet only where the mod is loaded: it is put in
-  // place first, and a mod that could not be written leaves the check to speak as before. A dry run
-  // writes nothing, so its preview follows the plan.
-  const modPlan = await planClaudeModLaunch(claudePath, { dryRun, args: claudeArgs });
+  // patch, so the launch-time patch check never offers the patch from the mod's floor: it is put in
+  // place first, and a mod that could not be written has its own warning. A dry run writes nothing,
+  // so its preview follows the plan.
+  const { plan: modPlan, versionFile } = await planClaudeModLaunch(claudePath, { dryRun, args: claudeArgs });
   const mod = dryRun ? null : prepareClaudeModLaunch(modPlan, reportLaunchProblem(agentStdout));
   await runLaunchPatchCheck({
     agentStdout,
@@ -1475,6 +1495,8 @@ export async function runClaudeCommand(parsed: ParsedArgs): Promise<number> {
     mod: modPlan,
     modLoaded: dryRun ? modPlan.kind === 'inject' : mod !== null,
     args: claudeArgs,
+    claudePath,
+    versionFile,
   });
 
   if (bridgeMode === 'proxy') {

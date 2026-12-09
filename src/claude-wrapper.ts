@@ -53,12 +53,14 @@ import {
 import {
   finalizeWrapperTarget,
   prepareWrapperTarget,
+  withFallbackAdvice,
   type WrapperTargetDecision,
 } from './wrapper-target.js';
 import {
   MOD_SETUP_FAILED_NOTICE,
   SERVER_PREDATES_MOD_NOTICE,
   wrapperClaudeModLaunch,
+  wrapperFallbackAdvice,
   type WrapperLaunch,
 } from './wrapper-claude-mod.js';
 import { modReplacesPatchedCopy } from './wrapper-substitution-gate.js';
@@ -248,11 +250,12 @@ async function main(): Promise<void> {
   }
   launch ??= await prepareLaunch(claudePath!, substitution);
   const chat = wrapperInvocationIsChat(claudeArgs) || process.stderr.isTTY === true;
-  // The fallback notice tells the user to re-run `clodex patch`, which is wrong advice where the
-  // mod is loaded instead — only once it is actually in place: a mod that could not be written
-  // leaves the launch unpatched and without it, and the notice stands.
-  if (substitution?.notice && wrapperInvocationIsChat(claudeArgs) && !launch.modLoaded) {
-    emitPreExecNotice(substitution.notice);
+  // The fallback notice is dropped where the mod is loaded instead, and where it was wanted but
+  // could not be set up (only ever at the mod's floor), whose warning below is all that is said.
+  // Elsewhere the notice stands, and advises `clodex patch` only below the floor
+  // (`wrapperFallbackAdvice`).
+  if (substitution?.notice && wrapperInvocationIsChat(claudeArgs) && !launch.modLoaded && !launch.modSetupFailed) {
+    emitPreExecNotice(withFallbackAdvice(substitution.notice, wrapperFallbackAdvice(launch, process.env)));
   }
   if (launch.modSetupFailed && chat) emitPreExecNotice(MOD_SETUP_FAILED_NOTICE);
   if (launch.serverPredatesMod && chat) emitPreExecNotice(SERVER_PREDATES_MOD_NOTICE);

@@ -3,6 +3,7 @@
 // the patched-binary skip, and what the patch check may say in each case.
 
 import * as p from '@clack/prompts';
+import { execFileSync } from 'node:child_process';
 import {
   chmodSync,
   copyFileSync,
@@ -18,6 +19,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { stripVTControlCharacters } from 'node:util';
 import { buildClaudeMod } from '../scripts/build-claude-mod.mjs';
 import { planClaudeModLaunch, prepareClaudeModLaunch } from '../src/claude-mod-launch.js';
 import {
@@ -25,7 +27,7 @@ import {
   readPatchManifest,
   runLaunchPatchCheck,
   runPatchCommand,
-  STALE_PATCH_WITH_MOD_NOTICE,
+  stalePatchWithModNotice,
 } from '../src/patcher.js';
 import { getPatchManifestPath } from '../src/patch-manifest.js';
 import { buildFakeNativeClaude } from './bun-blob-fixture.js';
@@ -95,12 +97,22 @@ function writeFakeClaude(path: string, version: string, bundle = PRISTINE_BUNDLE
   writeFileSync(
     path,
     '#!/bin/sh\nif [ -n "$FAKE_CLAUDE_RUNS" ]; then echo "$1" >> "$FAKE_CLAUDE_RUNS"; fi\n'
-      + `if [ "$1" = "--version" ]; then echo "${version} (Claude Code)"; exit 0; fi\nexit 1\n`
+      + `if [ "$1" = "--version" ]; then echo run >> ${JSON.stringify(`${path}.runs`)}; `
+      + `echo "${version} (Claude Code)"; exit 0; fi\nexit 1\n`
       + hoisted.sentinel + bundle,
     { mode: 0o755 },
   );
   chmodSync(path, 0o755);
   return realpathSync(path);
+}
+
+/** How many times `--version` was asked of a fake `writeFakeClaude` wrote at `path`. */
+function versionRuns(path: string): number {
+  try {
+    return readFileSync(`${path}.runs`, 'utf8').split('\n').filter(Boolean).length;
+  } catch {
+    return 0;
+  }
 }
 
 /** A native install: the versioned file, and `~/.local/bin/claude`, which the patcher targets. */
@@ -112,6 +124,19 @@ function installClaude(version: string, bundle?: string): string {
   symlinkSync(real, link);
   return real;
 }
+
+/** A launched binary apart from the patch target (`~/.local/bin/claude`), as `CLODEX_CLAUDE_PATH` gives. */
+function launchedClaude(version: string | null): string {
+  const path = join(home, 'launched', version ?? 'unreadable', 'claude');
+  if (version !== null) return writeFakeClaude(path, version);
+  mkdirSync(join(path, '..'), { recursive: true });
+  writeFileSync(path, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  return realpathSync(path);
+}
+
+const SWITCH_ON_ADVICE = 'clodex: from Claude Code 2.1.324, clodex\'s Claude Code mod replaces `clodex patch` so '
+  + 'agents can use clodex models, but the mod is switched off. To switch it back on, unset '
+  + 'CLODEX_CLAUDE_MOD (it is `off` here) wherever it is set, or set it to `on`.';
 
 function saveConfig(extra: Record<string, unknown> = {}, alias = 'sol'): void {
   mkdirSync(clodexHome, { recursive: true });
@@ -149,7 +174,7 @@ beforeEach(() => {
   saveConfig();
   errors = [];
   vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
-    errors.push(args.map(String).join(' '));
+    errors.push(stripVTControlCharacters(args.map(String).join(' ')));
   });
   for (const level of ['info', 'warn', 'error', 'success', 'step', 'message'] as const) {
     vi.spyOn(p.log, level).mockImplementation(() => {});
@@ -171,12 +196,24 @@ afterEach(() => {
  * What the launch decides and what its patch check says, on a terminal or not: the mod is put in
  * place first, as `clodex claude` does, and the check is told whether that worked.
  */
-async function launchCheck(claudePath: string, interactive: boolean, args: readonly string[] = []) {
+async function launchCheck(
+  claudePath: string,
+  interactive: boolean,
+  opts: { args?: readonly string[]; agentStdout?: boolean } = {},
+) {
+  const args = opts.args ?? [];
   setTty(interactive);
-  const plan = await planClaudeModLaunch(claudePath, { args });
+  const { plan, versionFile } = await planClaudeModLaunch(claudePath, { args });
   const reported: string[] = [];
   const mod = prepareClaudeModLaunch(plan, message => reported.push(message));
-  await runLaunchPatchCheck({ mod: plan, modLoaded: mod !== null, args });
+  await runLaunchPatchCheck({
+    mod: plan,
+    modLoaded: mod !== null,
+    args,
+    claudePath,
+    versionFile,
+    agentStdout: opts.agentStdout ?? false,
+  });
   return { plan, mod, reported, prompted: hoisted.confirm.mock.calls.length > 0, said: errors.join('\n') };
 }
 
@@ -191,32 +228,54 @@ describe('launch decision and patch check, by version and switch', () => {
     }
   });
 
-  it('offers the patch as before when the planned mod could not be put in place', async () => {
-    const claude = installClaude('2.1.340');
+  it('leaves a planned mod that could not be put in place to its own warning, and never offers the patch', async () => {
+    installClaude('2.1.323');
+    const claude = launchedClaude('2.1.340');
     // A file where the mod home should be: nothing can be published under it.
     writeFileSync(join(clodexHome, 'claude-mod'), 'not a folder');
-    const offTerminal = await launchCheck(claude, false);
-    expect(offTerminal.plan.kind).toBe('inject');
-    expect(offTerminal.mod).toBeNull();
-    expect(offTerminal.reported).toEqual([expect.stringContaining('could not set up clodex\'s Claude Code mod')]);
-    expect(offTerminal.said).toMatch(/not patched for your favorites — run `clodex patch`/);
-    expect(offTerminal.prompted).toBe(false);
+    for (const interactive of [false, true]) {
+      const result = await launchCheck(claude, interactive);
+      expect(result.plan.kind).toBe('inject');
+      expect(result.mod).toBeNull();
+      expect(result.reported).toEqual([expect.stringContaining('could not set up clodex\'s Claude Code mod')]);
+      expect(result.said).toBe('');
+      expect(result.prompted).toBe(false);
+    }
+  });
 
-    const onTerminal = await launchCheck(claude, true);
-    expect(onTerminal.mod).toBeNull();
-    expect(onTerminal.prompted).toBe(true);
-    expect(hoisted.confirm.mock.calls[0]?.[0]).toMatchObject({ message: expect.stringContaining('Patch now?') });
+  it('treats a binary whose version cannot be read as at the floor when its mod could not be put in place', async () => {
+    // The patch target is the same unreadable binary, so a check that went on to it would say why
+    // it cannot patch it.
+    const path = join(home, '.local', 'bin', 'claude');
+    mkdirSync(join(path, '..'), { recursive: true });
+    writeFileSync(path, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    writeFileSync(join(clodexHome, 'claude-mod'), 'not a folder');
+    for (const interactive of [false, true]) {
+      const result = await launchCheck(realpathSync(path), interactive);
+      expect(result.plan.kind).toBe('inject');
+      expect(result.mod).toBeNull();
+      expect(result.reported).toEqual([expect.stringContaining('could not set up clodex\'s Claude Code mod')]);
+      expect(result.said).toBe('');
+      expect(result.prompted).toBe(false);
+    }
   });
 
   it('reports a package that carries no usable mod as the same failure', async () => {
-    const claude = installClaude('2.1.340');
+    // The patch target is below the floor and unpatched, so only the `no-mod` guard keeps the check
+    // from offering to patch it.
+    installClaude('2.1.323');
+    const claude = launchedClaude('2.1.340');
     const shipped = hoisted.shippedDir;
     hoisted.shippedDir = join(buildRoot, 'no-such-mod');
     try {
-      const result = await launchCheck(claude, false);
-      expect(result.plan).toEqual({ kind: 'skip', reason: 'no-mod' });
-      expect(result.mod).toBeNull();
-      expect(result.reported).toEqual([expect.stringContaining('could not set up clodex\'s Claude Code mod')]);
+      for (const interactive of [false, true]) {
+        const result = await launchCheck(claude, interactive);
+        expect(result.plan).toEqual({ kind: 'skip', reason: 'no-mod' });
+        expect(result.mod).toBeNull();
+        expect(result.reported).toEqual([expect.stringContaining('could not set up clodex\'s Claude Code mod')]);
+        expect(result.said).toBe('');
+        expect(result.prompted).toBe(false);
+      }
     } finally {
       hoisted.shippedDir = shipped;
     }
@@ -225,7 +284,7 @@ describe('launch decision and patch check, by version and switch', () => {
   it('reports nothing when the mod is switched off', async () => {
     process.env.CLODEX_CLAUDE_MOD = 'off';
     const result = await launchCheck(installClaude('2.1.340'), false);
-    expect(result.plan).toEqual({ kind: 'skip', reason: 'switch-off' });
+    expect(result.plan).toEqual({ kind: 'skip', reason: 'switch-off', version: '2.1.340' });
     expect(result.reported).toEqual([]);
   });
 
@@ -246,19 +305,34 @@ describe('launch decision and patch check, by version and switch', () => {
       ];
       for (const setup of setups) {
         setup();
-        // Control: a chat launch is probed by the check and offered the patch.
-        const chat = await launchCheck(claude, true, ['-p', 'hi']);
-        expect(chat.prompted).toBe(true);
+        // Control: a chat launch is probed (from 2.1.324 it is offered no patch, only advice).
+        await launchCheck(claude, true, { args: ['-p', 'hi'] });
         expect(probes()).toContain('--version');
         hoisted.confirm.mockClear();
+        errors.length = 0;
         for (const flag of ['--version', '-v', '-V', '--help', '-h']) {
           for (const interactive of [true, false]) {
-            const query = await launchCheck(claude, interactive, [flag]);
+            const query = await launchCheck(claude, interactive, { args: [flag] });
             expect(query.prompted, flag).toBe(false);
             expect(query.said, flag).not.toContain('clodex patch');
             expect(probes(), flag).toEqual([]);
           }
         }
+      }
+      // Below 2.1.324 the check still offers the patch to a chat launch, and to no query launch.
+      delete process.env.CLODEX_CLAUDE_MOD;
+      const legacy = installClaude('2.1.323');
+      probes();
+      const chat = await launchCheck(legacy, true, { args: ['-p', 'hi'] });
+      expect(chat.prompted).toBe(true);
+      expect(probes()).toContain('--version');
+      hoisted.confirm.mockClear();
+      errors.length = 0;
+      for (const flag of ['--version', '-v', '-V', '--help', '-h']) {
+        const query = await launchCheck(legacy, true, { args: [flag] });
+        expect(query.prompted, flag).toBe(false);
+        expect(query.said, flag).toBe('');
+        expect(probes(), flag).toEqual([]);
       }
     } finally {
       delete process.env.FAKE_CLAUDE_RUNS;
@@ -283,23 +357,38 @@ describe('launch decision and patch check, by version and switch', () => {
     expect(hoisted.confirm.mock.calls[0]?.[0]).toMatchObject({ message: expect.stringContaining('Patch now?') });
   });
 
-  it('with the switch off, behaves as before on a JavaScript build', async () => {
+  it('with the switch off at the floor, says how to switch it back on and never offers the patch', async () => {
     const claude = installClaude('2.1.340');
     process.env.CLODEX_CLAUDE_MOD = 'off';
-    const result = await launchCheck(claude, true);
-    expect(result.plan).toEqual({ kind: 'skip', reason: 'switch-off' });
-    expect(result.prompted).toBe(true);
+    for (const interactive of [false, true]) {
+      const result = await launchCheck(claude, interactive);
+      expect(result.plan).toEqual({ kind: 'skip', reason: 'switch-off', version: '2.1.340' });
+      expect(result.prompted).toBe(false);
+      expect(result.said).toBe(SWITCH_ON_ADVICE);
+      errors.length = 0;
+    }
   });
 
-  it('with the switch off in config.json, behaves as before too', async () => {
-    const claude = installClaude('2.1.340');
-    saveConfig({ claudeMod: 'off' });
+  it('with the switch off in config.json, names the file to change', async () => {
+    const claude = installClaude('2.1.324');
+    saveConfig({ claudeMod: false });
     const result = await launchCheck(claude, false);
-    expect(result.plan).toEqual({ kind: 'skip', reason: 'switch-off' });
-    expect(result.said).toMatch(/not patched for your favorites/);
+    expect(result.plan).toEqual({ kind: 'skip', reason: 'switch-off', version: '2.1.324' });
+    expect(result.said).toContain(`remove \`"claudeMod": false\` from ${join(clodexHome, 'config.json')}`);
+    expect(result.said).not.toMatch(/run `clodex patch`/);
   });
 
-  it('with the switch off, says nothing about an AOT build, which has nothing to patch', async () => {
+  it('with the switch off below the floor, offers the patch as before', async () => {
+    const claude = installClaude('2.1.323');
+    process.env.CLODEX_CLAUDE_MOD = 'off';
+    const offTerminal = await launchCheck(claude, false);
+    expect(offTerminal.plan).toEqual({ kind: 'skip', reason: 'switch-off', version: '2.1.323' });
+    expect(offTerminal.said).toMatch(/not patched for your favorites — run `clodex patch`/);
+    const onTerminal = await launchCheck(claude, true);
+    expect(onTerminal.prompted).toBe(true);
+  });
+
+  it('with the switch off, says how to switch it back on for an AOT build, which has nothing to patch', async () => {
     const path = join(home, '.local', 'share', 'claude', 'versions', '2.1.340');
     mkdirSync(join(path, '..'), { recursive: true });
     writeFileSync(path, buildFakeNativeClaude('2.1.340', [
@@ -310,16 +399,87 @@ describe('launch decision and patch check, by version and switch', () => {
     symlinkSync(path, join(home, '.local', 'bin', 'claude'));
     process.env.CLODEX_CLAUDE_MOD = 'off';
     const result = await launchCheck(realpathSync(path), true);
-    expect(result.plan).toEqual({ kind: 'skip', reason: 'switch-off' });
+    expect(result.plan).toMatchObject({ kind: 'skip', reason: 'switch-off' });
     expect(result.prompted).toBe(false);
-    expect(result.said).toBe('');
+    expect(result.said).toMatch(/^clodex: from Claude Code 2\.1\.324, .* To switch it back on, unset CLODEX_CLAUDE_MOD/);
+  });
+
+  describe('with the switch off, the launched binary decides, never the patch target', () => {
+    it('says how to switch the mod on for a launched 2.1.340 while the patch target is 2.1.323', async () => {
+      installClaude('2.1.323');
+      process.env.CLODEX_CLAUDE_MOD = 'off';
+      for (const interactive of [false, true]) {
+        const result = await launchCheck(launchedClaude('2.1.340'), interactive);
+        expect(result.plan).toEqual({ kind: 'skip', reason: 'switch-off', version: '2.1.340' });
+        expect(result.prompted).toBe(false);
+        expect(result.said).toBe(SWITCH_ON_ADVICE);
+        errors.length = 0;
+      }
+    });
+
+    it('treats a launched binary whose version cannot be read as at the floor', async () => {
+      installClaude('2.1.323');
+      process.env.CLODEX_CLAUDE_MOD = 'off';
+      const result = await launchCheck(launchedClaude(null), true);
+      expect(result.plan).toEqual({ kind: 'skip', reason: 'switch-off', version: null });
+      expect(result.prompted).toBe(false);
+      expect(result.said).toBe(SWITCH_ON_ADVICE);
+    });
+
+    it('says nothing about a patch target that cannot be read', async () => {
+      const target = join(home, '.local', 'bin', 'claude');
+      mkdirSync(join(target, '..'), { recursive: true });
+      writeFileSync(target, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+      process.env.CLODEX_CLAUDE_MOD = 'off';
+      const result = await launchCheck(launchedClaude('2.1.340'), false);
+      expect(result.said).toBe(SWITCH_ON_ADVICE);
+    });
+
+    it('says how to switch the mod on with no favorites', async () => {
+      installClaude('2.1.323');
+      saveConfig({ favoriteModels: [], modelAliases: [] });
+      process.env.CLODEX_CLAUDE_MOD = 'off';
+      const result = await launchCheck(launchedClaude('2.1.340'), false);
+      expect(result.said).toBe(SWITCH_ON_ADVICE);
+    });
+
+    it('says nothing about a patch target at the floor, for a launched binary below it', async () => {
+      // The launch is below the floor, so the mod would not load into it even switched on: the
+      // switch is not the remedy. And the patch target is at the floor, so it is never offered.
+      installClaude('2.1.340');
+      process.env.CLODEX_CLAUDE_MOD = 'off';
+      for (const interactive of [false, true]) {
+        const result = await launchCheck(launchedClaude('2.1.323'), interactive);
+        expect(result.plan).toEqual({ kind: 'skip', reason: 'switch-off', version: '2.1.323' });
+        expect(result.prompted).toBe(false);
+        expect(result.said).toBe('');
+      }
+    });
+
+    it('offers the patch as before for a launched binary below the floor', async () => {
+      installClaude('2.1.323');
+      process.env.CLODEX_CLAUDE_MOD = 'off';
+      const result = await launchCheck(launchedClaude('2.1.323'), false);
+      expect(result.plan).toEqual({ kind: 'skip', reason: 'switch-off', version: '2.1.323' });
+      expect(result.said).toMatch(/not patched for your favorites — run `clodex patch`/);
+    });
+  });
+
+  it('with the mod on, never offers to patch a patch target at the floor for a launched binary below it', async () => {
+    installClaude('2.1.340');
+    for (const interactive of [false, true]) {
+      const result = await launchCheck(launchedClaude('2.1.323'), interactive);
+      expect(result.plan).toEqual({ kind: 'skip', reason: 'below-floor', version: '2.1.323' });
+      expect(result.prompted).toBe(false);
+      expect(result.said).toBe('');
+    }
   });
 
   it('gives the mod to a binary whose version cannot be read', async () => {
     const path = join(home, 'broken', 'claude');
     mkdirSync(join(path, '..'), { recursive: true });
     writeFileSync(path, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
-    expect((await planClaudeModLaunch(path)).kind).toBe('inject');
+    expect((await planClaudeModLaunch(path)).plan.kind).toBe('inject');
   });
 });
 
@@ -347,7 +507,10 @@ describe('patched-binary skip', () => {
     expect(result.plan).toEqual({ kind: 'skip', reason: 'patched', patchState: 'stale-config' });
     expect(result.prompted).toBe(false);
     expect(errors).toHaveLength(1);
-    expect(result.said).toContain(STALE_PATCH_WITH_MOD_NOTICE);
+    expect(result.said).toBe('clodex: this Claude Code binary carries an out-of-date clodex patch, and clodex '
+      + 'does not load its Claude Code mod into a patched binary. Run `clodex patch --restore` to return '
+      + 'Claude Code to stock so the mod can load.');
+    expect(result.said).not.toMatch(/`clodex patch`(?! --restore)/);
   });
 
   it('counts a symlink to the patched binary as that binary', async () => {
@@ -356,7 +519,7 @@ describe('patched-binary skip', () => {
     mkdirSync(join(alias, '..'), { recursive: true });
     symlinkSync(claude, alias);
     expect(launchBinaryPatchState(alias, '2.1.340')).toBe('current');
-    expect(await planClaudeModLaunch(alias)).toMatchObject({ kind: 'skip', reason: 'patched' });
+    expect((await planClaudeModLaunch(alias)).plan).toMatchObject({ kind: 'skip', reason: 'patched' });
   });
 
   it('gives the mod to a copy of the binary at another path', async () => {
@@ -366,7 +529,7 @@ describe('patched-binary skip', () => {
     copyFileSync(claude, copy);
     chmodSync(copy, 0o755);
     expect(launchBinaryPatchState(copy, '2.1.340')).toBe('not-patched');
-    expect((await planClaudeModLaunch(copy)).kind).toBe('inject');
+    expect((await planClaudeModLaunch(copy)).plan.kind).toBe('inject');
   });
 
   it('gives the mod to a same-size replacement of the patched binary', async () => {
@@ -378,7 +541,7 @@ describe('patched-binary skip', () => {
     writeFileSync(claude, bytes, { mode: 0o755 });
     expect(readFileSync(claude).length).toBe(readPatchManifest()?.patchedSize);
     expect(launchBinaryPatchState(claude, '2.1.340')).toBe('not-patched');
-    expect((await planClaudeModLaunch(claude)).kind).toBe('inject');
+    expect((await planClaudeModLaunch(claude)).plan.kind).toBe('inject');
   });
 
   it('gives the mod to a binary whose manifest records no digest, though path, version and size match', async () => {
@@ -390,7 +553,7 @@ describe('patched-binary skip', () => {
     writeFileSync(getPatchManifestPath(), JSON.stringify(manifest));
     expect(readPatchManifest()).toMatchObject({ binaryPath: claude, patchedSize: readFileSync(claude).length });
     expect(launchBinaryPatchState(claude, '2.1.340')).toBe('not-patched');
-    expect((await planClaudeModLaunch(claude)).kind).toBe('inject');
+    expect((await planClaudeModLaunch(claude)).plan.kind).toBe('inject');
   });
 
   it('never reads a patched binary below the floor, which keeps its patch', async () => {
@@ -401,5 +564,152 @@ describe('patched-binary skip', () => {
     expect(result.plan).toEqual({ kind: 'skip', reason: 'below-floor', version: '2.1.323' });
     expect(result.prompted).toBe(false);
     expect(result.said).toBe('');
+  });
+});
+
+describe('the launched binary is asked its version once per launch', () => {
+  it('with the switch off, when the launched binary is the patch target below the floor', async () => {
+    const claude = installClaude('2.1.323');
+    process.env.CLODEX_CLAUDE_MOD = 'off';
+    const result = await launchCheck(claude, false);
+    expect(result.said).toMatch(/not patched for your favorites — run `clodex patch`/);
+    expect(versionRuns(claude)).toBe(1);
+  });
+
+  it('with the mod on, when the launched binary is the patch target below the floor', async () => {
+    const claude = installClaude('2.1.323');
+    const result = await launchCheck(claude, false);
+    expect(result.plan).toEqual({ kind: 'skip', reason: 'below-floor', version: '2.1.323' });
+    expect(result.said).toMatch(/not patched for your favorites — run `clodex patch`/);
+    expect(versionRuns(claude)).toBe(1);
+  });
+
+  it('with stdout reserved for an agent, says nothing and asks no patch target anything', async () => {
+    const target = installClaude('2.1.323');
+    const claude = launchedClaude('2.1.323');
+    for (const modSwitch of ['off', 'on']) {
+      process.env.CLODEX_CLAUDE_MOD = modSwitch;
+      rmSync(`${claude}.runs`, { force: true });
+      const result = await launchCheck(claude, true, { agentStdout: true });
+      expect(result.said).toBe('');
+      expect(result.prompted).toBe(false);
+      expect(versionRuns(claude)).toBe(1);
+      expect(versionRuns(target)).toBe(0);
+    }
+  });
+
+  it('pairs the version with the file it was read from, when an update repoints the symlink before the check', async () => {
+    const old = installClaude('2.1.323');
+    const link = join(home, '.local', 'bin', 'claude');
+    for (const modSwitch of ['on', 'off']) {
+      installClaude('2.1.323');
+      process.env.CLODEX_CLAUDE_MOD = modSwitch;
+      setTty(true);
+      const { plan, versionFile } = await planClaudeModLaunch(link);
+      expect(plan).toMatchObject({ version: '2.1.323' });
+      expect(versionFile).toBe(old);
+      // An update lands between the version read and the patch check.
+      const updated = installClaude('2.1.337');
+      rmSync(`${updated}.runs`, { force: true });
+      await runLaunchPatchCheck({ mod: plan, modLoaded: false, claudePath: link, versionFile });
+      expect(errors.join('\n')).not.toMatch(/clodex patch/);
+      expect(hoisted.confirm).not.toHaveBeenCalled();
+      expect(versionRuns(updated)).toBe(1);
+    }
+  });
+
+  it('asks a separate patch target its own version', async () => {
+    const target = installClaude('2.1.323');
+    const claude = launchedClaude('2.1.323');
+    process.env.CLODEX_CLAUDE_MOD = 'off';
+    const result = await launchCheck(claude, false);
+    expect(result.said).toMatch(/not patched for your favorites — run `clodex patch`/);
+    expect(versionRuns(claude)).toBe(1);
+    expect(versionRuns(target)).toBe(1);
+  });
+});
+
+describe('the out-of-date patch notice restores the binary the launch starts', () => {
+  const notice = (command: string) => 'clodex: this Claude Code binary carries an out-of-date clodex patch, '
+    + `and clodex does not load its Claude Code mod into a patched binary. Run ${command} to return `
+    + 'Claude Code to stock so the mod can load.';
+
+  /** A patched 2.1.340 that `CLODEX_CLAUDE_PATH` launches, apart from `~/.local/bin/claude`. */
+  async function patchedElsewhere(): Promise<{ launched: string; pristine: Buffer; other: string; otherBytes: Buffer }> {
+    const other = installClaude('2.1.340');
+    const launched = writeFakeClaude(join(home, 'it\'s launched', 'claude'), '2.1.340');
+    const pristine = readFileSync(launched);
+    process.env.TWEAKCC_CC_INSTALLATION_PATH = launched;
+    expect(await runPatchCommand({})).toBe(0);
+    delete process.env.TWEAKCC_CC_INSTALLATION_PATH;
+    expect(readPatchManifest()?.binaryPath).toBe(launched);
+    saveConfig({}, 'sol-renamed');
+    errors.length = 0;
+    return { launched, pristine, other, otherBytes: readFileSync(other) };
+  }
+
+  it('names the launched binary, quoted for a POSIX shell, when a bare restore would target another install', async () => {
+    const { launched, pristine, other, otherBytes } = await patchedElsewhere();
+    const result = await launchCheck(launched, false);
+    expect(result.plan).toEqual({ kind: 'skip', reason: 'patched', patchState: 'stale-config' });
+    const command = `TWEAKCC_CC_INSTALLATION_PATH='${launched.replace('it\'s', 'it\'\\\'\'s')}' clodex patch --restore`;
+    expect(result.said).toBe(notice(`\`${command}\``));
+
+    // The shell hands `clodex patch --restore` exactly the launched path, and that restores it.
+    const assigned = execFileSync('sh', ['-c', command.replace('clodex patch --restore', 'printenv TWEAKCC_CC_INSTALLATION_PATH')], {
+      encoding: 'utf8',
+    }).replace(/\n$/, '');
+    expect(assigned).toBe(launched);
+    process.env.TWEAKCC_CC_INSTALLATION_PATH = assigned;
+    expect(await runPatchCommand({ restore: true })).toBe(0);
+    expect(readFileSync(launched)).toEqual(pristine);
+    expect(readFileSync(other)).toEqual(otherBytes);
+  });
+
+  it('gives PowerShell\'s form on Windows, quoted for PowerShell', async () => {
+    const { launched } = await patchedElsewhere();
+    expect(stalePatchWithModNotice(launched, 'win32')).toBe(notice(
+      `\`try { $env:TWEAKCC_CC_INSTALLATION_PATH = '${launched.replace('it\'s', 'it\'\'s')}'; clodex patch --restore } `
+      + 'finally { Remove-Item Env:TWEAKCC_CC_INSTALLATION_PATH }` in PowerShell',
+    ).slice('clodex: '.length));
+  });
+
+  it('names a launched binary whose path ends in a space instead of a command that would lose it', async () => {
+    const launched = writeFakeClaude(join(home, 'spaced', 'claude '), '2.1.340');
+    const pristine = readFileSync(launched);
+    const alias = join(home, 'alias', 'claude');
+    mkdirSync(join(alias, '..'), { recursive: true });
+    symlinkSync(launched, alias);
+    process.env.TWEAKCC_CC_INSTALLATION_PATH = alias;
+    expect(await runPatchCommand({})).toBe(0);
+    delete process.env.TWEAKCC_CC_INSTALLATION_PATH;
+    expect(readPatchManifest()?.binaryPath).toBe(launched);
+    // The same name without the space, which the variable would be trimmed to, holds another install.
+    const decoy = writeFakeClaude(join(home, 'spaced', 'claude'), '2.1.340');
+    const decoyBytes = readFileSync(decoy);
+    installClaude('2.1.340');
+    saveConfig({}, 'sol-renamed');
+
+    const said = stalePatchWithModNotice(launched, 'linux');
+    expect(said).toBe('this Claude Code binary carries an out-of-date clodex patch, and clodex does not '
+      + 'load its Claude Code mod into a patched binary. Run `clodex patch --restore` for the Claude '
+      + `Code at ${JSON.stringify(launched)} (its path begins or ends with whitespace, which `
+      + 'TWEAKCC_CC_INSTALLATION_PATH cannot carry, so point that variable at a symlink to it) to '
+      + 'return Claude Code to stock so '
+      + 'the mod can load.');
+    expect(stalePatchWithModNotice(launched, 'win32')).toBe(said);
+
+    // Followed as said, it restores the launched binary and leaves the decoy alone.
+    process.env.TWEAKCC_CC_INSTALLATION_PATH = alias;
+    expect(await runPatchCommand({ restore: true })).toBe(0);
+    expect(readFileSync(launched)).toEqual(pristine);
+    expect(readFileSync(decoy)).toEqual(decoyBytes);
+  });
+
+  it('keeps the bare command when a bare restore targets the launched binary', async () => {
+    const { launched } = await patchedElsewhere();
+    process.env.TWEAKCC_CC_INSTALLATION_PATH = launched;
+    const result = await launchCheck(launched, false);
+    expect(result.said).toBe(notice('`clodex patch --restore`'));
   });
 });

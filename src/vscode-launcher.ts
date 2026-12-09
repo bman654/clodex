@@ -23,7 +23,12 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { claudeExtensionDriftWarnings, compareVersionKeys, readNpmGlobalRoot } from './editor-extension-version.js';
+import {
+  claudeExtensionDriftWarnings,
+  compareVersionKeys,
+  readDriftClaudeModSwitch,
+  readNpmGlobalRoot,
+} from './editor-extension-version.js';
 import { getPatchManifestPath, readPatchManifest } from './patch-manifest.js';
 import { getAppHome } from './paths.js';
 import { publishFileByRename } from './publish-file.js';
@@ -317,11 +322,16 @@ export function successReport(result: Extract<InstallVscodeLauncherResult, { ok:
     'so HTTPS_PROXY/HTTP_PROXY/NODE_EXTRA_CA_CERTS entries in claudeCode.environmentVariables',
     'are no longer needed (remove them so Claude still starts when the server is down).',
     '',
-    'With `clodex patch` applied to your installed Claude Code, clodex-claude runs that patched',
-    'install in place of the extension\'s bundled claude.exe when the two builds match, which is',
-    'what puts clodex models in the extension\'s model picker. Re-run `clodex patch` after either',
-    'the extension or the CLI updates; a mismatched chat runs the bundled binary and logs one line',
-    'to the extension\'s "Claude VSCode" output channel.',
+    'On Claude Code 2.1.324 and later, clodex-claude loads clodex\'s Claude Code mod into the',
+    'extension\'s claude.exe, so agents can use clodex models without `clodex patch`.',
+    '',
+    'For clodex models in the extension\'s model picker: with `clodex patch` applied to your',
+    'installed Claude Code (deprecated, and impossible from 2.1.339), clodex-claude runs that',
+    'patched install in place of the extension\'s bundled claude.exe, without the mod, when the',
+    'two builds match. Below 2.1.324, re-run `clodex patch` after either the extension or the',
+    'CLI updates; a mismatched chat runs the bundled binary and logs one line to the extension\'s',
+    '"Claude VSCode" output channel. From 2.1.324, keep the mod switched on instead of patching:',
+    'unset CLODEX_CLAUDE_MOD=off and remove "claudeMod": "off" from config.json if either is set.',
     '',
     'Re-run `clodex install-vscode-launcher` after switching Node versions or moving the clodex',
     'install: the paths above are compiled into the executable.',
@@ -331,7 +341,8 @@ export function successReport(result: Extract<InstallVscodeLauncherResult, { ok:
 /**
  * One warning per editor whose Claude Code extension is a different version from the install
  * `clodex patch` last patched (read from the patch manifest). Nothing patched means nothing for
- * the wrapper to substitute, so no manifest means no warnings.
+ * the wrapper to substitute, so no manifest means no warnings. An extension the mod covers
+ * (2.1.324+ with the mod switch on) gets none either.
  */
 export function launcherExtensionDriftWarnings(
   opts: Pick<InstallVscodeLauncherOptions, 'env' | 'homeDir'> = {},
@@ -343,6 +354,7 @@ export function launcherExtensionDriftWarnings(
     { binaryPath: manifest.binaryPath, version: manifest.claudeVersion },
     opts.homeDir ?? homedir(),
     () => readNpmGlobalRoot(env),
+    readDriftClaudeModSwitch(env),
   );
 }
 

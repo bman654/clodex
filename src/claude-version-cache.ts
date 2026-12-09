@@ -137,6 +137,24 @@ function writeEntries(file: string, entries: CachedVersion[]): void {
   }
 }
 
+// Only native binaries are ever recorded, so an identity found here is one: no need to read it.
+function cacheHit(entries: CachedVersion[], identity: Identity | null): string | null {
+  if (identity === null) return null;
+  return entries.find(entry => sameIdentity(entry, identity))?.version ?? null;
+}
+
+/**
+ * The version the cache records for the file `claudePath` starts, without ever running it: null on
+ * a miss. For advice that must not hold up a launch, where an unknown version has a safe reading.
+ */
+export function cachedClaudeVersion(
+  claudePath: string,
+  options: { env?: NodeJS.ProcessEnv; platform?: NodeJS.Platform } = {},
+): string | null {
+  const identity = identityOf(claudePath, options.platform ?? process.platform);
+  return identity === null ? null : cacheHit(readEntries(claudeVersionCachePath(options.env)), identity);
+}
+
 /**
  * The version of `claudePath`, from the cache when the file it starts is a native Claude Code
  * binary recorded there, else from `probeClaudeVersion` (whose process tree is killed after
@@ -149,26 +167,42 @@ export async function claudeVersionForLaunch(
   claudePath: string,
   options: { env?: NodeJS.ProcessEnv; platform?: NodeJS.Platform; write?: boolean; timeoutMs?: number } = {},
 ): Promise<string | null> {
+  return (await readClaudeVersionForLaunch(claudePath, options)).version;
+}
+
+/**
+ * `claudeVersionForLaunch`, with the real path of the file whose version it is (`file`): the one
+ * `claudePath` started while it was asked. Null when that file changed while it was asked (a
+ * symlink repointed by an update, say), or could not be read. A later step that must know which
+ * file this version belongs to uses `file`, never `claudePath` resolved again, which by then may
+ * start another one.
+ */
+export async function readClaudeVersionForLaunch(
+  claudePath: string,
+  options: { env?: NodeJS.ProcessEnv; platform?: NodeJS.Platform; write?: boolean; timeoutMs?: number } = {},
+): Promise<{ version: string | null; file: string | null }> {
   const platform = options.platform ?? process.platform;
   const file = claudeVersionCachePath(options.env);
   const before = identityOf(claudePath, platform);
-  // Only native binaries are ever recorded, so an identity found here is one: no need to read it.
   const entries = before === null ? [] : readEntries(file);
-  const hit = before === null ? undefined : entries.find(entry => sameIdentity(entry, before));
-  if (hit) return hit.version;
+  const hit = cacheHit(entries, before);
+  if (hit !== null) return { version: hit, file: before!.path };
 
   const version = await probeClaudeVersion(claudePath, {
     platform,
     timeoutMs: options.timeoutMs ?? LAUNCH_VERSION_PROBE_TIMEOUT_MS,
   });
-  if (version === null || before === null || options.write === false || !VERSION.test(version)) return version;
-  if (!isNativeClaudeCodeBinary(before.path)) return version;
-  // Recorded only if the file did not change while it was being asked.
+  if (version === null || before === null) return { version, file: null };
   const after = identityOf(claudePath, platform);
-  if (after === null || !sameIdentity(before, after)) return version;
+  const unchanged = after !== null && sameIdentity(before, after);
+  const answered = { version, file: unchanged ? before.path : null };
+  if (options.write === false || !VERSION.test(version)) return answered;
+  if (!isNativeClaudeCodeBinary(before.path)) return answered;
+  // Recorded only if the file did not change while it was being asked.
+  if (!unchanged) return answered;
   writeEntries(file, [
     { ...before, version },
     ...entries.filter(entry => entry.path !== before.path),
   ].slice(0, MAX_ENTRIES));
-  return version;
+  return answered;
 }

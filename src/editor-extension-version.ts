@@ -18,11 +18,28 @@
 // Strictly read-only: this lists directories and reads `extensions.json` / `.obsolete`, and — only
 // once a warning is actually being printed — asks npm for its global root (`npm root -g`) to pick
 // the fix command. It never runs in the wrapper or the launcher, which must stay fast and fail-open.
+//
+// From Claude Code 2.1.324, with the mod switch on, clodex-claude loads clodex's Claude Code mod
+// into the extension's own binary, so an extension at that version needs no matching patched CLI:
+// advising the user to move the CLI to it and run `clodex patch` would only swap the mod for a
+// patched binary. Those extensions get no warning. With the mod switched off, the remedy for such
+// an extension is to switch it back on — never to install and patch its version, which from
+// 2.1.339 cannot be patched at all, so following that advice would trade a patched CLI for an
+// unpatchable one. Install-and-patch is advised only for extensions below 2.1.324.
 
 import { execFileSync, execSync } from 'node:child_process';
 import { readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import {
+  CLAUDE_MOD_FLOOR,
+  claudeModSwitchOnSteps,
+  readClaudeModSwitch,
+  reachesClaudeModFloor,
+  type ClaudeModSwitch,
+} from './claude-mod-inject.js';
+import { loadPreferences } from './config.js';
+import { getConfigPath } from './paths.js';
 
 const CLAUDE_EXTENSION_ID = 'anthropic.claude-code';
 
@@ -233,11 +250,46 @@ export function claudeInstallCommand(
   return null;
 }
 
+/** The mod switch as the drift check sees it, with where config.json lives for the remedy. */
+export interface DriftClaudeModSwitch {
+  modSwitch: ClaudeModSwitch;
+  configPath: string;
+}
+
+/** The mod switch `env` and its clodex home's config.json decide. */
+export function readDriftClaudeModSwitch(env: NodeJS.ProcessEnv = process.env): DriftClaudeModSwitch {
+  return { modSwitch: readClaudeModSwitch(env, loadPreferences(env).claudeMod), configPath: getConfigPath(env) };
+}
+
+/** The remedy lines: switch the mod back on from 2.1.324, otherwise install and patch. */
+function driftRemedy(
+  extension: InstalledClaudeExtension,
+  patched: { binaryPath: string; version: string },
+  npmGlobalRoot: NpmGlobalRootResolver,
+  claudeMod: DriftClaudeModSwitch,
+): string[] {
+  const { editor, version } = extension;
+  if (reachesClaudeModFloor(version) && claudeMod.modSwitch.kind === 'off') {
+    return [
+      `From Claude Code ${CLAUDE_MOD_FLOOR}, clodex-claude loads clodex's Claude Code mod into the `
+        + 'extension\'s own binary so its agents can use clodex models, but the mod is switched off. '
+        + 'To fix it, switch the mod back on:',
+      ...claudeModSwitchOnSteps(claudeMod.modSwitch, claudeMod.configPath).map(step => `  - ${step}`),
+    ];
+  }
+  const install = claudeInstallCommand(patched.binaryPath, version, npmGlobalRoot);
+  return install
+    ? ['To fix it, run:', `  ${install}`, '  clodex patch']
+    : [`To fix it, update the Claude Code at ${patched.binaryPath} to ${version} with the tool `
+      + 'that installed it, then run:', '  clodex patch'];
+}
+
 /** The warning for one editor whose extension differs from the patched install, or null. */
 export function describeExtensionDrift(
   extension: InstalledClaudeExtension,
   patched: { binaryPath: string; version: string },
   npmGlobalRoot: NpmGlobalRootResolver,
+  claudeMod: DriftClaudeModSwitch = readDriftClaudeModSwitch(),
 ): string | null {
   const extensionKey = releaseKey(extension.version);
   const patchedKey = releaseKey(patched.version);
@@ -245,17 +297,13 @@ export function describeExtensionDrift(
   const order = compareVersionKeys(extensionKey, patchedKey);
   if (order === 0) return null;
   const { editor, version } = extension;
-  const install = claudeInstallCommand(patched.binaryPath, version, npmGlobalRoot);
   const lines = [
     `${editor}'s Claude Code extension is ${version}, but the Claude Code clodex patched is `
       + `${patched.version} (${patched.binaryPath}).`,
     `When ${editor} launches Claude Code through clodex-claude (claudeCode.claudeProcessWrapper), `
       + `its chats run the extension's own bundled ${version} binary and clodex models will not `
       + 'appear in its model picker.',
-    ...(install
-      ? ['To fix it, run:', `  ${install}`, '  clodex patch']
-      : [`To fix it, update the Claude Code at ${patched.binaryPath} to ${version} with the tool `
-        + 'that installed it, then run:', '  clodex patch']),
+    ...driftRemedy(extension, patched, npmGlobalRoot, claudeMod),
   ];
   if (order < 0) lines.push(`Or update the extension in ${editor} to ${patched.version}.`);
   return lines.join('\n');
@@ -271,13 +319,16 @@ export function claudeExtensionDriftWarnings(
   patched: { binaryPath: string; version: string },
   home: string = homedir(),
   npmGlobalRoot: NpmGlobalRootResolver = () => readNpmGlobalRoot(),
+  claudeMod: DriftClaudeModSwitch = readDriftClaudeModSwitch(),
 ): string[] {
   // Asked at most once, and only when some editor has drifted.
   let root: { value: string | null } | null = null;
   const cachedRoot = () => (root ??= { value: npmGlobalRoot() }).value;
   try {
     return findInstalledClaudeExtensions(home)
-      .map(extension => describeExtensionDrift(extension, patched, cachedRoot))
+      // The mod covers this extension's own binary; see the header.
+      .filter(extension => !(claudeMod.modSwitch.kind === 'on' && reachesClaudeModFloor(extension.version)))
+      .map(extension => describeExtensionDrift(extension, patched, cachedRoot, claudeMod))
       .filter((warning): warning is string => warning !== null);
   } catch {
     return [];

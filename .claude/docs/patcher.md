@@ -4,6 +4,11 @@
 
 # Patcher
 
+**Deprecated, still shipped.** From Claude Code 2.1.324 clodex's Claude Code mod replaces the
+patch, and from 2.1.339 (AOT-compiled) there is nothing to patch; `clodex patch` says so on those
+versions (`src/patch-deprecation.ts`). The mod is documented in `.claude/docs/launch-and-wrapper.md`
+("clodex's Claude Code mod"). Keep the patcher working below 2.1.324 until it is removed.
+
 `src/patcher.ts` + `src/patch-transforms.ts` + `src/built-in-patch-proofs.ts` +
 `src/local-patches.ts` + `src/patch-backup.ts` + `src/bun-module-table.ts` + `src/bun-bundle.ts` +
 `src/npm-shim.ts` + `src/claude-native-placeholder.ts`.

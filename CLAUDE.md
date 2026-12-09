@@ -22,7 +22,7 @@ restructuring.
 | `.claude/docs/patcher.md` | Changing `clodex patch`, patch transforms, or backups. |
 | `.claude/docs/oauth-continuation.md` | Changing `src/oauth/`, head matching, upstream retries, WS diagnostics. |
 | `.claude/docs/translation.md` | Changing `sdk-adapter.ts`, `provider-factory.ts`, `openai-adapter.ts`. |
-| `.claude/docs/launch-and-wrapper.md` | Changing launch, bridge modes, env, server discovery, `clodex-claude`, outbound proxy. |
+| `.claude/docs/launch-and-wrapper.md` | Changing launch, bridge modes, env, server discovery, `clodex-claude`, outbound proxy, or clodex's Claude Code mod (`claude-mod/`, `src/claude-mod-*.ts`). |
 | `.claude/docs/registry-and-server.md` | Changing `src/registry/`, `src/server/`, model or alias resolution. |
 | `CONTRIBUTING.md` | Outside contributors: how to scope a PR. |
 | `RELEASING.md` | Maintainers: how a release is cut and staged. |
@@ -46,7 +46,7 @@ pnpm vitest run tests/patcher.test.ts    # a single test file
 clodex claude --dry-run     # full wizard, preview instead of launch, no writes
 clodex claude --trace       # debug logs to ~/.clodex/logs/
 clodex models --list        # print clodex:<provider>:<model> names + aliases
-clodex patch                # patch the Claude Code binary
+clodex patch                # patch the Claude Code binary (deprecated; for Claude Code < 2.1.324)
 clodex server               # foreground gateway
 clodex providers            # provider registry management
 clodex-claude [args...]     # second bin: launch claude bridged to a running clodex server
@@ -176,8 +176,13 @@ These bite from outside the subsystem that owns them, so they live here rather t
   `.claude/docs/patcher.md`.
 - **Do not restructure `src/oauth/responses-websocket.ts` or `src/sdk-adapter.ts`.** The
   continuation and translation logic took extensive real-world testing. Surgical changes only.
-- **`~/.claude/settings.json` is never touched by clodex.** Launch config is env-var-only (plus
-  `--model`), child process only.
+- **`~/.claude/settings.json` is never touched by clodex, and launch config never writes under
+  `~/.claude`.** (`clodex patch` is the exception that is not launch config: it can replace a
+  Claude Code install that lives there, such as `~/.claude/local`.) Launch config reaches the child
+  process only: environment variables, `--model`, and, on Claude
+  Code 2.1.324 and later, `--plugin-dir <folder>` in front of the arguments, naming clodex's mod
+  materialised under `$CLODEX_HOME/claude-mod/`. The mod also travels in `CLAUDE_CODE_PLUGIN_DIRS`,
+  which is all a launch gets when its first argument is a Claude Code command word or entry flag.
 - **tweakcc's current node-lief loaders import prebuilds by path.** The old direct
   `node-gyp-build` dependency is no longer needed. npm users have no lockfile: a new node-lief
   1.x resolved at install time can repeat the 1.3.1 fault without a clodex change. If a fresh
@@ -252,7 +257,7 @@ of a pristine copy, after pinning what Node reports about files on NTFS; the thi
   break if a signature literally contained `::ts::`.
 - In endpoint switch-menu mode the displayed context window reflects the **launch** model and does
   not update on live `/model` switch (Claude Code fetches `/v1/models` once at startup). Proxy mode
-  + `clodex patch` reports correct per-model windows.
+  + `clodex patch` (Claude Code < 2.1.324) reports correct per-model windows.
 - Cost display in Claude Code is always inaccurate for routed third-party models (Claude Code applies
   its own pricing table).
 - `MAX_MODEL_CATALOG = 20` (`constants.ts`) — favorites cap and max catalog routes.

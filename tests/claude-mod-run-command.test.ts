@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildClaudeMod } from '../scripts/build-claude-mod.mjs';
+import { buildFakeNativeClaude } from './bun-blob-fixture.js';
 import { probeClaudeVersion } from '../src/claude-binary.js';
 import { spawnSync } from 'node:child_process';
 import { bridgeFilePath } from '../src/claude-mod-bridge.js';
@@ -201,18 +202,27 @@ describe('clodex claude --proxy', () => {
   it('writes nothing on a dry run, and previews the patch check as the plan would run', async () => {
     await withFreshHome(async home => {
       stubProxyMode();
-      // A binary that exists, so a real launch would record its version.
+      // A native build, whose version the cache records: the real launch at the end proves it.
       const claude = join(home, 'claude');
-      writeFileSync(claude, '#!/bin/sh\n', { mode: 0o755 });
+      writeFileSync(claude, buildFakeNativeClaude('2.1.340', [
+        { name: '/$bunfs/root/cli', contents: '' },
+        { name: '/$bunfs/root/chunk-1.js', contents: '' },
+        { name: '/$bunfs/root/src/plugins/functionHooks/hooks-worker/hooks-worker.js', contents: '' },
+      ]), { mode: 0o755 });
+      const versionCache = join(home, 'claude-versions.json');
       vi.mocked(findClaudeBinary).mockReturnValueOnce(claude);
       expect(await runClaudeCommand(parseArgs(['claude', '--proxy', '--dry-run']))).toBe(0);
       expect(probeClaudeVersion).toHaveBeenCalledOnce();
       expect(launchClaude).not.toHaveBeenCalled();
       expect(existsSync(modFolder())).toBe(false);
-      expect(existsSync(join(home, 'claude-versions.json'))).toBe(false);
+      expect(existsSync(versionCache)).toBe(false);
       expect(vi.mocked(runLaunchPatchCheck).mock.calls[0]?.[0]).toMatchObject({
         dryRun: true, mod: { kind: 'inject' }, modLoaded: true,
       });
+
+      vi.mocked(findClaudeBinary).mockReturnValueOnce(claude);
+      expect(await runClaudeCommand(parseArgs(['claude', '--proxy', '--', '-p', 'hi']))).toBe(0);
+      expect(readFileSync(versionCache, 'utf8')).toContain('2.1.340');
     });
   });
 
@@ -251,21 +261,27 @@ describe('clodex claude --proxy', () => {
     expect(vi.mocked(runLaunchPatchCheck).mock.calls[0]?.[0]).toMatchObject({ args: [flag] });
   });
 
-  it.each(['0', 'false', 'NO', 'Off'])('with CLODEX_CLAUDE_MOD=%s, injects nothing and never probes', async value => {
+  it.each(['0', 'false', 'NO', 'Off'])('with CLODEX_CLAUDE_MOD=%s, injects nothing', async value => {
     stubProxyMode();
     process.env.CLODEX_CLAUDE_MOD = value;
     expect(await runClaudeCommand(parseArgs(['claude', '--proxy', '--', '-p', 'hi']))).toBe(0);
     expect(launched().env).not.toHaveProperty('CLODEX_MOD_ID');
-    expect(probeClaudeVersion).not.toHaveBeenCalled();
   });
 
-  it('with the switch off, injects nothing and never probes the binary', async () => {
+  // The launch check's advice follows the version of the binary the launch starts, so a switched-off
+  // launch reads it once, in the plan, and the check reuses it.
+  it('with the switch off, injects nothing and hands the check the launched version, probed once', async () => {
     stubProxyMode();
     process.env.CLODEX_CLAUDE_MOD = 'off';
     expect(await runClaudeCommand(parseArgs(['claude', '--proxy', '--', '-p', 'hi']))).toBe(0);
     expect(launched().options).toEqual({ modFolder: undefined });
     expect(launched().env).not.toHaveProperty('CLODEX_MOD_ID');
-    expect(probeClaudeVersion).not.toHaveBeenCalled();
+    expect(probeClaudeVersion).toHaveBeenCalledOnce();
+    expect(vi.mocked(runLaunchPatchCheck).mock.calls[0]?.[0]).toMatchObject({
+      mod: { kind: 'skip', reason: 'switch-off', version: '2.1.340' },
+      // The binary the version belongs to, so the check can reuse it for the same patch target.
+      claudePath: '/fake/claude',
+    });
   });
 });
 
