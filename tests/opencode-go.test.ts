@@ -12,7 +12,7 @@ import { reportPricingBoundaryCrossing, resetPricingBoundaryWarnings } from '../
 import { getTemplateById, verifyOpenCodeGoCredential } from '../src/provider-templates.js';
 import { createLanguageModel, effortProviderOptions, getPatchReasoningCapabilities } from '../src/provider-factory.js';
 import { transformOpenAiCompatibleRequestBody } from '../src/model-runtime-compatibility.js';
-import { projectNativeEffort } from '../src/patch-transforms.js';
+import { projectNativeEffort } from '../src/native-effort.js';
 import { applyTemplateModelMetadata } from '../src/registry/fetch-template-models.js';
 import {
   cachedModelToLocal,

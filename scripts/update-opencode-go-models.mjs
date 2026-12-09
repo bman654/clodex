@@ -242,7 +242,7 @@ const PATCHES = Object.assign(Object.create(null), {
     // DISTINCT values, not one repeated. Collapsing them to a single value is
     // tempting — the grades are cosmetic while the upstream control is a
     // boolean — but getPatchReasoningCapabilities dedups identical provider
-    // options, and `projectNativeEffort` in patch-transforms.ts discards any
+    // options, and `projectNativeEffort` in native-effort.ts discards any
     // capability missing low/medium/high. A one-level capability therefore
     // leaves a patched client with NO effort control at all, which is worse
     // than cosmetic grades. The upstream ignores the string either way.

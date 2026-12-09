@@ -2,8 +2,8 @@
 // of `models --list`. It reports clodex's own resolved state rather than any one
 // consumer's config schema, so a wrapper maps it to whatever shape it needs.
 
-import { projectNativeEffort } from './patch-transforms.js';
-import { buildDesiredPatchConfig, type PatchModelMeta } from './patcher.js';
+import { projectNativeEffort } from './native-effort.js';
+import { buildDesiredPatchConfig, type PatchModelMeta } from './claude-identities.js';
 import { loadRegistry } from './registry/io.js';
 import { applySelectedOAuthAccounts } from './registry/materialize.js';
 
