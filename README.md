@@ -377,6 +377,42 @@ Two things worth knowing about the numbers:
   catalog reports now and clamps to it, so a stale ceiling shrinks the stop rather
   than overshooting it.
 
+#### The context guard
+
+Claude Code compacts a conversation when it nears the window it was told about. A clodex
+model's window is often a pricing stop rather than a hard limit — a ChatGPT 272,000 window
+sits well below what the provider accepts — and Claude Code does not always know it: a
+subagent compacts at the session's window, not its own model's. The context guard is an
+opt-in answer to that. **It is off unless you turn it on.**
+
+Turn it on with `CLODEX_CONTEXT_GUARD=enforce`, or `"contextGuard": "enforce"` in
+`~/.clodex/config.json`; the environment variable wins in either direction. Restart the gateway
+after changing it.
+
+| Mode | What it does |
+| --- | --- |
+| `off` (default) | Does nothing. Any value other than `off` or `enforce` also means `off` |
+| `enforce` | Estimates each Claude Code request to a model clodex serves in OpenAI format (ChatGPT, the OpenAI API and other OpenAI-compatible providers) before sending it. Once a request reaches the point where Claude Code would auto-compact for that model — the window minus 33,000 tokens — the gateway answers with Claude Code's own `prompt is too long` error instead of sending it, so Claude Code compacts at that model's own window |
+
+What `enforce` does not do:
+
+- **The size is an estimate.** It is a local count of the request's bytes, not the provider's
+  tokenizer, so the guard can act somewhat early or late. If the estimate cannot be made, the
+  request is sent as if the guard were off.
+- **It is not a hard cap.** A compaction request is always sent, and so is a request that
+  compacting cannot shrink: a prompt whose first round of tool calls is larger than the window
+  on its own, or a request that is already a summary plus the newest round. A provider that accepts more than
+  the stop serves and bills those.
+- **It is unsupported for windows below 113,000 tokens.** There a summary plus a round or two
+  can already fill the window, a refusal can end the turn, and the guard has not been shown
+  to do as well as Claude Code compacting on its own.
+- **A request just after a compaction can itself be refused** when the summary plus the
+  rounds Claude Code kept exceed `min(threshold / 2, 100,000)` tokens. Claude Code then
+  compacts again.
+- With auto-compact turned off in Claude Code, a refusal ends the turn.
+
+Refusals are noted in the `--trace` debug log only.
+
 ### `clodex providers [subcommand]`
 
 | Subcommand | Effect |

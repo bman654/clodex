@@ -84,6 +84,7 @@ export function loadPreferences(): UserPreferences {
     appPathOverrides: config.appPathOverrides,
     localPatchesEnabled: config.localPatchesEnabled,
     recentLaunchFolders: config.recentLaunchFolders,
+    contextGuard: config.contextGuard,
     server: config.server,
   };
 }

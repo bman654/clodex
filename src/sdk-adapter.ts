@@ -710,6 +710,23 @@ function reportClaudeCodeCompactPromptDrift(
   }
 }
 
+/**
+ * Whether Claude Code sent `body` as a compaction request: its headers decide when it sent them,
+ * and the text rule decides only when it sent none. `translateRequest` disables tools on this
+ * answer, and the context-window guard (`src/context-guard-request.ts`) never refuses on it; one
+ * rule serves both so they can never disagree about which request is a compaction.
+ */
+export function classifyClaudeCodeCompaction(
+  body: AnthropicRequest,
+  compactionKind: ClaudeCodeCompactionKind | undefined,
+  requestClass: ClaudeCodeRequestClass | undefined,
+): { markedByHeader: boolean; textRuleApplies: boolean; compactByText: boolean; compactRequest: boolean } {
+  const markedByHeader = compactionKind !== undefined || requestClass === 'compaction';
+  const textRuleApplies = markedByHeader || requestClass === undefined;
+  const compactByText = textRuleApplies && isClaudeCodeCompactRequest(body);
+  return { markedByHeader, textRuleApplies, compactByText, compactRequest: markedByHeader || compactByText };
+}
+
 /** Test seam: the warning cap is process-wide and would leak between cases. */
 export function resetCompactPromptDriftWarningsForTests(): void {
   warnedCompactPromptDrifts.clear();
@@ -748,10 +765,8 @@ export function translateRequest(
   // rule, so the drift warning can report a prompt the rule no longer recognises.
   const compactionKind = options?.compactionKind;
   const requestClass = options?.requestClass;
-  const markedByHeader = compactionKind !== undefined || requestClass === 'compaction';
-  const textRuleApplies = markedByHeader || requestClass === undefined;
-  const compactByText = textRuleApplies && isClaudeCodeCompactRequest(body);
-  const compactRequest = markedByHeader || compactByText;
+  const { markedByHeader, textRuleApplies, compactByText, compactRequest } =
+    classifyClaudeCodeCompaction(body, compactionKind, requestClass);
   if (textRuleApplies && !compactByText) reportClaudeCodeCompactPromptDrift(body, markedByHeader, options?.log);
   if (compactRequest) {
     try {
