@@ -159,10 +159,65 @@ role,
 claude's pid stops matching its group id, and the signal dies as ESRCH inside a silent catch —
 background sessions freeze at their startup size. Interactive sessions hide this entirely, because
 there the kernel delivers SIGWINCH through the controlling terminal. `execve` is POSIX-only and
-needs Node 22.15, so Windows and older 22.x keep a spawn fallback (on Windows with a shell only for
-`.cmd`/`.bat` launchers — `wrapperSpawnShell`); it **aborts the process on
+needs Node 22.15, so Windows and older 22.x keep a spawn fallback (on Windows without a shell for
+a native `.exe` or npm's plain `claude.cmd` forwarder, see below); it **aborts the process on
 syscall failure instead of throwing**, which is why the binary is re-checked immediately before the
 call rather than relied on to fall back. Any shell launcher in front of the wrapper must `exec` too.
+
+### Spawning Claude Code on Windows
+
+`planClaudeSpawn` (`src/claude-spawn.ts`) decides the spawn for both `launchClaude` and the
+wrapper's fallback. **The arguments clodex hands to Claude Code must not cross a `cmd.exe` command
+line**: with `shell: true` Node joins the file and arguments with spaces and hands the line to
+`cmd.exe /d /s /c` unquoted, so a path with a space is split — the program's own path included,
+so an npm install under a profile with a space should not start at all (inferred from Node's code
+and cmd.exe's `/s` rule; the control case in `tests/claude-launch.windows.test.ts` logs what
+actually happens) — JSON and quoted arguments lose their quotes, an empty argument vanishes and
+`%VAR%` is expanded. This covers the hop from clodex to Claude Code only; whatever launched clodex
+(npm's own `clodex.cmd` shim, a terminal) parsed its command line before clodex saw it. On
+Windows:
+
+- a native `.exe` target is spawned as given, `shell: false`, argv array;
+- a `.cmd` whose text is exactly cmd-shim's for a native bin (`CMD_SHIM_FORWARDER`: the
+  eight-line preamble and one `"%dp0%\…\x.exe" %*` line, byte for byte apart from line endings
+  and the spaces before `%*`) yields the `.exe` it names, read with the patcher's cmd-shim reader
+  (`readNpmShim`, `src/npm-shim.ts`), which is then spawned the same way. Nothing is trimmed —
+  cmd.exe keeps a trailing space in `SET dp0=%~dp0 ` — and the reader alone is not enough: it
+  finds a forwarding line anywhere in a file, which is right for naming the program to patch but
+  would skip a hand-written `.cmd` that sets variables, exits or calls something around that line.
+  No path is canonicalized: cmd.exe's `%~dp0` is the directory the launcher was invoked from, and
+  the named `.exe` is started by that name even when it links to a differently named file;
+- anything else keeps the caller's old spawn: a hand-written `.cmd`, the legacy `cli.js` bin
+  (whose launcher picks its own Node), npm's `.ps1`/extensionless shims, a launcher naming a
+  missing file. `launchClaude` uses a shell for everything there, the wrapper only for
+  `.cmd`/`.bat` (`wrapperSpawnShell`, since Node refuses to spawn those without one).
+
+Off Windows the target is spawned as given with no shell, as before. Consequences of the child now
+being Claude Code rather than `cmd.exe`:
+
+- **Ctrl+C is not forwarded on Windows** (`forwardsInterruptToChild`), in either caller. With
+  processed console input a Ctrl+C reaches every process attached to the console, the child
+  included, and libuv implements `kill('SIGINT')` there as `TerminateProcess`, which can kill
+  Claude Code before its own handler runs. A no-op listener is installed before the spawn and
+  removed when the child ends (`on`, not `once`), so no Ctrl+C takes the Node default exit under a
+  running child. Claude Code's interactive TUI turns processed input off and reads Ctrl+C as a
+  keystroke, so this matters for `-p` and startup. It applies to the shell fallback too: cmd.exe
+  now gets the Ctrl+C itself (and may ask "Terminate batch job?") instead of being killed while
+  Claude Code ran on unparented. Off Windows the first Ctrl+C is forwarded, as before.
+- **Spawn failures are reported by clodex.** Node throws synchronously from `spawn()` for most
+  codes — `EFTYPE` for a non-program named `claude.exe` such as npm's text placeholder, `EINVAL`
+  for a `.cmd` without a shell — and emits `'error'` only for `EACCES`, `EAGAIN`, `EMFILE`,
+  `ENFILE` and `ENOENT`. A shell that started printed its own diagnostic for the target; a direct
+  spawn does not. `launchClaude` finds the binary and plans the spawn before it mutes the
+  terminal, then routes both failure forms through the same cleanup as a child exit: it queues
+  `clodex: could not start Claude Code (<file>): <error>`, restores the terminal and listeners and
+  returns 1. The wrapper prints its `failed to launch` line and exits 127.
+
+`getClaudeVersionForBinary` still runs `--version` through a quoted shell string on Windows (a
+`.js` entry runs under `process.execPath` instead); it passes no caller arguments.
+`tests/claude-spawn.test.ts` drives both call sites with `process.platform` reporting `win32` and
+`spawn` intercepted; `tests/claude-launch.windows.test.ts` runs the built CLI and wrapper against
+a compiled fake `claude.exe` on the `windows-launcher` job.
 
 **Keep the wrapper tiny and its imports minimal** — it runs for every spawned agent process. Setup
 doc: `docs/background-agents.md` (shipped via the `docs` entry in package.json `files`).
@@ -216,10 +271,9 @@ Framework `csc.exe` compiles the shipped source, then spawns the `.exe` the way 
 with spaces, quotes, JSON, `""`, `%PATH%`, `&|<>^` and non-ASCII arrive at the probe unchanged
 through node and the wrapper, stdin/stdout/exit code pass through, killing the launcher takes node,
 the probe and its grandchild down, and a stale baked wrapper path exits 127 with the re-run hint.
-That job is also what proves the inner boundary: `wrapperSpawnShell` (`src/wrapper-env.ts`) makes
-the wrapper's Windows spawn fallback use a shell only for `.cmd`/`.bat` launchers (Node refuses to
-spawn those without one); a native `.exe` is spawned directly, and the JSON/`%PATH%` assertions
-only hold on that direct path. Off Windows the file is skipped at collection. The C# source can
+That job is also what proves the inner boundary: the wrapper's Windows spawn fallback starts a
+native `.exe` directly (`planClaudeSpawn`, above), and the JSON/`%PATH%` assertions only hold on
+that direct path. Off Windows the file is skipped at collection. The C# source can
 also be compile-checked and its command-line splitting executed on macOS/Linux with the .NET SDK
 (`LangVersion=5`).
 

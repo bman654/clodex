@@ -1,8 +1,10 @@
 // src/launch.ts
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
 import { findClaudeBinary } from './claude-binary.js';
+import { forwardsInterruptToChild, planClaudeSpawn } from './claude-spawn.js';
 import {
+  emitParentNotice,
   installParentNoticeSink,
   writeParentNoticeLines,
   writeParentNoticeLinesSync,
@@ -15,8 +17,6 @@ export {
   getClaudeVersionForBinary,
   getInstalledClaudeVersion,
 } from './claude-binary.js';
-
-const isWindows = process.platform === 'win32';
 
 /**
  * Notices held while Claude Code owns the terminal. Every producer is already
@@ -35,7 +35,16 @@ export function launchClaude(
   extraArgs: string[],
 ): Promise<number> {
   return new Promise((resolve) => {
-    const claudePath = findClaudeBinary()!;
+    // Decided before the terminal is muted, so nothing here can fail while it is.
+    const claudePath = findClaudeBinary();
+    if (!claudePath) {
+      emitParentNotice('clodex: could not find Claude Code (set CLODEX_CLAUDE_PATH)');
+      resolve(1);
+      return;
+    }
+    // Windows: a native claude.exe, or the one behind npm's claude.cmd, is started without a
+    // shell so every argument arrives intact; anything else keeps the cmd.exe spawn it always had.
+    const plan = planClaudeSpawn(process.platform, claudePath, true);
     const args = buildClaudeArgs(model, extraArgs);
 
     const debugFileIdx = extraArgs.indexOf('--debug-file');
@@ -119,21 +128,26 @@ export function launchClaude(
       writeParentNoticeLines(takeQueuedNotices());
     };
 
-    const child = spawn(claudePath, args, {
-      stdio: 'inherit',
-      env,
-      shell: isWindows,
-    });
+    // A shell always started, so it reported a missing or unrunnable program itself; a direct
+    // spawn fails here instead — synchronously for most codes (a non-program named claude.exe is
+    // EFTYPE), through 'error' for the rest. Queued while muted, printed once the terminal is back.
+    const reportSpawnFailure = (error: unknown): void => {
+      const message = error instanceof Error ? error.message : String(error);
+      emitParentNotice(`clodex: could not start Claude Code (${plan.file}): ${message}`);
+    };
 
+    // On Windows the console delivers a Ctrl+C to the child itself, and libuv's kill('SIGINT')
+    // there is TerminateProcess, so nothing is forwarded. The no-op listener is installed before
+    // the spawn and kept until the child ends, so Node's default exit never takes clodex down
+    // under it. Elsewhere the first Ctrl+C is forwarded, as it always was.
+    const forwardsInterrupt = forwardsInterruptToChild(process.platform);
+    let child: ChildProcess | undefined;
     const forwardSigint = (): void => {
-      child.kill('SIGINT');
+      if (forwardsInterrupt) child?.kill('SIGINT');
     };
     const forwardSigterm = (): void => {
-      child.kill('SIGTERM');
+      child?.kill('SIGTERM');
     };
-
-    process.once('SIGINT', forwardSigint);
-    process.once('SIGTERM', forwardSigterm);
     // Once claude is gone there is nothing to forward to: a Ctrl-C while clodex winds down must
     // terminate it rather than be swallowed by a stale forwarder.
     const stopForwarding = (): void => {
@@ -141,14 +155,32 @@ export function launchClaude(
       process.off('SIGTERM', forwardSigterm);
     };
 
-    // Both ways the child can end go through here, so neither can skip the cleanup.
+    // Every way the child can end, or fail to start, goes through here.
     const finish = (code: number): void => {
       stopForwarding();
       restore();
       resolve(code);
     };
 
+    if (!forwardsInterrupt) process.on('SIGINT', forwardSigint);
+    try {
+      child = spawn(plan.file, args, {
+        stdio: 'inherit',
+        env,
+        shell: plan.shell,
+      });
+    } catch (error) {
+      reportSpawnFailure(error);
+      finish(1);
+      return;
+    }
+    if (forwardsInterrupt) process.once('SIGINT', forwardSigint);
+    process.once('SIGTERM', forwardSigterm);
+
     child.on('exit', (code) => finish(code ?? 0));
-    child.on('error', () => finish(1));
+    child.on('error', (error) => {
+      reportSpawnFailure(error);
+      finish(1);
+    });
   });
 }

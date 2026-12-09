@@ -24,10 +24,12 @@ export const REQUIRE_SERVER_ENV = 'CLODEX_REQUIRE_SERVER';
  * is given (`%VAR%` expansion, quote and metacharacter handling), and the extension passes JSON,
  * quoted and empty arguments that have to arrive untouched.
  *
- * npm's other two Windows shims are out of reach either way: the `.ps1` needs PowerShell and the
- * extensionless one is a POSIX shell script, and Node can spawn neither on Windows. A
- * `CLODEX_CLAUDE_PATH` naming one of those fails at spawn; clodex's own Windows discovery selects
- * the `.cmd`.
+ * This is the fallback only: the wrapper first follows npm's own `.cmd` launcher for a native bin
+ * to the `.exe` it starts (`planClaudeSpawn`, src/claude-spawn.ts) and spawns that directly. The
+ * shell is used for any other `.cmd`/`.bat` — a hand-written launcher, or npm's legacy `cli.js`
+ * shape.
+ * npm's `.ps1` and extensionless shims get no shell and fail at spawn, since Node can start
+ * neither on Windows; clodex's own Windows discovery selects the `.cmd`.
  */
 export function wrapperSpawnShell(platform: NodeJS.Platform, target: string): boolean {
   return platform === 'win32' && /\.(cmd|bat)$/i.test(target);

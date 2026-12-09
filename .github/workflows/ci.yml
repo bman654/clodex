@@ -40,8 +40,9 @@ jobs:
   # Linux job can compile or run it. This job builds it with the runner's own .NET Framework
   # csc.exe and drives the resulting clodex-claude.exe the way the extension does (see
   # tests/vscode-launcher.windows.test.ts), then proves the patched-install substitution through
-  # it on NTFS (tests/wrapper-substitution.windows.test.ts). Only those files run here — the full
-  # suite is the Linux job's business.
+  # it on NTFS (tests/wrapper-substitution.windows.test.ts), and that `clodex claude` and the
+  # wrapper start claude.exe without cmd.exe (tests/claude-launch.windows.test.ts). Only those
+  # files run here — the full suite is the Linux job's business.
   windows-launcher:
     runs-on: windows-latest
     steps:
@@ -52,4 +53,4 @@ jobs:
       - run: corepack enable
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
-      - run: pnpm vitest run tests/vscode-launcher.windows.test.ts tests/wrapper-substitution.windows.test.ts
+      - run: pnpm vitest run tests/vscode-launcher.windows.test.ts tests/wrapper-substitution.windows.test.ts tests/claude-launch.windows.test.ts

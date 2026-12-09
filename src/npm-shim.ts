@@ -144,6 +144,15 @@ export type NpmShimReading =
  * relocated or junctioned install still resolves correctly.
  */
 export function readNpmShim(shimPath: string): NpmShimReading {
+  return classifyNpmShimText(shimPath, readLauncherText(shimPath));
+}
+
+/**
+ * `readNpmShim` over text the caller already read from `shimPath` (null when it could not be
+ * read), so a caller that validated that text classifies the same bytes rather than a second read
+ * a concurrent update may have replaced.
+ */
+export function classifyNpmShimText(shimPath: string, text: string | null): NpmShimReading {
   const kind = launcherKind(shimPath);
   // A `.cmd` or `.ps1` is a Windows launcher by definition and can never be a
   // Claude Code executable, so failing to read one is a hard stop rather than
@@ -153,7 +162,6 @@ export function readNpmShim(shimPath: string): NpmShimReading {
     ? { kind: 'not-a-shim' }
     : { kind: 'unreadable-launcher' };
 
-  const text = readLauncherText(shimPath);
   if (text === null) return unreadable;
 
   const rawTargets = collectTargets(text, kind);

@@ -7,7 +7,10 @@
 // It answers `--version` (the patcher's version probe runs it through cmd.exe), and otherwise reports
 // which copy of itself ran: the patched output carries clodex's `/*ccpatch:` marker in its overlay,
 // the pristine copy does not. The report also echoes its arguments and the bridge environment the
-// wrapper gave it, on stdout and — when CLODEX_FAKE_MARKER names a file — on disk.
+// wrapper gave it, on stdout and — when CLODEX_FAKE_MARKER names a file — on disk. `argv` is the raw
+// command line split by Windows' own CommandLineToArgvW (minus the program name), so a test of
+// argument passing does not depend on how the .NET Framework splits `args`; `commandLine` is the
+// raw line, for diagnosis.
 //
 // C# 5 only: the compiler that ships inside the .NET Framework predates string interpolation,
 // expression-bodied members and `out var`.
@@ -15,10 +18,37 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 
 internal static class FakeClaude
 {
+    [DllImport("shell32.dll", SetLastError = true)]
+    private static extern IntPtr CommandLineToArgvW([MarshalAs(UnmanagedType.LPWStr)] string commandLine, out int count);
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr LocalFree(IntPtr memory);
+
+    private static string[] SplitCommandLine(string commandLine)
+    {
+        int count;
+        IntPtr argv = CommandLineToArgvW(commandLine, out count);
+        if (argv == IntPtr.Zero) return new string[0];
+        try
+        {
+            string[] result = new string[Math.Max(count - 1, 0)];
+            for (int i = 1; i < count; i++)
+            {
+                result[i - 1] = Marshal.PtrToStringUni(Marshal.ReadIntPtr(argv, i * IntPtr.Size));
+            }
+            return result;
+        }
+        finally
+        {
+            LocalFree(argv);
+        }
+    }
+
     private static string Json(string value)
     {
         StringBuilder builder = new StringBuilder("\"");
@@ -62,6 +92,15 @@ internal static class FakeClaude
             report.Append(Json(args[i]));
         }
         report.Append("]");
+        string[] argv = SplitCommandLine(Environment.CommandLine);
+        report.Append(",\"argv\":[");
+        for (int i = 0; i < argv.Length; i++)
+        {
+            if (i > 0) report.Append(',');
+            report.Append(Json(argv[i]));
+        }
+        report.Append("]");
+        report.Append(",\"commandLine\":").Append(Json(Environment.CommandLine));
         report.Append(",\"baseUrl\":").Append(EnvJson("ANTHROPIC_BASE_URL"));
         report.Append(",\"httpProxy\":").Append(EnvJson("HTTP_PROXY"));
         report.Append(",\"httpsProxy\":").Append(EnvJson("HTTPS_PROXY"));
