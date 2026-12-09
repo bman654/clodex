@@ -959,13 +959,15 @@ relocates the Bun section and strands its old copy; that is independent of the r
   matches the path: the placeholder proves clodex was not the last writer, so the manifest fallback
   is no longer authoritative. Generic unprobeable binaries retain manifest-based recovery.
   Launch-time checking reports the incomplete install without blocking launch.
-- **An npm launcher is followed to the program it starts, on the patch path only** (`npm-shim.ts`).
+- **An npm launcher is followed to the program it starts** (`npm-shim.ts`) — by the patcher always,
+  and at launch only on Windows, only for a `.cmd` whose text is exactly cmd-shim's forwarder for a
+  native bin, one hop, without canonicalizing (`src/claude-spawn.ts`; see `launch-and-wrapper.md`).
   **This is a Windows install shape**: npm's `bin-links` writes a symlink for a package bin on
   POSIX and only calls `cmd-shim` on Windows, where it writes three launchers per bin —
   extensionless `sh`, `.cmd`, `.ps1` — each naming its program relative to its OWN directory. The
   parsing is platform-independent (which is what makes it testable off Windows), but the install
-  shape is not. `findBinaryOnPath` prefers `claude.cmd` on Windows **on purpose**, because
-  launching claude there needs a shell script, and `realpathSync` cannot see through a launcher
+  shape is not. `findBinaryOnPath` prefers `claude.cmd` on Windows **on purpose**: it is the
+  launcher a shell can run when the launch cannot follow it, and `realpathSync` cannot see through a launcher
   (there is no symlink), so the file is parsed with a port of npm's `read-cmd-shim` grammar. Both
   bin shapes Claude Code has shipped must keep working: a native `bin/claude.exe`, which the
   launcher runs directly, and a legacy `cli.js`, which it hands to a nearby node — the program
@@ -973,7 +975,9 @@ relocates the Bun section and strands its old copy; that is independent of the r
   launcher's base directory to `$basedir_win` for the legacy shape; both spellings are read.
   A `cli.js` target is versioned by running it with clodex's own `process.execPath`, because it is
   not an executable on Windows and need not carry the executable bit anywhere. **Do not move this
-  into `findClaudeBinary()`** — launch needs the launcher; only the patcher needs the program.
+  into `findClaudeBinary()`** — discovery returns the launcher, and each caller decides whether to
+  follow it: the patcher always, the Windows launch only when skipping the launcher changes nothing
+  but the absence of `cmd.exe`.
   **Two rules read-cmd-shim does not have**, because clodex uses the answer to pick a file to
   OVERWRITE rather than to report on a link: whole-line comments (`REM`, `::`, `#`) are skipped (the
   grammar runs per line, so it also cannot stitch a target across two of them), and a launcher whose

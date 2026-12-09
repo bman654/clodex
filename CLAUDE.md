@@ -235,12 +235,14 @@ site to each build's own bundle; run it per format when you touch `src/patch-tra
 
 **`claude -p` end-to-end tests are manual only — NEVER add them to the automated suite.**
 
-`tests/vscode-launcher.windows.test.ts` and `tests/wrapper-substitution.windows.test.ts` run only
-on the `windows-launcher` CI job (`windows-latest`, after `pnpm build`): the first compiles the
-Windows VS Code launcher with the runner's real `csc.exe` and drives the resulting `.exe`; the
-second patches a compiled fake `claude.exe` with the real `clodex patch` and proves the launcher
-runs it in place of a pristine copy, after pinning what Node reports about files on NTFS. Both are
-skipped everywhere else; `pnpm test` on macOS or Linux says nothing about them. See
+`tests/vscode-launcher.windows.test.ts`, `tests/wrapper-substitution.windows.test.ts` and
+`tests/claude-launch.windows.test.ts` are skipped off Windows; CI runs them on the
+`windows-launcher` job (`windows-latest`, after `pnpm build`). The first compiles the Windows VS
+Code launcher with the runner's real `csc.exe` and drives the resulting `.exe`; the second patches
+a compiled fake `claude.exe` with the real `clodex patch` and proves the launcher runs it in place
+of a pristine copy, after pinning what Node reports about files on NTFS; the third proves
+`clodex claude` and `clodex-claude` start a compiled fake `claude.exe` — directly and behind npm's
+`claude.cmd` — without `cmd.exe`. `pnpm test` on macOS or Linux says nothing about them. See
 `.claude/docs/launch-and-wrapper.md`.
 
 ## Key constraints

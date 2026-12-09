@@ -6,7 +6,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { readNpmShim, resolveThroughNpmShims } from '../src/npm-shim.js';
+import { classifyNpmShimText, readNpmShim, resolveThroughNpmShims } from '../src/npm-shim.js';
 import {
   LEGACY_LAUNCHERS as LEGACY,
   NATIVE_LAUNCHERS as NATIVE,
@@ -375,5 +375,21 @@ describe('resolveThroughNpmShims', () => {
     expect(result.ok).toBe(false);
     if (result.ok) throw new Error('unreachable');
     expect(result.detail).toMatch(/more than 4 deep/);
+  });
+});
+
+describe('classifyNpmShimText', () => {
+  it('classifies the text it is given, not whatever the file holds now', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'clodex-shim-text-'));
+    try {
+      const shim = join(dir, 'claude.cmd');
+      writeFileSync(shim, '@echo off\r\n"%~dp0\\replaced\\other.exe" %*\r\n');
+      expect(classifyNpmShimText(shim, '@echo off\r\n"%~dp0\\bin\\claude.exe" %*\r\n'))
+        .toEqual({ kind: 'target', target: resolve(dir, 'bin/claude.exe') });
+      expect(readNpmShim(shim)).toEqual({ kind: 'target', target: resolve(dir, 'replaced/other.exe') });
+      expect(classifyNpmShimText(shim, null)).toEqual({ kind: 'unreadable-launcher' });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
