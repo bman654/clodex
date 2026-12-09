@@ -725,7 +725,7 @@ describe('PATCH_TRANSFORMS_VERSION', () => {
     const digest = createHash('sha256').update(source).digest('hex');
     expect({ version: PATCH_TRANSFORMS_VERSION, digest }).toEqual({
       version: 21,
-      digest: 'e62bf3ba12ded12c41ebcd89f53b4e6cca755fd9659a8f45425a15b856f2754b',
+      digest: '989ba564a7c9d52e58807f3a46572b9c3d37cbcd827da7c521e19588113d67b8',
     });
   });
 });

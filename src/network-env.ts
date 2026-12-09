@@ -113,3 +113,20 @@ export function recordNetworkEnvMutation(
     injected,
   } satisfies NetworkEnvContract);
 }
+
+/**
+ * The changes a launch's contract records, one per variable: the value clodex set (`injected`) and
+ * the one it replaced (`original`), `null` meaning unset. Empty when the contract is absent or
+ * malformed, which is what reverting it would do too.
+ */
+export function recordedNetworkEnvChanges(env: NodeJS.ProcessEnv): Array<{
+  name: ChildNetworkEnvVar;
+  injected: NetworkEnvValue;
+  original: NetworkEnvValue;
+}> {
+  const contract = parseNetworkEnvContract(env[NETWORK_ENV_CONTRACT_VAR]);
+  if (!contract) return [];
+  return CHILD_NETWORK_ENV_VARS
+    .filter(name => name in contract.original && name in contract.injected)
+    .map(name => ({ name, injected: contract.injected[name] ?? null, original: contract.original[name] ?? null }));
+}

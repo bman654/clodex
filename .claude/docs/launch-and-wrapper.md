@@ -241,8 +241,71 @@ the mod cannot route it refuses with a reason; it never lets a tagged agent run 
 - **Wrapper notices.** A server that answers but published no bridge file (it predates the mod)
   gets one stderr line on a chat launch. The VS Code fallback notice, which says to re-run
   `clodex patch`, is not shown when the mod is loaded, again only once it is materialised.
-- **Known limit.** A plain `claude` started from the Bash tool inherits the session's mod variables
-  and window; only clodex launchers scrub them.
+- **The Bash env file** (`src/bash-env-file.ts`, `claude-mod/env.sh`). A proxy-mode launch that
+  carries the mod — from `clodex claude --proxy` or the wrapper with a proxy server — sets
+  `CLAUDE_ENV_FILE` to `env.sh` in the materialised mod folder, which Claude Code sources before
+  each Bash-tool command. It replaces PATCH 10 for the Bash tool only: hooks, MCP and LSP servers
+  and the status line still get the launch's environment. A nested plain `claude` started from
+  Bash is therefore stock: the user's proxy, no mod.
+  - **The file holds no values.** Claude Code copies the env file's text into every Bash `-c`
+    argument (2.1.335 `darwin-arm64.js:16746`), which any local user can read in `ps`, and the
+    user's original proxy URL can carry credentials. The script is the same text for every launch
+    and part of the mod build; what a launch changed travels in Claude Code's environment as
+    `CLODEX_BASH_SET_<NAME>` (the value clodex launched with) and `CLODEX_BASH_WAS_<NAME>` (the one
+    it replaced), each present only when that value is set. The script reverts each name it lists
+    compare-before-revert, then unsets the pair: the network values the contract records, then
+    `CLAUDE_CODE_PLUGIN_DIRS`, `CLODEX_MOD_ID`, `CLODEX_MOD_DATA` and `CLAUDE_ENV_FILE` itself as
+    they were before the mod. A value a settings layer changed stays.
+    The window and its seed go only while they agree, the hint-header opt-in only while it is
+    clodex's; `CLODEX_MOD_SEED`, `CLODEX_MOD_LOADED` and the contract always go. A name the script
+    does not list is never passed (`BASH_RESTORED_VARIABLES`, tested against the script).
+  - **Tracing is off while the script works.** With `set -x` already on, every shell (`sh`,
+    `bash`, `zsh`, `dash`) would print `+ export HTTPS_PROXY=<the user's URL, credentials and all>`
+    to the Bash tool's output. The script records `$-`, runs `set +xv`, and turns the caller's `x`
+    and `v` back on before it chains the caller's file. That keeps clodex's values out of stderr,
+    not everything: with `set -x` on, the shell still prints the caller's env-file path as it
+    sources it (`+ . /path/to/theirs.sh`), and the caller's file runs with their tracing restored.
+  - A caller's own `CLAUDE_ENV_FILE` is sourced **last**, at its absolute path, saved from
+    `CLODEX_BASH_WAS_CLAUDE_ENV_FILE` before the reverts: it runs on the environment it would have
+    seen without clodex, its values win, and a `set -x` in it cannot trace the reverts. Every
+    launch, in either mode, releases what an earlier launch passed down outside Bash (a hook, an
+    MCP server, a background session's wrapper): it drops every `CLODEX_BASH_*` variable and puts
+    an inherited clodex script — the value its `CLODEX_BASH_SET_CLAUDE_ENV_FILE` names, or any
+    `env.sh` in a clodex mod folder — back to the caller's file behind it, or removes it
+    (`releaseInheritedBashEnv`). A clodex script is never chained.
+  - The file lives and dies with the mod folder: published with it, verified with it, swept with it.
+    A launch that loads the mod has it. It is as trusted as the mod's hooks in the same folder.
+  - **Not on Windows, nor where the PowerShell tool is on.** Claude Code also parses the env file
+    as plain `NAME=value` lines for its PowerShell tool (2.1.335 `win32-x64.js:12550`, `r7l`; the
+    same in 2.1.325); one line that is not, and every variable the user's hooks export is dropped
+    for PowerShell commands. On Windows that tool is on when `CLAUDE_CODE_USE_POWERSHELL_TOOL` is
+    truthy, when Git Bash is missing, under the sandbox's MXC backend, or by a server-side flag
+    (`tengu_cobalt_ridge`) clodex cannot see (`win32-x64.js:9354`, `KI`), so a Windows launch gets
+    no file and its Bash commands keep clodex's network values, as hooks and MCP servers do.
+    Elsewhere the tool is on only when the variable is truthy (`1`, `true`, `yes`, `on`, any case,
+    trimmed), and such a launch gets none either.
+  - **Limitation: a settings-level `CLAUDE_ENV_FILE` wins, from either launcher.** Claude Code
+    applies the `env` blocks of its settings sources to `process.env` after launch (2.1.335
+    `darwin-arm64.js:6126`) and before it reads `CLAUDE_ENV_FILE` (`:12586`), so a settings
+    `env.CLAUDE_ENV_FILE` replaces the script: that session's Bash commands keep clodex's proxy,
+    CA and mod variables, as hooks and MCP servers already do, and clodex does not warn. A settings
+    `env.CLAUDE_CODE_USE_POWERSHELL_TOOL` instead turns the PowerShell tool on after clodex decided:
+    Bash still sources the script and restores, but the PowerShell assignment parser (`r7l`)
+    rejects the script and discards the hook exports it would have read. The
+    fix is the user's: remove the setting, or chain their file through the `CLAUDE_ENV_FILE`
+    environment variable instead, which the script sources last. clodex deliberately does not
+    reproduce Claude Code's settings resolution to detect this — the VS Code wrapper included. An
+    earlier draft did, and each review round found another source it missed (a FIFO at a settings
+    path blocked the launch forever; a user-settings `env.CLAUDE_CONFIG_DIR` moves Claude Code to
+    a second settings folder).
+  - **Not every Bash call.** Claude Code skips the env file's text for a Bash call it runs with
+    credential variables scrubbed (`scrubCredentialEnv`, `darwin-arm64.js:16746`). In 2.1.335 two
+    things set it for Bash: the remote-tools serving profile, which runs commands served to a remote
+    session "without credential variables" (`:27722`), and the remote-tools dispatcher, which
+    forces `scrubCredentialEnv` (with a required sandbox) on calls whose policy stance is unattended
+    `own_record` (`:27860`). Those calls keep the launch's environment.
+  - Endpoint launches get none: their Bash children keep `ANTHROPIC_BASE_URL`, so a nested `claude`
+    is still bridged to the gateway and keeps the mod.
 
 ## Server discovery and the `clodex-claude` wrapper
 
@@ -341,6 +404,19 @@ If VS Code itself inherits `CLAUDECODE=1` because it was launched from inside a 
 the extension removes that marker from the chat environment but helper commands merge it back from
 the extension host. The chat remains eligible for substitution while helpers keep the handed-in
 binary; neither path selects an unverified executable.
+
+**Substitution stops where the mod covers the extension's binary** (`modReplacesPatchedCopy`,
+`src/wrapper-substitution-gate.ts`). The wrapper first prepares the launch of the handed-in binary
+as it is, and runs it instead of the patched copy only when that prepared launch loads the mod,
+gives Bash the env file as a regular file, knows the binary's version, and names this proxy server's
+bridge file, which the mod's own reader (`parseBridgeText`, through `readBridgeFile`) accepts with
+this server's port and pid. Then the selector (and its full hash) never runs. Otherwise — a server
+from before the mod, a bridge without `lookup`, an unknown version, below the floor, the switch off,
+a mod that could not be written, a script missing from it, Windows, the PowerShell tool on in the
+launch environment — the launch is prepared again for the selector's choice, and substitution and
+its notice are as above, so a VS Code session never has neither PATCH 10 nor the env file. The gate
+checks only what clodex controls: Claude Code settings that set `CLAUDE_ENV_FILE` or
+`CLAUDE_CODE_USE_POWERSHELL_TOOL` are the limitation above, the same here as from `clodex claude`.
 
 This substitution does not apply to endpoint mode, no-server launches, `--check`, direct terminal
 use, or ordinary/background `CLAUDE_CODE_PROCESS_WRAPPER` children. Tool, hook, and agent

@@ -9,6 +9,7 @@ import { dirname, join } from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildClaudeMod } from '../scripts/build-claude-mod.mjs';
 import { probeClaudeVersion } from '../src/claude-binary.js';
+import { spawnSync } from 'node:child_process';
 import { bridgeFilePath } from '../src/claude-mod-bridge.js';
 import { parseArgs, runClaudeCommand } from '../src/cli.js';
 import { loadHttpProxyRoutes, startConfiguredHttpProxy } from '../src/http-proxy/index.js';
@@ -83,7 +84,8 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(probeClaudeVersion).mockResolvedValue('2.1.340');
   for (const name of ['CLODEX_MOD_ID', 'CLODEX_MOD_DATA', 'CLODEX_MOD_LOADED', 'CLODEX_MOD_SEED',
-    'CLAUDE_CODE_PLUGIN_DIRS', 'CLAUDE_CODE_MAX_CONTEXT_TOKENS', 'CLODEX_CLAUDE_MOD']) delete process.env[name];
+    'CLAUDE_CODE_PLUGIN_DIRS', 'CLAUDE_CODE_MAX_CONTEXT_TOKENS', 'CLODEX_CLAUDE_MOD', 'CLAUDE_ENV_FILE',
+    'HTTPS_PROXY', 'HTTP_PROXY', 'https_proxy', 'http_proxy']) delete process.env[name];
   hoisted.selections = [];
 });
 
@@ -360,4 +362,114 @@ describe('a nested endpoint launch', () => {
       });
     }
   }
+});
+
+// The Bash env file: the mod folder's `env.sh`, with what it puts back passed in the environment.
+describe('clodex claude Bash env file', () => {
+  const script = () => join(modFolder(), 'env.sh');
+  const privateNames = (env: NodeJS.ProcessEnv) => Object.keys(env).filter(name => name.startsWith('CLODEX_BASH_')).sort();
+
+  /** What a command sees after `sh` sources the launch's `CLAUDE_ENV_FILE`, as Claude Code's Bash tool does. */
+  function bashSees(env: NodeJS.ProcessEnv): Record<string, string> {
+    const result = spawnSync('sh', ['-c', '. "$CLAUDE_ENV_FILE" && exec "$1" -e "process.stdout.write(JSON.stringify(process.env))"', 'sh', process.execPath], {
+      env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined)),
+      encoding: 'utf8',
+    });
+    expect(result.stderr).toBe('');
+    return JSON.parse(result.stdout) as Record<string, string>;
+  }
+
+  it.skipIf(process.platform === 'win32')('points a proxy launch at the mod\'s script, and its Bash commands get the user\'s proxy back', async () => {
+    await withFreshHome(async () => {
+      stubProxyMode();
+      process.env.HTTPS_PROXY = 'http://user:secret@corp:3128';
+      try {
+        expect(await runClaudeCommand(parseArgs(['claude', '--proxy', '--', '-p', 'hi']))).toBe(0);
+      } finally {
+        delete process.env.HTTPS_PROXY;
+      }
+      const { env } = launched();
+      const proxy = `http://127.0.0.1:${PROXY_PORT}`;
+      expect(env).toMatchObject({
+        CLAUDE_ENV_FILE: script(),
+        HTTPS_PROXY: proxy,
+        CLODEX_MOD_ID: modId,
+        CLODEX_BASH_SET_HTTPS_PROXY: proxy,
+        CLODEX_BASH_WAS_HTTPS_PROXY: 'http://user:secret@corp:3128',
+        CLODEX_BASH_SET_CLAUDE_ENV_FILE: script(),
+      });
+      expect(env).not.toHaveProperty('CLODEX_BASH_WAS_CLAUDE_ENV_FILE');
+      expect(readFileSync(script(), 'utf8')).not.toContain('secret');
+      const sees = bashSees(env);
+      expect(sees).toMatchObject({ HTTPS_PROXY: 'http://user:secret@corp:3128' });
+      for (const name of ['HTTP_PROXY', 'https_proxy', 'NODE_EXTRA_CA_CERTS', 'CLAUDE_CODE_PLUGIN_DIRS', 'CLODEX_MOD_ID',
+        'CLODEX_MOD_DATA', 'CLODEX_MOD_SEED', 'CLAUDE_CODE_MAX_CONTEXT_TOKENS', 'CLAUDE_ENV_FILE',
+        'CLAUDE_CODE_CLODEX_NETWORK_ENV']) expect(sees).not.toHaveProperty(name);
+      expect(privateNames(sees)).toEqual([]);
+    });
+  });
+
+  it.skipIf(process.platform === 'win32')('chains the caller\'s own env file, at its absolute path', async () => {
+    await withFreshHome(async home => {
+      stubProxyMode();
+      const own = join(home, 'my env.sh');
+      writeFileSync(own, 'export USER_MARK=from-user-file\n');
+      process.env.CLAUDE_ENV_FILE = own;
+      expect(await runClaudeCommand(parseArgs(['claude', '--proxy', '--', '-p', 'hi']))).toBe(0);
+      const { env } = launched();
+      expect(env).toMatchObject({ CLAUDE_ENV_FILE: script(), CLODEX_BASH_WAS_CLAUDE_ENV_FILE: own });
+      expect(bashSees(env)).toMatchObject({ CLAUDE_ENV_FILE: own, USER_MARK: 'from-user-file' });
+    });
+  });
+
+  it.each([
+    ['below the floor', () => vi.mocked(probeClaudeVersion).mockResolvedValue('2.1.323')],
+    ['with the switch off', () => { process.env.CLODEX_CLAUDE_MOD = 'off'; }],
+    ['with the PowerShell tool turned on', () => { process.env.CLAUDE_CODE_USE_POWERSHELL_TOOL = ' Yes '; }],
+  ])('gives a proxy launch %s none', async (_label, arrange) => {
+    await withFreshHome(async () => {
+      stubProxyMode();
+      arrange();
+      try {
+        expect(await runClaudeCommand(parseArgs(['claude', '--proxy', '--', '-p', 'hi']))).toBe(0);
+      } finally {
+        delete process.env.CLAUDE_CODE_USE_POWERSHELL_TOOL;
+      }
+      const { env } = launched();
+      expect(env).not.toHaveProperty('CLAUDE_ENV_FILE');
+      expect(privateNames(env)).toEqual([]);
+    });
+  });
+
+  it('gives an endpoint launch none, and keeps the caller\'s own', async () => {
+    await withFreshHome(async home => {
+      stubEndpointLaunch();
+      const own = join(home, 'my env.sh');
+      process.env.CLAUDE_ENV_FILE = own;
+      expect(await runClaudeCommand(parseArgs(endpointArgs))).toBe(0);
+      const { env } = launched();
+      expect(env).toMatchObject({ CLODEX_MOD_ID: modId, CLAUDE_ENV_FILE: own });
+      expect(privateNames(env)).toEqual([]);
+    });
+  });
+
+  it('puts back the caller\'s file behind an inherited clodex script, and drops the outer launch\'s values', async () => {
+    await withFreshHome(async home => {
+      stubEndpointLaunch();
+      const own = join(home, 'my env.sh');
+      const outer = join(home, 'claude-mod', 'aaaaaaaaaaaa', 'env.sh');
+      process.env.CLAUDE_ENV_FILE = outer;
+      process.env.CLODEX_BASH_SET_CLAUDE_ENV_FILE = outer;
+      process.env.CLODEX_BASH_WAS_CLAUDE_ENV_FILE = own;
+      process.env.CLODEX_BASH_WAS_HTTPS_PROXY = 'http://corp:3128';
+      try {
+        expect(await runClaudeCommand(parseArgs(endpointArgs))).toBe(0);
+      } finally {
+        for (const name of ['CLODEX_BASH_SET_CLAUDE_ENV_FILE', 'CLODEX_BASH_WAS_CLAUDE_ENV_FILE', 'CLODEX_BASH_WAS_HTTPS_PROXY']) delete process.env[name];
+      }
+      const { env } = launched();
+      expect(env).toMatchObject({ CLAUDE_ENV_FILE: own });
+      expect(privateNames(env)).toEqual([]);
+    });
+  });
 });

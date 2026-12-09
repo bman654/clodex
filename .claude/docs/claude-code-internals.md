@@ -484,6 +484,43 @@ environment through the entrypoint scrubber, which removes `claude-vscode`, `cla
 VS Code entrypoint and neither child marker; background pty hosts are excluded by the missing
 entrypoint rather than by a marker.
 
+## `CLAUDE_ENV_FILE` (verified 2.1.325 and 2.1.335, darwin-arm64 and win32-x64)
+
+- Read and cached, including a miss (`nHn` in 2.1.335 `darwin-arm64.js:12586`): the file's text,
+  trimmed, then each hook-written `*-hook-N.sh` in the session-env folder, joined by newlines.
+  `ENOENT` is silent. The cache is **not** once per session: `Rae()` drops it after session-start
+  hooks (`:14743`), hooks that leave the session env stale (`:14227`, `:17048`, `:58587`), working
+  directory changes (`:16756`, `:58720`, `:58727`) and a clear (`:50539`).
+- Read from `process.env` **after** settings are applied. `applyConfigEnvironmentVariables`
+  (`:6126`) assigns the `env` map of the global config (`.claude.json`'s legacy `env`), then each
+  enabled source in order `userSettings`, `projectSettings`, `localSettings`, `flagSettings`,
+  `policySettings` (`it()`, `:991`, filtered by `--setting-sources`; flag and policy always on).
+  The path resolver is `N7`/`Apn`
+  (`:1860`), the managed folder `ju()` (`:1549`: `/Library/Application Support/ClaudeCode`,
+  `/etc/claude-code`), the managed-preferences plists `sqd()` (`:1815`), the remote cache `c4()`
+  (`:1567`).
+- **Bash tool:** that joined text is pasted into the command's `bash -c` script, followed by `:`
+  (`darwin-arm64.js:16746`), so it is in the shell's argv — visible to any local user in `ps`.
+  Skipped when the call scrubs credential env (`scrubCredentialEnv`): in 2.1.335 that is set for
+  Bash only through a tool constraint, from two places — the remote-tools serving profile (`uAl`,
+  `interim_floor`, `:27722`: commands served to a remote session "without credential variables"),
+  and the remote-tools dispatcher (`lr`, `:27860`), which overrides the constraints with
+  `{sandbox:"required",scrubCredentialEnv:!0}` when the policy stance is unattended `own_record`
+  and `C7t()` holds.
+- **PowerShell tool:** the same text goes through an assignment parser (`VJl` darwin, `r7l`
+  `win32-x64.js:12550`; used at `win32-x64.js:16711` only for `powershell`). Every line must be a
+  comment, blank, or `[export |declare -x ]NAME=` with an unquoted-safe, `'…'` or `"…"` (no raw
+  `$` or backtick) value; any other line discards the whole map, hook exports included. On Windows
+  a value containing `/` or `\` is dropped from the map.
+- **When the PowerShell tool is on** (`KI`, `win32-x64.js:9354`): off Windows only when
+  `CLAUDE_CODE_USE_POWERSHELL_TOOL` is truthy (`1`/`true`/`yes`/`on`, trimmed, any case). On
+  Windows: the variable's value when set; else on under the sandbox's MXC backend (2.1.335, not
+  2.1.325) or with Git Bash missing; else the `tengu_cobalt_ridge` flag (default off).
+- Hooks for `SessionStart`, `Setup`, `CwdChanged` and `FileChanged` get their own `CLAUDE_ENV_FILE`
+  (the hook file to append to), not the session's.
+
+clodex's use of it: `.claude/docs/launch-and-wrapper.md` ("The Bash env file").
+
 ## `NO_PROXY` cannot solve child-env isolation (verified 2.1.221)
 
 It has **no process dimension** — parent and children read the same variables — and it is a denylist

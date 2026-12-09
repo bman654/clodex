@@ -21,6 +21,7 @@ import { publishFolderByRename } from '../src/publish-folder.js';
 import {
   BRIDGE_LEFTOVER_TTL_MS,
   CLAUDE_MOD_FOLDER_TTL_MS,
+  CLAUDE_MOD_REQUIRED_FILES,
   materialiseClaudeMod,
   readShippedClaudeMod,
   sweepClaudeModHome,
@@ -229,6 +230,20 @@ describe('readShippedClaudeMod', () => {
       const out = join(scratch, 'claude-mod');
       buildClaudeMod({ outDir: out });
       writeFileSync(join(out, '.claude-plugin', 'plugin.json'), JSON.stringify({ name }));
+      expect(readShippedClaudeMod(out)).toBeNull();
+    },
+  );
+
+  it('requires exactly the files the build ships', () => {
+    expect([...CLAUDE_MOD_REQUIRED_FILES].sort()).toEqual([...CLAUDE_MOD_FILES].sort());
+  });
+
+  it.each(CLAUDE_MOD_FILES.filter(file => file !== '.claude-plugin/plugin.json'))(
+    'carries no usable mod when %s is missing: a partial install',
+    file => {
+      const out = join(scratch, 'claude-mod');
+      buildClaudeMod({ outDir: out });
+      rmSync(join(out, file));
       expect(readShippedClaudeMod(out)).toBeNull();
     },
   );

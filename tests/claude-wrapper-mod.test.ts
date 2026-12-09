@@ -64,6 +64,7 @@ const RECORDED_ENV = [
   'CLODEX_MOD_SEED',
   'HTTPS_PROXY',
   'ANTHROPIC_BASE_URL',
+  'CLAUDE_ENV_FILE',
 ] as const;
 type RecordedEnv = Record<(typeof RECORDED_ENV)[number], string | null>;
 const NEUTRAL_ENV: NodeJS.ProcessEnv = Object.fromEntries([
@@ -233,7 +234,14 @@ async function startServer(
 
 const noMod = { CLAUDE_CODE_PLUGIN_DIRS: null, CLODEX_MOD_ID: null, CLODEX_MOD_DATA: null, CLODEX_MOD_LOADED: null } as const;
 const noSeed = { CLAUDE_CODE_MAX_CONTEXT_TOKENS: null, CLODEX_MOD_SEED: null } as const;
-const noNetwork = { HTTPS_PROXY: null, ANTHROPIC_BASE_URL: null } as const;
+const noNetwork = { HTTPS_PROXY: null, ANTHROPIC_BASE_URL: null, CLAUDE_ENV_FILE: null } as const;
+
+/** The mod folder's Bash env script, which a test that expects it also expects to be there. */
+function envFile(): string {
+  const path = join(modFolder(), 'env.sh');
+  expect(existsSync(path)).toBe(true);
+  return path;
+}
 
 function injected(extra: Partial<RecordedEnv> = {}): RecordedEnv {
   return {
@@ -267,6 +275,7 @@ describe('clodex-claude wrapper loads the Claude Code mod', () => {
         CLAUDE_CODE_MAX_CONTEXT_TOKENS: '500000',
         CLODEX_MOD_SEED: '500000',
         HTTPS_PROXY: `http://127.0.0.1:${port}`,
+        CLAUDE_ENV_FILE: envFile(),
       }),
     });
     expect(result.stderr).toBe('');
@@ -302,13 +311,13 @@ describe('clodex-claude wrapper loads the Claude Code mod', () => {
   it('tells a chat launch once that a server without a bridge file predates the mod, and a helper nothing', async () => {
     const port = await startServer('proxy', null);
     const claude = fakeClaude('claude', '2.1.340');
+    const chatArgs = ['--output-format', 'stream-json', '--verbose'];
+    const chat = await launch(claude, chatArgs);
     const expectedEnv = injected({
       CLODEX_MOD_DATA: bridgePath('proxy', port),
       HTTPS_PROXY: `http://127.0.0.1:${port}`,
+      CLAUDE_ENV_FILE: envFile(),
     });
-
-    const chatArgs = ['--output-format', 'stream-json', '--verbose'];
-    const chat = await launch(claude, chatArgs);
     expect(chat.launched).toEqual({ args: ['--plugin-dir', modFolder(), ...chatArgs], env: expectedEnv });
     expect(chat.result.stderr).toBe(`${SERVER_PREDATES_MOD_NOTICE}\n`);
 
@@ -414,13 +423,6 @@ describe('clodex-claude wrapper loads the Claude Code mod', () => {
   it('skips a Claude Code below 2.1.324, and injects at 2.1.324 and, through the environment only, when the version is unknown', async () => {
     const port = await startServer('proxy', { baseWindow: 500_000 });
     const args = ['-p', 'hi'];
-    const withMod = injected({
-      CLODEX_MOD_DATA: bridgePath('proxy', port),
-      CLAUDE_CODE_MAX_CONTEXT_TOKENS: '500000',
-      CLODEX_MOD_SEED: '500000',
-      HTTPS_PROXY: `http://127.0.0.1:${port}`,
-    });
-
     const old = await launch(fakeClaude('claude-old', '2.1.323'), args);
     expect(old.launched).toEqual({
       args,
@@ -429,6 +431,13 @@ describe('clodex-claude wrapper loads the Claude Code mod', () => {
     expect(old.result.stderr).toBe('');
 
     const floor = await launch(fakeClaude('claude-floor', '2.1.324'), args);
+    const withMod = injected({
+      CLODEX_MOD_DATA: bridgePath('proxy', port),
+      CLAUDE_CODE_MAX_CONTEXT_TOKENS: '500000',
+      CLODEX_MOD_SEED: '500000',
+      HTTPS_PROXY: `http://127.0.0.1:${port}`,
+      CLAUDE_ENV_FILE: envFile(),
+    });
     expect(floor.launched).toEqual({ args: ['--plugin-dir', modFolder(), ...args], env: withMod });
 
     // A binary that does not answer as Claude Code keeps its argv exactly: the mod rides the env.
@@ -506,6 +515,7 @@ describe('clodex-claude wrapper loads the Claude Code mod', () => {
           CLAUDE_CODE_MAX_CONTEXT_TOKENS: '500000',
           CLODEX_MOD_SEED: '500000',
           HTTPS_PROXY: `http://127.0.0.1:${port}`,
+          CLAUDE_ENV_FILE: envFile(),
         }),
       });
     });
@@ -544,6 +554,7 @@ describe('clodex-claude wrapper loads the Claude Code mod', () => {
         CLAUDE_CODE_MAX_CONTEXT_TOKENS: '500000',
         CLODEX_MOD_SEED: '500000',
         HTTPS_PROXY: `http://127.0.0.1:${port}`,
+        CLAUDE_ENV_FILE: envFile(),
       }));
     });
 
@@ -554,6 +565,7 @@ describe('clodex-claude wrapper loads the Claude Code mod', () => {
       expect(launched.env).toEqual(injected({
         CLODEX_MOD_DATA: bridgePath('proxy', port),
         HTTPS_PROXY: `http://127.0.0.1:${port}`,
+        CLAUDE_ENV_FILE: envFile(),
       }));
     });
 
@@ -579,6 +591,7 @@ describe('clodex-claude wrapper loads the Claude Code mod', () => {
         CLODEX_MOD_DATA: bridgePath('proxy', port),
         CLAUDE_CODE_MAX_CONTEXT_TOKENS: '150000',
         HTTPS_PROXY: `http://127.0.0.1:${port}`,
+        CLAUDE_ENV_FILE: envFile(),
       }));
     });
   });
@@ -730,5 +743,206 @@ describe('clodex-claude VS Code fallback with the mod', () => {
     const auth = await run([handedInPath, 'auth', 'status', '--json'], vscode);
     expect(auth).toMatchObject({ code: 0, signal: null, stderr: '' });
     expect(JSON.parse(auth.stdout)).toMatchObject({ args: ['auth', 'status', '--json'] });
+  });
+});
+
+describe('clodex-claude VS Code: the patched copy or the extension\'s own with the mod', () => {
+  const vscode = { CLAUDE_CODE_ENTRYPOINT: 'claude-vscode' };
+  const chatArgs = ['--output-format', 'stream-json', 'space value'];
+  const LAUNCH_ENV = ['CLAUDE_ENV_FILE', 'CLODEX_MOD_ID', 'CLODEX_MOD_DATA', 'HTTPS_PROXY', 'ANTHROPIC_BASE_URL'] as const;
+
+  async function fixture(version: string): Promise<{ handedInPath: string }> {
+    return createPatchedWrapperFixture({
+      testRoot, clodexHome, sentinel: patchFixture.sentinel, version, recordEnv: LAUNCH_ENV,
+    });
+  }
+
+  async function runVsCode(handedInPath: string, env: NodeJS.ProcessEnv = {}): Promise<{
+    result: WrapperResult;
+    launched: { identity: string; args: string[]; env: Record<(typeof LAUNCH_ENV)[number], string | null> };
+  }> {
+    const result = await run([handedInPath, ...chatArgs], { ...vscode, ...env });
+    expect(result).toMatchObject({ code: 0, signal: null });
+    return { result, launched: JSON.parse(result.stdout) as never };
+  }
+
+  const patchedCopy = (port: number) => ({
+    identity: 'patched-install',
+    args: chatArgs,
+    env: { CLAUDE_ENV_FILE: null, CLODEX_MOD_ID: null, CLODEX_MOD_DATA: null, HTTPS_PROXY: `http://127.0.0.1:${port}`, ANTHROPIC_BASE_URL: null },
+  });
+
+  it('runs the extension\'s own binary with the mod and the Bash env file when a bridge server answers', async () => {
+    const port = await startServer('proxy', { baseWindow: 500_000 });
+    const { handedInPath } = await fixture('2.1.340');
+    const { result, launched } = await runVsCode(handedInPath);
+    expect(launched).toMatchObject({
+      identity: 'extension-bundle',
+      args: ['--plugin-dir', modFolder(), ...chatArgs],
+      env: {
+        CLAUDE_ENV_FILE: envFile(),
+        CLODEX_MOD_ID: modId,
+        CLODEX_MOD_DATA: bridgePath('proxy', port),
+        HTTPS_PROXY: `http://127.0.0.1:${port}`,
+        ANTHROPIC_BASE_URL: null,
+      },
+    });
+    expect(result.stderr).toBe('');
+  });
+
+  it('runs the extension\'s own binary at the floor, 2.1.324', async () => {
+    await startServer('proxy', { baseWindow: 500_000 });
+    const { handedInPath } = await fixture('2.1.324');
+    const { launched } = await runVsCode(handedInPath);
+    expect(launched).toMatchObject({ identity: 'extension-bundle', env: { CLAUDE_ENV_FILE: envFile(), CLODEX_MOD_ID: modId } });
+  });
+
+  it.each([
+    ['the server predates the mod (no bridge file)', 'none'],
+    ['the server\'s bridge file is of a contract this clodex does not know', 'unknown-contract'],
+    ['the server\'s bridge file has no lookup, which the mod will not route by', 'legacy'],
+    ['the bridge file is another gateway\'s', 'other-pid'],
+  ] as const)('keeps the patched copy when %s', async (_label, bridge) => {
+    const port = await startServer('proxy', bridge === 'none' ? null : { baseWindow: 500_000, legacy: bridge === 'legacy' });
+    if (bridge === 'unknown-contract') {
+      writeFileSync(bridgePath('proxy', port), JSON.stringify({ contract: 2, pid: process.pid, mode: 'proxy', port }));
+    }
+    if (bridge === 'other-pid') {
+      const file = JSON.parse(readFileSync(bridgePath('proxy', port), 'utf8')) as Record<string, unknown>;
+      writeFileSync(bridgePath('proxy', port), JSON.stringify({ ...file, pid: process.pid + 1 }));
+    }
+    const { handedInPath } = await fixture('2.1.340');
+    const { result, launched } = await runVsCode(handedInPath);
+    expect(launched).toMatchObject(patchedCopy(port));
+    expect(result.stderr).toBe('');
+  });
+
+  it.each([
+    ['the mod switch is off', '2.1.340', { CLODEX_CLAUDE_MOD: 'off' }],
+    ['the binary is below the mod floor', '2.1.323', {}],
+    ['the PowerShell tool is turned on, so the launch gets no Bash env file', '2.1.340', { CLAUDE_CODE_USE_POWERSHELL_TOOL: '1' }],
+  ] as const)('keeps the patched copy when %s', async (_label, version, env) => {
+    const port = await startServer('proxy', { baseWindow: 500_000 });
+    const { handedInPath } = await fixture(version);
+    const { result, launched } = await runVsCode(handedInPath, env);
+    expect(launched).toMatchObject(patchedCopy(port));
+    expect(result.stderr).toBe('');
+  });
+
+  it('keeps the patched copy when the mod could not be put in place', async () => {
+    const port = await startServer('proxy', { baseWindow: 500_000 });
+    const { handedInPath } = await fixture('2.1.340');
+    for (let copy = 0; copy <= 9; copy++) {
+      writeFileSync(join(clodexHome, 'claude-mod', copy === 0 ? modId : `${modId}-${copy}`), 'not a folder');
+    }
+    const { launched } = await runVsCode(handedInPath);
+    expect(launched).toMatchObject(patchedCopy(port));
+  });
+
+  it('never substitutes for an endpoint server, and gives that launch no Bash env file', async () => {
+    const port = await startServer('endpoint', { baseWindow: 500_000 });
+    const { handedInPath } = await fixture('2.1.340');
+    const { launched } = await runVsCode(handedInPath);
+    expect(launched).toMatchObject({
+      identity: 'extension-bundle',
+      args: ['--plugin-dir', modFolder(), ...chatArgs],
+      env: {
+        CLAUDE_ENV_FILE: null,
+        CLODEX_MOD_ID: modId,
+        CLODEX_MOD_DATA: bridgePath('endpoint', port),
+        HTTPS_PROXY: null,
+        ANTHROPIC_BASE_URL: `http://127.0.0.1:${port}/anthropic`,
+      },
+    });
+  });
+});
+
+describe('clodex-claude Bash env file', () => {
+  const NAMES = ['HTTPS_PROXY', 'HTTP_PROXY', 'https_proxy', 'http_proxy', 'NO_PROXY', 'NODE_EXTRA_CA_CERTS',
+    'CLAUDE_CODE_CLODEX_NETWORK_ENV', 'CLAUDE_CODE_PLUGIN_DIRS', 'CLODEX_MOD_ID', 'CLODEX_MOD_DATA',
+    'CLODEX_MOD_SEED', 'CLAUDE_CODE_MAX_CONTEXT_TOKENS', 'CLAUDE_ENV_FILE', 'USER_MARK',
+    'CLODEX_BASH_WAS_HTTPS_PROXY', 'CLODEX_BASH_SET_CLAUDE_ENV_FILE', 'CLODEX_BASH_WAS_CLAUDE_ENV_FILE'];
+
+  /**
+   * A fake `claude` that does what its Bash tool does: sources `CLAUDE_ENV_FILE` in `sh`, then
+   * records what a command sees. Its environment before that is recorded too.
+   */
+  function bashToolClaude(): { path: string; marker: string } {
+    const path = join(testRoot, 'claude-bash');
+    const marker = join(testRoot, 'claude-bash.json');
+    const dump = `${JSON.stringify(process.execPath)} -e 'const n=${JSON.stringify(NAMES)};process.stdout.write(JSON.stringify(Object.fromEntries(n.map(k=>[k,process.env[k]??null]))))'`;
+    writeFileSync(path, [
+      '#!/bin/sh',
+      'if [ "$1" = "--version" ]; then echo "2.1.340 (Claude Code)"; exit 0; fi',
+      `before=$(${dump})`,
+      `after=$(sh -c '. "$CLAUDE_ENV_FILE"; ${dump.replace(/'/g, `'\\''`)}' </dev/null)`,
+      `printf '{"before":%s,"after":%s}' "$before" "$after" > ${JSON.stringify(marker)}`,
+      '',
+    ].join('\n'), { mode: 0o755 });
+    chmodSync(path, 0o755);
+    return { path, marker };
+  }
+
+  it('gives a proxy launch\'s Bash commands the user\'s own network values and none of clodex\'s', async () => {
+    const port = await startServer('proxy', { baseWindow: 500_000 });
+    const own = join(testRoot, 'my env.sh');
+    writeFileSync(own, 'export USER_MARK=from-user-file\n');
+    const claude = bashToolClaude();
+    const result = await run([claude.path, '-p', 'hi'], {
+      HTTPS_PROXY: 'http://corp:3128',
+      NO_PROXY: 'api.anthropic.com,internal',
+      CLAUDE_ENV_FILE: own,
+    });
+    expect(result).toMatchObject({ code: 0, signal: null, stderr: '' });
+    const { before, after } = JSON.parse(readFileSync(claude.marker, 'utf8')) as Record<'before' | 'after', Record<string, string | null>>;
+    const proxy = `http://127.0.0.1:${port}`;
+    expect(before).toMatchObject({
+      HTTPS_PROXY: proxy, HTTP_PROXY: proxy, https_proxy: proxy, http_proxy: proxy, NO_PROXY: 'internal',
+      NODE_EXTRA_CA_CERTS: caPath, CLODEX_MOD_ID: modId, CLAUDE_ENV_FILE: envFile(), USER_MARK: null,
+      CLODEX_BASH_WAS_HTTPS_PROXY: 'http://corp:3128', CLODEX_BASH_SET_CLAUDE_ENV_FILE: envFile(),
+      CLODEX_BASH_WAS_CLAUDE_ENV_FILE: own,
+    });
+    expect(after).toEqual({
+      HTTPS_PROXY: 'http://corp:3128', HTTP_PROXY: null, https_proxy: null, http_proxy: null,
+      NO_PROXY: 'api.anthropic.com,internal', NODE_EXTRA_CA_CERTS: null, CLAUDE_CODE_CLODEX_NETWORK_ENV: null,
+      CLAUDE_CODE_PLUGIN_DIRS: null, CLODEX_MOD_ID: null, CLODEX_MOD_DATA: null, CLODEX_MOD_SEED: null,
+      CLAUDE_CODE_MAX_CONTEXT_TOKENS: null, CLAUDE_ENV_FILE: own, USER_MARK: 'from-user-file',
+      CLODEX_BASH_WAS_HTTPS_PROXY: null, CLODEX_BASH_SET_CLAUDE_ENV_FILE: null, CLODEX_BASH_WAS_CLAUDE_ENV_FILE: null,
+    });
+  });
+
+  /** What a clodex launch outside the Bash tool (a hook, an MCP server) passes down. */
+  function outerLaunch(own: string | undefined): NodeJS.ProcessEnv {
+    const outer = join(clodexHome, 'claude-mod', 'aaaaaaaaaaaa', 'env.sh');
+    return {
+      CLAUDE_ENV_FILE: outer,
+      CLODEX_BASH_SET_CLAUDE_ENV_FILE: outer,
+      ...(own === undefined ? {} : { CLODEX_BASH_WAS_CLAUDE_ENV_FILE: own }),
+      CLODEX_BASH_WAS_HTTPS_PROXY: 'http://outer-user:3128',
+      CLODEX_BASH_SET_HTTPS_PROXY: 'http://127.0.0.1:1',
+    };
+  }
+
+  it('replaces an inherited clodex script with the user\'s own behind it, and drops the outer launch\'s values', async () => {
+    await startServer('proxy', { baseWindow: 500_000 });
+    const own = join(testRoot, 'my env.sh');
+    writeFileSync(own, 'export USER_MARK=from-user-file\n');
+    const claude = bashToolClaude();
+    const result = await run([claude.path, '-p', 'hi'], outerLaunch(own));
+    expect(result).toMatchObject({ code: 0, signal: null, stderr: '' });
+    const { before, after } = JSON.parse(readFileSync(claude.marker, 'utf8')) as Record<'before' | 'after', Record<string, string | null>>;
+    expect(before).toMatchObject({ CLAUDE_ENV_FILE: envFile(), CLODEX_BASH_WAS_CLAUDE_ENV_FILE: own, CLODEX_BASH_WAS_HTTPS_PROXY: null });
+    expect(after).toMatchObject({ CLAUDE_ENV_FILE: own, USER_MARK: 'from-user-file', HTTPS_PROXY: null });
+  });
+
+  it.each([
+    ['puts back the user\'s own file behind it', 'own'],
+    ['removes one with nothing behind it', 'none'],
+  ] as const)('on an endpoint launch, an inherited clodex script: %s', async (_label, behind) => {
+    await startServer('endpoint', { baseWindow: 500_000 });
+    const own = join(testRoot, 'my env.sh');
+    const claude = fakeClaude('claude', '2.1.340');
+    const { launched } = await launch(claude, ['-p', 'hi'], outerLaunch(behind === 'own' ? own : undefined));
+    expect(launched.env.CLAUDE_ENV_FILE).toBe(behind === 'own' ? own : null);
   });
 });

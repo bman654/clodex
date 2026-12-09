@@ -146,7 +146,7 @@ flowchart LR
 > Using Claude Code's agents view or background agents? Ask your Claude Code agent to read [docs/background-agents.md](docs/background-agents.md) and set it up for you — one global `clodex server --proxy` plus the `clodex-claude` wrapper bin bridges every claude process automatically.
 
 > [!TIP]
-> Using the Claude Code VS Code extension? `clodex-claude` launches your verified clodex-patched install in place of the extension's bundled binary, so clodex models appear in its model picker; follow the [VS Code setup](docs/background-agents.md#vs-code-model-picker). On Windows, `clodex install-vscode-launcher` first builds the `.exe` the extension needs to launch Claude Code through `clodex-claude`; see [docs/windows-setup.md](docs/windows-setup.md).
+> Using the Claude Code VS Code extension? Point it at `clodex-claude`; follow the [VS Code setup](docs/background-agents.md#vs-code-model-picker). When the extension's own Claude Code is 2.1.324 or later and clodex's mod is on, `clodex-claude` runs that binary with the mod, so agents can use clodex models and `/model <alias>` works, but the model picker shows no clodex rows. Below 2.1.324, or with the mod off, it launches your verified clodex-patched install of the same build in place of the extension's bundled binary, so clodex models appear in its model picker. On Windows, `clodex install-vscode-launcher` first builds the `.exe` the extension needs to launch Claude Code through `clodex-claude`; see [docs/windows-setup.md](docs/windows-setup.md).
 
 ## CLI reference
 

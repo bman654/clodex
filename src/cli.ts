@@ -1411,7 +1411,7 @@ async function runClaudeHttpProxyCommand(
   try {
     const bridgePath = bridgeFilePath('proxy', handle.port);
     const exitCode = await launchClaude(
-      claudeModLaunchEnv(childEnv, mod, { path: bridgePath, seed: proxyLaunchSeed(bridgePath, childEnv, claudeArgs) }),
+      claudeModLaunchEnv(childEnv, mod, { path: bridgePath, seed: proxyLaunchSeed(bridgePath, childEnv, claudeArgs) }, true),
       undefined,
       [...traceArgs, ...claudeArgs],
       { modFolder: mod?.folder },

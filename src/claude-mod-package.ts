@@ -51,6 +51,19 @@ const BRIDGE_LEFTOVER = /\.json\.(?:tmp|aside)-/;
 /** Called at each point a sweep's removal can be overtaken; tests make other writers act there. */
 export type SweepSeam = (path: string, point: RemovalPoint) => void;
 
+/**
+ * Every file the mod ships (`scripts/build-claude-mod.mjs`, `CLAUDE_MOD_FILES`, which a test keeps
+ * equal). A package missing any of them carries no usable mod: a launch would otherwise load a mod
+ * without its hooks, or point Claude Code's Bash env file at a script that is not there.
+ */
+export const CLAUDE_MOD_REQUIRED_FILES: readonly string[] = [
+  '.claude-plugin/plugin.json',
+  'env.sh',
+  'hooks/hooks.json',
+  'hooks/register.ts',
+  'hooks/tag.ts',
+];
+
 export interface ShippedClaudeMod {
   id: string;
   /** Every file of the shipped mod, by its path relative to the mod folder. */
@@ -82,7 +95,8 @@ function listFiles(root: string, relative = ''): string[] {
 
 /**
  * Read the shipped mod and its build id, from the plugin name the build stamped. `null` when the
- * package carries no usable mod; a launch then goes on without one.
+ * package carries no usable mod — no stamped name, or a required file missing; a launch then goes
+ * on without one.
  */
 export function readShippedClaudeMod(dir: string = shippedClaudeModDir()): ShippedClaudeMod | null {
   try {
@@ -91,6 +105,7 @@ export function readShippedClaudeMod(dir: string = shippedClaudeModDir()): Shipp
     const id = typeof name === 'string' ? PLUGIN_NAME.exec(name)?.[1] : undefined;
     if (id === undefined) return null;
     const files = new Map(listFiles(dir).map(file => [file, readFileSync(join(dir, file))] as const));
+    if (!CLAUDE_MOD_REQUIRED_FILES.every(file => files.has(file))) return null;
     return { id, files };
   } catch {
     return null;

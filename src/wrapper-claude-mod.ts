@@ -6,6 +6,7 @@
 // and a full hash only for a binary the size of the recorded patched one.
 
 import { existsSync, statSync } from 'node:fs';
+import { launchTakesBashEnvFile, releaseInheritedBashEnv, withBashEnvFile } from './bash-env-file.js';
 import { bridgeFilePath, readBridgeSeed } from './claude-mod-bridge.js';
 import {
   claudeModSetupFailed,
@@ -79,6 +80,10 @@ export interface WrapperLaunch {
   modSetupFailed: boolean;
   /** The mod is loaded but the server it connects to published no bridge file. */
   serverPredatesMod: boolean;
+  /** The launch's Bash commands get the user's own environment back (`bash-env-file.ts`). */
+  bashEnvFile: boolean;
+  /** The binary's version, as the plan read it; `null` when unknown or not read. */
+  version: string | null;
 }
 
 /**
@@ -94,7 +99,7 @@ export async function wrapperClaudeModLaunch(options: {
   state: ServerRuntimeState | null;
   substitution: WrapperTargetReason | undefined;
 }): Promise<WrapperLaunch> {
-  const env = scrubInheritedModEnv(options.env, options.inherited);
+  const env = releaseInheritedBashEnv(scrubInheritedModEnv(options.env, options.inherited), options.inherited);
   const { plan, version } = await decide(options);
   const mod = plan.kind === 'inject' ? materialiseClaudeMod(plan.mod) : null;
   if (!mod) {
@@ -105,17 +110,23 @@ export async function wrapperClaudeModLaunch(options: {
       modLoaded: false,
       modSetupFailed: claudeModSetupFailed(plan),
       serverPredatesMod: false,
+      bashEnvFile: false,
+      version,
     };
   }
   const bridgePath = options.state ? bridgeFilePath(options.state.mode, options.state.port, options.inherited) : undefined;
   const seed = bridgePath === undefined ? undefined : readBridgeSeed(bridgePath, env);
+  const withMod = withClaudeModEnv(env, {
+    folder: mod.folder,
+    id: mod.id,
+    ...(bridgePath === undefined ? {} : { bridgePath }),
+    ...(seed === undefined ? {} : { seed }),
+  });
+  // A proxy-mode launch's Bash commands get the user's own network settings back. The mod replaces
+  // the patch, which did that itself.
+  const bashEnvFile = options.state?.mode === 'proxy' && launchTakesBashEnvFile(withMod);
   return {
-    env: withClaudeModEnv(env, {
-      folder: mod.folder,
-      id: mod.id,
-      ...(bridgePath === undefined ? {} : { bridgePath }),
-      ...(seed === undefined ? {} : { seed }),
-    }),
+    env: bashEnvFile ? withBashEnvFile(withMod, env, mod.folder) : withMod,
     // A binary that did not answer as Claude Code (an unknown version) gets the mod through the
     // environment only: its argv is never edited, since `--plugin-dir` in front of another
     // program's arguments (a `node` running a script, say) breaks it.
@@ -124,6 +135,8 @@ export async function wrapperClaudeModLaunch(options: {
     modLoaded: true,
     modSetupFailed: false,
     serverPredatesMod: bridgePath !== undefined && !existsSync(bridgePath),
+    bashEnvFile,
+    version,
   };
 }
 
