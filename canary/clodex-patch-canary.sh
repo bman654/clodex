@@ -851,8 +851,27 @@ investigation_prompt() { # investigation_prompt <version> <reasons> <logfile> <b
   # it. Commands refer to it by this expression instead: run from anywhere inside the worktree it is
   # that worktree's root; anywhere else it is empty, which repro.sh refuses rather than silently
   # testing the canary's clone or another checkout.
-  local wt
+  local wt aot_rows aot_section="" aot_verify="" checked_rows
   wt="\"\$(git branch --show-current | grep -Fqx $(printf '%q' "$branch") && git rev-parse --show-toplevel)\""
+  # AOT rows (issue #356) are not part of this failure and no fix can make them patchable. They are
+  # named here so the investigation neither chases them nor counts them against its own fix, and
+  # the verification below excludes them from "must pass" while requiring they stay detected as AOT.
+  aot_rows="$(matrix_platforms aot)"
+  checked_rows="$(jq -s -r 'map(select(.mode != "none" and .status != "aot") | .platform) | join(" ")' "$MATRIX")"
+  if [ -n "$aot_rows" ]; then
+    aot_section="
+AOT-COMPILED ROWS — EXPECTED, OUT OF SCOPE
+$(printf '%s' "$aot_rows" | sed 's/ /, /g') are AOT-compiled builds (matrix status \`aot\`): every JavaScript
+module in their Bun module table is empty, so there is no bundle for \`clodex patch\` to patch, by
+design (issue #356). They are NOT part of this failure and nothing you change can make them pass.
+Do not investigate them, and do not run the real \`clodex patch\` on them: only \`MODE=probe\` applies.
+The failure above comes from the other rows.
+"
+    aot_verify="
+   Then confirm the AOT rows are still detected as AOT, not turned into failures or passes by your
+   change: \`for p in $aot_rows; do MODE=probe $WORK/repro.sh \$p $wt; done\` must report
+   \`javascript-present\` as an AOT-compiled build (#356) as its only failing check for each one."
+  fi
   cat <<EOF
 You are triaging an automated canary failure. Be rigorous: this may end in a pull request that
 changes binary patching or updates clodex's exact knowledge of Claude Code.
@@ -869,7 +888,7 @@ $reasons
 
 THE PLATFORM MATRIX
 $(jq -s -r 'map("  \(.platform)\t[\(.mode)]\t\(.status)")[]' "$MATRIX")
-
+$aot_section
 Every matrix row whose mode is not \`none\` first ran scripts/probe-patch-mechanism.mjs. It checks
 exact compaction-prompt markers, applies every clodex patch site to that build's extracted bundle,
 and runs the read/repack/publish/sign cycle without executing the result. A \`none\` row downloaded
@@ -931,8 +950,8 @@ run it; if you need a variant, copy it and edit the copy.
 Fix the ROOT CAUSE once. Several platforms failing together is almost always one defect — the
 last time this happened, all four ELF builds broke on a single line in the restore sweep. Do not
 open four PRs, and do not fix one platform in a way that only works for that platform. Verify a
-probe or prompt-marker fix with \`MODE=probe\` for every downloaded row in the matrix (mode other
-than \`none\`), failing and passing alike. Also rerun each platform's default tier when binary
+probe or prompt-marker fix with \`MODE=probe\` for every downloaded non-AOT row in the matrix (mode
+other than \`none\`, status other than \`aot\`), failing and passing alike. Also rerun each platform's default tier when binary
 handling or real patch execution changed;
 a format that was fine can still regress.
 
@@ -963,10 +982,10 @@ WHAT TO DO
 3. Fix it, following CLAUDE.md and .claude/skills/pr-verification/SKILL.md in full — including
    bumping PATCH_TRANSFORMS_VERSION if the transform set changed materially, and a test that fails
    before the fix and passes after.
-4. Verify: \`pnpm typecheck && pnpm test && pnpm build\`, then re-run every downloaded row in the
-   matrix — \`for p in $(jq -s -r 'map(select(.mode != "none") | .platform) | join(" ")' "$MATRIX");
+4. Verify: \`pnpm typecheck && pnpm test && pnpm build\`, then re-run every downloaded non-AOT row
+   in the matrix — \`for p in $checked_rows;
    do $WORK/repro.sh \$p $wt; done\` — and confirm each one comes out clean on a pristine
-   $version copy.
+   $version copy.$aot_verify
 5. Run an adversarial review panel over your own change before pushing, per the pr-verification
    skill. Fix what it finds; re-review after changes.
 6. Push $branch, open a PR against main with \`gh pr create\`, and send the Slack message with its
@@ -1322,7 +1341,8 @@ pass_notification_text() {
   FULL_LEGS="$(jq -s -r 'map(select(.status == "pass" and (.mode == "host" or .mode == "container")) | .platform) | join(", ")' "$MATRIX")" || return 1
   FULL_COUNT="$(jq -s -r 'map(select(.status == "pass" and (.mode == "host" or .mode == "container"))) | length' "$MATRIX")" || return 1
   PROBE_COUNT="$(jq -s -r 'map(select(.status == "pass" and .mode == "probe")) | length' "$MATRIX")" || return 1
-  UNTESTED_COUNT="$(jq -s -r 'map(select(.status != "pass" and .status != "fail")) | length' "$MATRIX")" || return 1
+  UNTESTED_COUNT="$(jq -s -r 'map(select(.status == "error")) | length' "$MATRIX")" || return 1
+  AOT_COUNT="$(matrix_count aot)" || return 1
   HOST_APPLIED="$(matrix_applied_sites "$HOST_PLATFORM")" || return 1
   HOST_TOTAL="$(matrix_total_sites "$HOST_PLATFORM")" || return 1
   # Only say the binary ran if the leg that runs it actually finished. This sentence asserted it
@@ -1336,6 +1356,9 @@ pass_notification_text() {
   [ "$UNTESTED_COUNT" -eq 0 ] ||
     UNTESTED_LINE="
 $UNTESTED_COUNT build(s) could not be tested at all this run — they are marked below and are the reason this is not an all-clear."
+  [ "$AOT_COUNT" -eq 0 ] ||
+    UNTESTED_LINE="$UNTESTED_LINE
+$AOT_COUNT build(s) are AOT-compiled and carry no JavaScript to patch, which is expected (issue #356) and not why this falls short."
 
   # The action comes FIRST, before any of the evidence. A reader who sees ":warning: not a full
   # all-clear" wants to know what to do about it, and making them infer that from a per-platform
@@ -1447,6 +1470,65 @@ announce_verdict() {
   slack "$text" || true
 }
 
+# The one message an AOT-compiled release gets (see matrix_is_aot_release). Informational: nothing
+# is broken that clodex can fix, so it starts no investigation and asks nothing of the reader. It
+# names the AOT builds: every one of them, or the few that are, beside the rest patching cleanly.
+aot_notification_text() {
+  local total aot platforms scope subset
+  total="$(matrix_total)" || return 1
+  aot="$(matrix_count aot)" || return 1
+  platforms="$(matrix_platforms aot)" || return 1
+  platforms="$(printf '%s' "$platforms" | sed 's/ /, /g')"
+  subset="$(subset_note)" || return 1
+  if [ "$aot" -eq "$total" ]; then
+    scope="All $total of its builds are AOT-compiled ($platforms)."
+  elif [ "$aot" -eq 1 ]; then
+    scope="1 of its $total builds is AOT-compiled ($platforms); the rest patch cleanly."
+  else
+    scope="$aot of its $total builds are AOT-compiled ($platforms); the rest patch cleanly."
+  fi
+  printf '%s' ":information_source: clodex patch canary: Claude Code *$VERSION* is an AOT-compiled release. $scope An AOT-compiled build carries no JavaScript, so \`clodex patch\` is not expected to work on it (issue #356: ${CANARY_REPO_URL%.git}/issues/356).
+No investigation was started and nothing is needed from you. This is the only message about *$VERSION*."
+  [ -z "$subset" ] || printf '\n%s' "$subset"
+}
+
+# Post an AOT notice at most once per version, and keep trying until it goes out. Delivery is
+# recorded in `.aotNotices`, beside the verdict rather than inside it, so a forced run or a
+# --retriage that rewrites the version's record cannot forget the message was already sent.
+# --no-slack is not delivery: the notice stays owed to the next run that may post. Delivery is
+# at-least-once: a run that dies after Slack took the message but before this records it sends it
+# again next hour, which is the cheaper failure than never sending it.
+deliver_aot_notice() { # deliver_aot_notice <version> <text>
+  if [ "$(state_read | jq -r --arg v "$1" '.aotNotices[$v].delivered // false')" = true ]; then
+    log "the AOT notice for $1 was already delivered — not sending it again"
+    return 0
+  fi
+  # The owed entry itself is written by the verdict, in the same state write: written here instead,
+  # a run that died between the two would leave a triaged release nobody ever tells you about.
+  if [ "$opt_slack" -eq 1 ] && slack "$2"; then
+    state_update '.aotNotices[$v] += {delivered: true, deliveredAt: $t}
+                  | (if .versions[$v] then .versions[$v].announced = true else . end)' \
+      --arg v "$1" --arg t "$(now_iso)"
+  else
+    [ "$opt_slack" -eq 1 ] || log "slack (suppressed): the AOT notice for $1 stays owed"
+  fi
+}
+
+# Every run, before anything can exit early: retry AOT notices a Slack outage swallowed.
+retry_aot_notices() {
+  local v text
+  [ "$opt_slack" -eq 1 ] || return 0
+  for v in $(state_read | jq -r '(.aotNotices // {}) | to_entries[]
+                                 | select(.value.delivered != true) | .key' | tr '\n' ' '); do
+    # Only while the release still stands as AOT: a later verdict that replaced it supersedes the
+    # notice, and a retriage in progress will settle it again.
+    [ "$(state_read | jq -r --arg v "$v" '.versions[$v].status // ""')" = aot-unpatchable ] || continue
+    text="$(state_read | jq -r --arg v "$v" '.aotNotices[$v].text')"
+    log "retrying the undelivered AOT notice for $v"
+    deliver_aot_notice "$v" "$text"
+  done
+  return 0
+}
 
 # ------------------------------------------------------------------------ main
 
@@ -1502,6 +1584,7 @@ acquire_lock
 validate_state
 clear_warning stuck-lock
 housekeeping
+retry_aot_notices
 
 # ---- 1. is a previous failure still being worked? --------------------------------------------
 # Checked before --retriage does anything: forgetting a verdict and then exiting through the
@@ -1759,6 +1842,47 @@ collect_soft_notes
 if [ "$FINGERPRINT_BEFORE" != "$FINGERPRINT_AFTER" ]; then
   log "WARN: real Claude Code / clodex / tweakcc state changed during the run"
   slack ":warning: clodex patch canary: your real ~/.clodex, ~/.tweakcc or installed Claude Code changed while the canary ran. Either you patched something concurrently, or the canary's isolation leaked. Log: $RUN_LOG" || true
+fi
+
+# ---- 4c. an AOT-compiled release -------------------------------------------------------------
+# Some or all builds are AOT-compiled, so `clodex patch` cannot apply to them by design (#356), and
+# every other build came out clean: no failure, nothing untested, and no check that passed on the
+# baseline regressing. An investigation could only rediscover #356, so the release is recorded as
+# triaged (not re-tested hourly, never `fail`, no baseline) with one informational message. Any
+# real failure skips this and takes the failure path below with the AOT rows out of scope; an
+# untested row skips it too, and the release stays incomplete until a later run settles it.
+if [ -z "$EXTRA_REASONS" ] && matrix_is_aot_release; then
+  log "AOT: $(matrix_count aot) of $(matrix_total) builds of Claude Code $VERSION are AOT-compiled ($(matrix_platforms aot)), the rest are clean — clodex patch cannot apply to them (#356)"
+  AOT_TEXT="$(aot_notification_text)" || die "could not compose the $VERSION AOT notification"
+  if [ -n "$opt_platforms" ]; then
+    # Same rule as the pass path: a debugging subset does not speak for the release, so it records
+    # nothing and owes nobody the once-per-release notice.
+    log "--platforms was used, so no verdict is recorded for $VERSION and no notice is sent"
+    printf '%s\n' "$AOT_TEXT"
+  else
+    # One write for the verdict and the notice it owes, so no crash can leave one without the
+    # other. A forced re-test of a release whose investigation is still running keeps that
+    # investigation's sandbox pointer: housekeeping finds a live sandbox through it.
+    state_update '((.inflight.version // "") == $v and (.versions[$v].sandbox | type) == "string") as $live
+                  | .versions[$v].sandbox as $sandbox
+                  | .versions[$v] = ({status: "aot-unpatchable", at: $t, atEpoch: $te, clodexSha: $sha,
+                                      log: $l, platforms: $pstatus, aotPlatforms: $aot,
+                                      announced: ((.aotNotices[$v].delivered // false) == true)}
+                                     + (if $live then {sandbox: $sandbox} else {} end))
+                  | .aotNotices = ((.aotNotices // {})
+                                   | .[$v] = (if .[$v].delivered == true then .[$v]
+                                              else {text: $x, delivered: false} end))
+                  | .deferred = ((.deferred // {}) | del(.[$v]))
+                  | .pending = ((.pending // {}) | del(.[$v]))' \
+      --arg v "$VERSION" --arg t "$(now_iso)" --argjson te "$(now_epoch)" --arg sha "$MAIN_SHA" \
+      --arg l "$RUN_LOG" --arg x "$AOT_TEXT" \
+      --argjson aot "$(jq -s -c 'map(select(.status == "aot") | .platform)' "$MATRIX")" \
+      --argjson pstatus "$(jq -s -c 'map({key: .platform, value: .status}) | from_entries' "$MATRIX")"
+    deliver_aot_notice "$VERSION" "$AOT_TEXT"
+  fi
+  KEEP_WORK="$opt_keep"
+  log "done"
+  exit 0
 fi
 
 # ---- 5. record and act ------------------------------------------------------------------------

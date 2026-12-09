@@ -118,6 +118,45 @@ picker options` anchor no longer matching its `linux-arm64`, `linux-arm64-musl` 
 builds. The two Linux builds have container images and were reported as failures. `win32-arm64`
 has none, so it was a probe — and it was reported as a clean pass.
 
+## AOT-compiled releases
+
+Claude Code 2.1.339 and later are AOT-compiled. Each binary still has a readable Bun module table
+(about 155 modules instead of about 4,500), and it still names JavaScript modules, `cli` among them,
+but every one of those modules is empty. There is no JavaScript bundle, so `clodex patch` cannot
+work on these builds by design (issue #356). Without special handling, every such release would
+fail, page you, and start an investigation that could only find #356 again.
+
+The probe detects this from the build itself, never from the version number. When the module table
+parses, lists at least one JavaScript module, and all of them hold zero bytes, the build has the AOT
+shape. The probe calls it `aotCompiled: true` (with the counts under `bunModules`) only if the binary
+also passed its artifact checks: the executable format matches the platform, and the version matches
+the release. An AOT build carries its `--version` banner (`2.1.340 (Claude Code)`) as a literal, and
+tweakcc cannot read the version from a bundle that is not there, so the probe reads the banner
+instead. An empty-bundle binary of the wrong format or release is a real `fail`, not AOT. Either way
+the probe stops there, and the canary does not run the real `clodex patch` on the build, in the host
+leg or in a container. An AOT build's leg is marked `aot`.
+
+An AOT row is never a failure clodex can fix, so it never feeds an investigation. The release is
+judged on its other rows:
+
+| Matrix | Verdict |
+| --- | --- |
+| any real `fail` row, with or without `aot` rows | failure: investigated, with the `aot` rows listed as expected and out of scope |
+| at least one `aot` row, every other row `pass` with nothing untested, no non-AOT leg downgraded to a probe, and no regression | `aot-unpatchable` |
+| `aot` rows beside a late, unpublished or errored row, or a downgraded non-AOT leg, and no real `fail` | incomplete or `partial`, exactly as without the `aot` rows |
+| no `aot` row | unchanged |
+
+`aot-unpatchable` marks the version as triaged, so the hourly run does not test it again. The
+canary starts no investigation, does not count the release as a failure, and writes no baseline. It
+sends one informational Slack message for the version naming the AOT builds: all of them, or the
+few that are, with the rest patching cleanly. The message is sent at most once per version, recorded
+in `aotNotices` in `state.json`. A forced run or `--retriage` never resends it, and if Slack did not
+take it, each later run retries it until it is delivered.
+
+An investigation into a release with `aot` rows must make every other downloaded row pass, and must
+leave the `aot` rows still detected as AOT. The re-test after its fix merges judges by the same
+rule, so a mixed release whose real failure is fixed settles as `aot-unpatchable`.
+
 ## When the alert is not an all-clear
 
 The two container legs need a running Docker daemon. With Docker Desktop quit they fall back to the

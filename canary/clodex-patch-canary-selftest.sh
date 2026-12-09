@@ -623,8 +623,8 @@ esac
 
 # 19c. Every mode runs the probe. Host/container then add execution evidence without replacing the
 # probe's marker verdict. Stubs drive the real dispatcher and merger; no binary or Docker is needed.
-exercise_leg_dispatch() { # exercise_leg_dispatch <mode> [probe-status] [execution-status]
-  local mode="$1" STUB_PROBE_STATUS="${2:-pass}" STUB_EXECUTION_STATUS="${3:-pass}"
+exercise_leg_dispatch() { # exercise_leg_dispatch <mode> [probe-status] [execution-status] [no-js]
+  local mode="$1" STUB_PROBE_STATUS="${2:-pass}" STUB_EXECUTION_STATUS="${3:-pass}" STUB_NO_JS="${4:-}"
   (
     CALLS=""
     run_leg_probe() {
@@ -635,7 +635,9 @@ exercise_leg_dispatch() { # exercise_leg_dispatch <mode> [probe-status] [executi
         pass) LEG_REASONS="" ;;
         fail) LEG_REASONS="- compact prompt marker(s) missing: end" ;;
         error) LEG_REASONS="- the probe produced no usable result" ;;
+        aot) LEG_REASONS="- this build is AOT-compiled"; LEG_NO_JAVASCRIPT=1 ;;
       esac
+      [ "$STUB_NO_JS" != no-js ] || LEG_NO_JAVASCRIPT=1
       LEG_SITES='{"compact-prompt-markers":"FAIL","published-content":"OK","PATCH 10: child network environment":"FAIL"}'
       [ "$STUB_PROBE_STATUS" != "pass" ] || LEG_SITES='{"compact-prompt-markers":"OK","published-content":"OK","PATCH 10: child network environment":"OK"}'
       LEG_MARKERS='["ccpatch:probe"]'
@@ -719,6 +721,142 @@ matrix_check "a probe error is excluded from grouped release evidence" \
   "- host patch failed [test-platform]" "$(matrix_reason_groups)"
 matrix_check "a probe error retained in a failed row reaches infrastructure notes" \
   "- the probe produced no usable result" "$(matrix_error_notes)"
+
+# 19d. AOT-compiled builds (Claude Code 2.1.339+, issue #356). The probe JSON is the shape the real
+#      probe emitted for the 2.1.340 darwin-arm64 build: the module table parses, the version banner
+#      matches, and every JavaScript module is empty.
+AOT_PROBE='{"label":"darwin-arm64","format":"macho","pristineSize":309636336,"detectedVersion":"2.1.340",
+  "versionBanners":["2.1.340"],
+  "checks":[{"name":"label-matches-format","ok":true,"detail":"darwin-arm64 should be macho, the bytes say macho"},
+            {"name":"pristine-parses","ok":true,"detail":"157 Bun modules"},
+            {"name":"expected-version","ok":true,"detail":"binary names itself 2.1.340, expected 2.1.340"},
+            {"name":"javascript-present","ok":false,"detail":"AOT-compiled build: its 6 JavaScript module(s) are all empty, so there is no bundle to patch (#356)"}],
+  "bunModules":{"total":157,"javascript":6,"javascriptBytes":0},"aotCompiled":true,
+  "durationMs":1164,"failed":1,"verdict":"fail",
+  "reasons":["javascript-present: AOT-compiled build: its 6 JavaScript module(s) are all empty, so there is no bundle to patch (#356)"]}'
+printf '%s\n' "$AOT_PROBE" > "$TMP/probe-aot.json"
+leg_reset
+evaluate_probe_leg darwin-arm64 "$TMP/probe-aot.json" 1 "$TMP/probe.stderr" >/dev/null
+matrix_check "an AOT-compiled build gets its own leg status" "aot" "$LEG_STATUS"
+matrix_check "an AOT leg tells the dispatcher there is nothing to patch" "1" "$LEG_NO_JAVASCRIPT"
+case "$LEG_REASONS" in
+  *"AOT-compiled"*"#356"*) pass=$((pass + 1)); printf 'ok   %s\n' "an AOT leg says why it cannot be patched" ;;
+  *) fail=$((fail + 1)); printf 'FAIL an AOT leg says why — got: %s\n' "$LEG_REASONS" ;;
+esac
+matrix_check "an AOT leg records the module counts it was judged on" "157 0" \
+  "$(printf '%s' "$LEG_DETAIL" | jq -r '"\(.bunModules.total) \(.bunModules.javascriptBytes)"')"
+
+# A known artifact failure is never AOT, even if a probe claimed it was: the wrong format or the
+# wrong release is a real failure the investigation must see.
+for AOT_CASE in "label-matches-format:linux-x64 should be elf, the bytes say macho" \
+                "expected-version:binary names itself 2.1.340, expected 2.1.339"; do
+  printf '%s\n' "$AOT_PROBE" | jq -c --arg n "${AOT_CASE%%:*}" --arg d "${AOT_CASE#*:}" '
+    .checks |= map(if .name == $n then .ok = false | .detail = $d else . end)
+    | .failed = 2 | .reasons = ["\($n): \($d)"] + .reasons' > "$TMP/probe-aot-bad.json"
+  leg_reset
+  evaluate_probe_leg darwin-arm64 "$TMP/probe-aot-bad.json" 1 "$TMP/probe.stderr" >/dev/null
+  matrix_check "a ${AOT_CASE%%:*} failure keeps an empty-bundle build from being called AOT" \
+    "fail 1" "$LEG_STATUS $LEG_NO_JAVASCRIPT"
+  case "$LEG_REASONS" in
+    *"${AOT_CASE#*:}"*) pass=$((pass + 1)); printf 'ok   %s\n' "a ${AOT_CASE%%:*} failure is reported, not buried" ;;
+    *) fail=$((fail + 1)); printf 'FAIL a %s failure is reported — got: %s\n' "${AOT_CASE%%:*}" "$LEG_REASONS" ;;
+  esac
+done
+# The probe already withholds the flag in that case; this is the shape it actually emits.
+printf '%s\n' "$AOT_PROBE" | jq -c '.aotCompiled = false' > "$TMP/probe-aot-false.json"
+leg_reset
+evaluate_probe_leg darwin-arm64 "$TMP/probe-aot-false.json" 1 "$TMP/probe.stderr" >/dev/null
+matrix_check "an empty-bundle build the probe did not call AOT is a real failure" "fail" "$LEG_STATUS"
+# A probe that predates AOT detection has neither the flag nor the check: still the error it was.
+printf '%s\n' "$AOT_PROBE" | jq -c 'del(.aotCompiled) | .checks |= map(select(.name != "javascript-present"))' \
+  > "$TMP/probe-aot-absent.json"
+leg_reset
+evaluate_probe_leg darwin-arm64 "$TMP/probe-aot-absent.json" 1 "$TMP/probe.stderr" >/dev/null
+matrix_check "a probe that predates AOT detection is not called AOT" "error" "$LEG_STATUS"
+
+DISPATCH="$(exercise_leg_dispatch host aot pass)"
+matrix_check "an AOT build is not handed to the real clodex patch" "probe" \
+  "$(printf '%s' "$DISPATCH" | jq -r '.calls')"
+matrix_check "an AOT build on a host leg keeps the AOT status" "aot" \
+  "$(printf '%s' "$DISPATCH" | jq -r '.status')"
+DISPATCH="$(exercise_leg_dispatch container aot pass)"
+matrix_check "an AOT build is not handed to a container either" "probe" \
+  "$(printf '%s' "$DISPATCH" | jq -r '.calls')"
+DISPATCH="$(exercise_leg_dispatch host fail pass no-js)"
+matrix_check "an empty-bundle artifact failure is not handed to the real clodex patch" "probe fail" \
+  "$(printf '%s' "$DISPATCH" | jq -r '.calls + " " + .status')"
+DISPATCH="$(exercise_leg_dispatch host fail pass)"
+matrix_check "an ordinary probe failure still gets the real clodex patch" "probe,host" \
+  "$(printf '%s' "$DISPATCH" | jq -r '.calls')"
+
+# How a release is judged from its AOT legs: by its other rows, and never by rewriting the AOT ones.
+AOT_WHY="this build is AOT-compiled"
+aot_release_case() { # aot_release_case <label> <want yes|no> <matrix entries...>
+  local label="$1" want="$2" got before; shift 2
+  write_matrix "$@"
+  before="$(cat "$MATRIX")"
+  if matrix_is_aot_release; then got=yes; else got=no; fi
+  if [ "$got" = "$want" ] && [ "$(cat "$MATRIX")" = "$before" ]; then
+    pass=$((pass + 1)); printf 'ok   %s\n' "$label"
+  else
+    fail=$((fail + 1)); printf 'FAIL %s — got %s (matrix %s)\n' "$label" "$got" \
+      "$( [ "$(cat "$MATRIX")" = "$before" ] && echo unchanged || echo REWRITTEN)"
+  fi
+}
+aot_release_case "a release whose every build is AOT gets the AOT verdict" yes \
+  "darwin-arm64:host:aot:$AOT_WHY" "linux-x64:probe:aot:$AOT_WHY" "win32-x64:probe:aot:$AOT_WHY"
+aot_release_case "a mixed AOT/clean release gets the AOT verdict" yes \
+  "darwin-arm64:host:aot:$AOT_WHY" "linux-x64:probe:pass" "win32-x64:probe:aot:$AOT_WHY"
+aot_release_case "a real failure beside AOT builds withholds the AOT verdict" no \
+  "darwin-arm64:host:aot:$AOT_WHY" "linux-x64:probe:fail:broken" "win32-x64:probe:pass"
+aot_release_case "an untested build beside AOT ones withholds the AOT verdict" no \
+  "darwin-arm64:host:aot:$AOT_WHY" "linux-x64:probe:pass" "win32-x64:none:error:has not published yet"
+aot_release_case "a downgraded pass beside AOT builds withholds the AOT verdict" no \
+  "darwin-arm64:host:aot:$AOT_WHY" "linux-arm64:probe:pass"
+aot_release_case "a release with no AOT builds never gets the AOT verdict" no \
+  "darwin-arm64:host:pass" "linux-x64:probe:pass"
+write_matrix "darwin-arm64:host:aot:$AOT_WHY" "linux-x64:probe:fail:broken" "win32-x64:probe:pass"
+matrix_check "a real failure's release evidence leaves its AOT rows out" "- broken [linux-x64]" \
+  "$(matrix_reason_groups)"
+case "$(matrix_coverage_brief)" in
+  *":information_source: *darwin-arm64* — AOT-compiled, expected and out of scope (#356)"*)
+    pass=$((pass + 1)); printf 'ok   %s\n' "a failure alert lists AOT rows as out of scope, not as untested" ;;
+  *) fail=$((fail + 1)); printf 'FAIL a failure alert lists AOT rows as out of scope — got:\n%s\n' "$(matrix_coverage_brief)" ;;
+esac
+write_matrix "darwin-arm64:host:aot:$AOT_WHY" "linux-x64:probe:pass" "win32-x64:none:error:has not published yet"
+matrix_check "an AOT row is not reported as a build that could not be tested" \
+  "- win32-x64 could not be tested at all (canary infrastructure or a platform package that has not published yet — not the release). Read the run log; if a package is simply not out yet, the next run picks it up." \
+  "$(coverage_gap_action linux-x64 6)"
+
+# The text of the one AOT notice: which builds, out of how many.
+VERSION=2.1.340
+write_matrix "darwin-arm64:host:aot:$AOT_WHY" "linux-x64:probe:pass" "win32-x64:probe:aot:$AOT_WHY"
+case "$(aot_notification_text)" in
+  *"2 of its 3 builds are AOT-compiled (darwin-arm64, win32-x64); the rest patch cleanly."*"#356"*)
+    pass=$((pass + 1)); printf 'ok   %s\n' "a mixed AOT notice names the AOT builds and says the rest are clean" ;;
+  *) fail=$((fail + 1)); printf 'FAIL a mixed AOT notice — got:\n%s\n' "$(aot_notification_text)" ;;
+esac
+write_matrix "darwin-arm64:host:aot:$AOT_WHY" "win32-x64:probe:aot:$AOT_WHY"
+case "$(aot_notification_text)" in
+  *"All 2 of its builds are AOT-compiled (darwin-arm64, win32-x64)."*)
+    pass=$((pass + 1)); printf 'ok   %s\n' "an all-AOT notice says all of them" ;;
+  *) fail=$((fail + 1)); printf 'FAIL an all-AOT notice — got:\n%s\n' "$(aot_notification_text)" ;;
+esac
+
+# Feature deletion: with the AOT branch cut out of the real evaluate_probe_leg, or the release
+# verdict reduced to "never AOT", the checks above must notice. Proves those assertions bind to the
+# code rather than to a stub.
+PLATFORMS_SRC="$(dirname "$CANARY")/clodex-patch-canary-platforms.sh"
+awk '/\.aotCompiled == true/ {skip = 1} skip && /^  fi$/ {skip = 0; next} !skip' "$PLATFORMS_SRC" \
+  > "$TMP/platforms-no-aot.sh"
+MUTANT_STATUS="$( . "$TMP/platforms-no-aot.sh"; leg_reset
+  evaluate_probe_leg darwin-arm64 "$TMP/probe-aot.json" 1 "$TMP/probe.stderr" >/dev/null 2>&1
+  printf '%s' "$LEG_STATUS" )"
+if [ "$MUTANT_STATUS" != "aot" ] && ! cmp -s "$PLATFORMS_SRC" "$TMP/platforms-no-aot.sh"; then
+  pass=$((pass + 1)); printf 'ok   %s\n' "deleting AOT detection loses the AOT leg status"
+else
+  fail=$((fail + 1)); printf 'FAIL %s — mutant still said %s\n' "deleting AOT detection loses the AOT leg status" "$MUTANT_STATUS"
+fi
 
 # Marker drift breaks OpenAI compaction, not binary patching. Human alerts must preserve that
 # distinction, including when an infrastructure failure from the execution tier shares the row.
@@ -1570,6 +1708,30 @@ else
   printf 'FAIL %s — win32-x64 mode is %s\n' "a platform absent from this run keeps its previous baseline entry" "$GOT"
 fi
 
+# A real failure beside AOT rows: the investigation is told the AOT rows are expected and out of
+# scope, and its verification demands the non-AOT rows pass and the AOT rows stay AOT — never that
+# an AOT row comes out clean, which no fix can deliver.
+write_matrix "darwin-arm64:host:aot:this build is AOT-compiled" "linux-x64:probe:fail:anchor missing" \
+  "win32-x64:probe:pass" "linux-x64-musl:none:error:has not published yet"
+VERSION=2.1.341
+TRIAGE_PROMPT="$(investigation_prompt "$VERSION" "- anchor missing" "$TMP/run.log" \
+                   "fix/patch-cc-$VERSION" </dev/null 2>/dev/null)"
+prompt_has "an investigation lists its AOT rows as expected and out of scope" \
+  "AOT-COMPILED ROWS — EXPECTED, OUT OF SCOPE
+darwin-arm64 are AOT-compiled builds"
+prompt_has "an investigation verifies only the non-AOT downloaded rows come out clean" \
+  "in the matrix — \`for p in linux-x64 win32-x64;"
+prompt_has "an investigation verifies its AOT rows are still detected as AOT" \
+  "\`for p in darwin-arm64; do MODE=probe $WORK/repro.sh \$p"
+write_matrix "darwin-arm64:host:pass" "linux-x64:probe:fail:anchor missing"
+TRIAGE_PROMPT="$(investigation_prompt "$VERSION" "- anchor missing" "$TMP/run.log" \
+                   "fix/patch-cc-$VERSION" </dev/null 2>/dev/null)"
+case "$TRIAGE_PROMPT" in
+  *"AOT-COMPILED ROWS"*|*"still detected as AOT"*)
+    fail=$((fail + 1)); printf 'FAIL %s\n' "an investigation with no AOT rows has no AOT section" ;;
+  *) pass=$((pass + 1)); printf 'ok   %s\n' "an investigation with no AOT rows has no AOT section" ;;
+esac
+
 # ------------------------------------------------------------------ the hourly flow, end to end
 #
 # The helpers above are tested one by one, which cannot show that a real run ever reaches them:
@@ -1591,7 +1753,7 @@ validate_platforms() { :; }
 acquire_lock() { :; }
 housekeeping() { :; }
 cleanup() { :; }
-slack() { printf 'SLACK %s\n' "$*" >> "$ROOT/slack.log"; }
+slack() { [ "${MF_SLACK_FAIL:-0}" != 1 ] || return 1; printf 'SLACK %s\n' "$*" >> "$ROOT/slack.log"; }
 registry_doc() { printf '{"dist-tags":{"latest":"%s"}}\n' "$MF_VERSION"; }
 real_state_fingerprint() { printf stable; }
 sync_repo() { MAIN_SHA=0123456789abcdef0123456789abcdef01234567; MAIN_SUBJECT=fixture; }
@@ -1605,9 +1767,23 @@ run_platform_matrix() {
     mode=probe; st=pass
     case "$p" in darwin-arm64) mode=host ;; linux-arm64|linux-arm64-musl) mode=container ;; esac
     [ "$p" != win32-arm64 ] || st="$MF_VERDICT"
-    jq -nc --arg p "$p" --arg m "$mode" --arg s "$st" \
-      '{platform: $p, mode: $m, status: $s, sites: {}, markers: [], downgraded: false,
-        reasons: (if $s == "fail" then "- patch anchor missing" else "" end), detail: {}}' >> "$MATRIX"
+    case " ${MF_AOT:-} " in *" all "*|*" $p "*) st=aot ;; esac
+    if [ "$p" = "${MF_LATE:-}" ]; then
+      # Mirrors run_platform_matrix: a young release with nothing failed yet is abandoned; anything
+      # else reports the unpublished package as an untested row.
+      if [ "${MF_LATE_YOUNG:-0}" = 1 ] &&
+         [ "$(jq -s -r 'map(select(.status == "fail")) | length' "$MATRIX")" -eq 0 ]; then
+        PLATFORMS_PENDING=1; return 0
+      fi
+      mode=none; st=error
+    fi
+    jq -nc --arg p "$p" --arg m "$mode" --arg s "$st" --argjson sites "${MF_SITES:-{\}}" \
+      '{platform: $p, mode: $m, status: $s, sites: (if $s == "pass" then $sites else {} end),
+        markers: [], downgraded: false,
+        reasons: (if $s == "fail" then "- patch anchor missing"
+                  elif $s == "aot" then "- this build is AOT-compiled (#356)\n"
+                  elif $s == "error" then "- has still not published\n" else "" end),
+        detail: {}}' >> "$MATRIX"
   done
 }
 write_repro_script() { :; }
@@ -1645,7 +1821,8 @@ mf_run() { # mf_run <name> <state-json|KEEP> <threads-json|KEEP> -- sets MF_ROOT
   [ "$3" = KEEP ] || printf '%s\n' "$3" > "$MF_ROOT/threads.json"
   : > "$MF_ROOT/calls.log"; : > "$MF_ROOT/t3calls.log"; : > "$MF_ROOT/slack.log"
   MF_RC=0
-  bash "$MAINFLOW" "$MF_ROOT" "$CANARY" > "$MF_ROOT/out.log" 2>&1 || MF_RC=$?
+  # shellcheck disable=SC2086 # MF_ARGS is a word list of canary options
+  bash "$MAINFLOW" "$MF_ROOT" "$CANARY" ${MF_ARGS:-} > "$MF_ROOT/out.log" 2>&1 || MF_RC=$?
 }
 mf_check() { # mf_check <label> <0-if-it-held>
   if [ "$2" -eq 0 ]; then pass=$((pass + 1)); printf 'ok   %s\n' "$1"
@@ -1762,6 +1939,159 @@ MF_VERSION=9.9.9 MF_VERDICT=fail MF_LIST_FAIL=1 mf_run marked-new \
   grep -q 'could not be confirmed' "$MF_ROOT/next-step.txt" && ! grep -q 'still recorded as running' "$MF_ROOT/next-step.txt" &&
   r=0 || r=1
 mf_check "a failure held back by an unconfirmed launch says so, without calling it running" "$r"
+
+# An AOT-compiled release (#356): recorded, announced once, never investigated, never re-tested.
+MF_VERSION=9.9.9 MF_VERDICT=pass MF_AOT=all mf_run aot "$EMPTY_STATE" '[]'
+[ "$MF_RC" -eq 0 ] && [ "$(mf_state '.versions["9.9.9"].status')" = aot-unpatchable ] &&
+  [ "$(mf_state '.versions["9.9.9"].platforms["win32-arm64"]')" = aot ] &&
+  [ "$(mf_state '.versions["9.9.9"].aotPlatforms | length')" = 8 ] &&
+  [ "$(mf_state '.versions["9.9.9"].announced')" = true ] &&
+  [ "$(mf_state '.aotNotices["9.9.9"].delivered')" = true ] &&
+  [ "$(mf_state '.pending["9.9.9"] // "cleared"')" = cleared ] && r=0 || r=1
+mf_check "an all-AOT release is recorded with its own verdict" "$r"
+! grep -qx start "$MF_ROOT/t3calls.log" && [ "$(mf_state '.inflight')" = null ] &&
+  ! grep -qx ANNOUNCE "$MF_ROOT/calls.log" && r=0 || r=1
+mf_check "an all-AOT release starts no investigation and sends no failure alert" "$r"
+[ "$(grep -c '^SLACK ' "$MF_ROOT/slack.log")" -eq 1 ] && grep -q 'All 8 of its builds' "$MF_ROOT/slack.log" &&
+  grep -q 'AOT-compiled release' "$MF_ROOT/slack.log" && grep -q '#356' "$MF_ROOT/slack.log" && r=0 || r=1
+mf_check "an all-AOT release sends one informational message naming #356" "$r"
+MF_VERSION=9.9.9 MF_VERDICT=pass MF_AOT=all mf_run aot KEEP KEEP
+[ "$MF_RC" -eq 0 ] && ! grep -qx BUILD "$MF_ROOT/calls.log" && [ ! -s "$MF_ROOT/slack.log" ] &&
+  ! grep -qx start "$MF_ROOT/t3calls.log" && r=0 || r=1
+mf_check "an all-AOT release is not re-tested or re-announced the next hour" "$r"
+MF_VERSION=9.9.9 MF_VERDICT=pass MF_AOT=all MF_ARGS=--force mf_run aot KEEP KEEP
+[ "$MF_RC" -eq 0 ] && grep -qx BUILD "$MF_ROOT/calls.log" && [ ! -s "$MF_ROOT/slack.log" ] &&
+  [ "$(mf_state '.versions["9.9.9"].announced')" = true ] && r=0 || r=1
+mf_check "a forced re-test of an announced AOT release does not announce it again" "$r"
+MF_VERSION=9.9.9 MF_VERDICT=pass MF_AOT=all MF_ARGS="--retriage 9.9.9" mf_run aot KEEP KEEP
+[ "$MF_RC" -eq 0 ] && grep -qx BUILD "$MF_ROOT/calls.log" && [ ! -s "$MF_ROOT/slack.log" ] &&
+  [ "$(mf_state '.versions["9.9.9"].status')" = aot-unpatchable ] && r=0 || r=1
+mf_check "a --retriage of an announced AOT release does not announce it again" "$r"
+
+# A forced re-test that settles a release as AOT while its investigation still runs must keep that
+# investigation's sandbox pointer; a direct launch records no other, and housekeeping would sweep it.
+LIVE_AOT_STATE="$(jq -n -c --arg sha "$TESTED_SHA" --argjson e "$((NOW_EPOCH - 3600))" \
+  '{versions: {"9.9.9": {status: "fail", at: "2026-10-30T10:00:00Z", atEpoch: 1, clodexSha: $sha,
+                         sandbox: "/live/sandbox", investigation: "started"}},
+    baseline: null, deferred: {}, pending: {},
+    inflight: {version: "9.9.9", threadTitle: "live investigation", threadId: "live", startedEpoch: $e}}')"
+MF_VERSION=9.9.9 MF_VERDICT=pass MF_AOT=all MF_ARGS=--force \
+  mf_run aot-live "$LIVE_AOT_STATE" '[{"threadId":"live","status":"running"}]'
+[ "$MF_RC" -eq 0 ] && [ "$(mf_state '.versions["9.9.9"].status')" = aot-unpatchable ] &&
+  [ "$(mf_state '.versions["9.9.9"].sandbox')" = /live/sandbox ] && r=0 || r=1
+mf_check "a forced AOT verdict keeps a running investigation's sandbox pointer" "$r"
+MF_VERSION=9.9.9 MF_VERDICT=pass MF_AOT=all MF_ARGS=--force \
+  mf_run aot-dead "$(printf '%s' "$LIVE_AOT_STATE" | jq -c '.inflight = null')" '[]'
+[ "$MF_RC" -eq 0 ] && [ "$(mf_state '.versions["9.9.9"].status')" = aot-unpatchable ] &&
+  [ "$(mf_state '.versions["9.9.9"].sandbox // "none"')" = none ] && r=0 || r=1
+mf_check "a forced AOT verdict drops the sandbox pointer once no investigation reads it" "$r"
+
+# Slack down when the notice is due: recorded, owed, delivered by a later hourly run exactly once.
+MF_VERSION=9.9.9 MF_VERDICT=pass MF_AOT=all MF_SLACK_FAIL=1 mf_run aot-retry "$EMPTY_STATE" '[]'
+[ "$MF_RC" -eq 0 ] && [ "$(mf_state '.versions["9.9.9"].status')" = aot-unpatchable ] &&
+  [ "$(mf_state '.versions["9.9.9"].announced')" = false ] &&
+  [ "$(mf_state '.aotNotices["9.9.9"].delivered')" = false ] && r=0 || r=1
+mf_check "an AOT notice Slack did not take is recorded as owed" "$r"
+MF_VERSION=9.9.9 MF_VERDICT=pass MF_AOT=all MF_SLACK_FAIL=1 mf_run aot-retry KEEP KEEP
+[ "$MF_RC" -eq 0 ] && [ "$(mf_state '.aotNotices["9.9.9"].delivered')" = false ] &&
+  ! grep -qx BUILD "$MF_ROOT/calls.log" && r=0 || r=1
+mf_check "an owed AOT notice stays owed while Slack is still down, without a re-test" "$r"
+MF_VERSION=9.9.9 MF_VERDICT=pass MF_AOT=all mf_run aot-retry KEEP KEEP
+[ "$MF_RC" -eq 0 ] && [ "$(grep -c '^SLACK ' "$MF_ROOT/slack.log")" -eq 1 ] &&
+  grep -q 'AOT-compiled release' "$MF_ROOT/slack.log" && ! grep -qx BUILD "$MF_ROOT/calls.log" &&
+  [ "$(mf_state '.aotNotices["9.9.9"].delivered')" = true ] &&
+  [ "$(mf_state '.versions["9.9.9"].announced')" = true ] && r=0 || r=1
+mf_check "a later hourly run delivers the owed AOT notice" "$r"
+MF_VERSION=9.9.9 MF_VERDICT=pass MF_AOT=all mf_run aot-retry KEEP KEEP
+[ "$MF_RC" -eq 0 ] && [ ! -s "$MF_ROOT/slack.log" ] && r=0 || r=1
+mf_check "a delivered AOT notice is not retried" "$r"
+# Superseded while owed: still retried, because the newest release is not the only one checked.
+MF_VERSION=9.9.9 MF_VERDICT=pass MF_AOT=all MF_SLACK_FAIL=1 mf_run aot-superseded "$EMPTY_STATE" '[]'
+MF_VERSION=9.9.10 MF_VERDICT=pass mf_run aot-superseded KEEP KEEP
+grep -q 'Claude Code \*9.9.9\* is an AOT-compiled release' "$MF_ROOT/slack.log" &&
+  [ "$(mf_state '.aotNotices["9.9.9"].delivered')" = true ] && r=0 || r=1
+mf_check "an owed AOT notice is delivered even after a newer release is out" "$r"
+
+# Mixed, no real failure: the AOT verdict, informational, naming the AOT builds.
+MF_VERSION=9.9.9 MF_VERDICT=pass MF_AOT="darwin-arm64 linux-x64 win32-x64" mf_run aot-mixed "$EMPTY_STATE" '[]'
+[ "$MF_RC" -eq 0 ] && [ "$(mf_state '.versions["9.9.9"].status')" = aot-unpatchable ] &&
+  [ "$(mf_state '.versions["9.9.9"].aotPlatforms | join(",")')" = darwin-arm64,linux-x64,win32-x64 ] &&
+  [ "$(mf_state '.versions["9.9.9"].platforms["darwin-x64"]')" = pass ] &&
+  ! grep -qx start "$MF_ROOT/t3calls.log" && ! grep -qx ANNOUNCE "$MF_ROOT/calls.log" &&
+  [ "$(grep -c '^SLACK ' "$MF_ROOT/slack.log")" -eq 1 ] &&
+  grep -q '3 of its 8 builds are AOT-compiled (darwin-arm64, linux-x64, win32-x64); the rest patch cleanly' \
+    "$MF_ROOT/slack.log" && r=0 || r=1
+mf_check "a mixed AOT/clean release is informational, not an investigation" "$r"
+
+# A clean-looking row whose check regressed since the baseline is a real failure too.
+REGRESS_STATE='{"versions":{},"inflight":null,"deferred":{},"pending":{},
+  "baseline":{"version":"9.9.8","configFingerprint":"fixture",
+    "platforms":{"darwin-x64":{"mode":"probe","configFingerprint":"fixture","sites":{"PATCH 1: enum":"OK"}}}}}'
+MF_VERSION=9.9.9 MF_VERDICT=pass MF_AOT="darwin-arm64" MF_SITES='{"PATCH 1: enum":"SKIP"}' \
+  mf_run aot-regress "$REGRESS_STATE" '[]'
+[ "$MF_RC" -eq 0 ] && [ "$(mf_state '.versions["9.9.9"].status')" = fail ] &&
+  grep -qx start "$MF_ROOT/t3calls.log" && ! grep -q 'AOT-compiled release' "$MF_ROOT/slack.log" && r=0 || r=1
+mf_check "a regressed check beside AOT builds is a failure, not the AOT verdict" "$r"
+
+# A real failure beside AOT builds: the ordinary failure path, AOT rows left as AOT.
+MF_VERSION=9.9.9 MF_VERDICT=fail MF_AOT="darwin-arm64" mf_run aot-plus-fail "$EMPTY_STATE" '[]'
+[ "$MF_RC" -eq 0 ] && [ "$(mf_state '.versions["9.9.9"].status')" = fail ] &&
+  [ "$(mf_state '.versions["9.9.9"].platforms["win32-arm64"]')" = fail ] &&
+  [ "$(mf_state '.versions["9.9.9"].platforms["darwin-arm64"]')" = aot ] &&
+  [ "$(mf_state '.versions["9.9.9"].reasons')" = "- patch anchor missing [win32-arm64]" ] &&
+  grep -qx start "$MF_ROOT/t3calls.log" && grep -qx ANNOUNCE "$MF_ROOT/calls.log" &&
+  ! grep -q 'AOT-compiled release' "$MF_ROOT/slack.log" && r=0 || r=1
+mf_check "a non-AOT failure beside an AOT build fails and is investigated on its own reasons" "$r"
+
+# A late package beside AOT builds, nothing failed: incomplete, retried, never the AOT verdict.
+MF_VERSION=9.9.9 MF_VERDICT=pass MF_AOT="darwin-arm64" MF_LATE=win32-x64 MF_LATE_YOUNG=1 \
+  mf_run aot-late "$EMPTY_STATE" '[]'
+[ "$MF_RC" -eq 0 ] && [ "$(mf_state '.versions["9.9.9"] // "none"')" = none ] &&
+  [ ! -s "$MF_ROOT/slack.log" ] && ! grep -qx start "$MF_ROOT/t3calls.log" && r=0 || r=1
+mf_check "AOT builds beside a package not yet published record nothing and retry" "$r"
+MF_VERSION=9.9.9 MF_VERDICT=pass MF_AOT="darwin-arm64" MF_LATE=win32-x64 mf_run aot-late-old "$EMPTY_STATE" '[]'
+[ "$MF_RC" -eq 0 ] && [ "$(mf_state '.versions["9.9.9"].status')" = partial ] &&
+  [ "$(mf_state '.aotNotices // {} | length')" = 0 ] && ! grep -q 'AOT-compiled release' "$MF_ROOT/slack.log" &&
+  ! grep -qx start "$MF_ROOT/t3calls.log" && grep -qx ANNOUNCE "$MF_ROOT/calls.log" && r=0 || r=1
+mf_check "AOT builds beside a package that never published stay partial, as without them" "$r"
+MF_VERSION=9.9.9 MF_VERDICT=pass MF_LATE=win32-x64 mf_run late-only "$EMPTY_STATE" '[]'
+[ "$(mf_state '.versions["9.9.9"].status')" = partial ] && r=0 || r=1
+mf_check "(control) a package that never published leaves a release partial" "$r"
+
+# A real failure beside AOT builds and a late package pages exactly as fail + late does without them.
+MF_VERSION=9.9.9 MF_VERDICT=fail MF_LATE=win32-x64 mf_run fail-late "$EMPTY_STATE" '[]'
+FAIL_LATE="$(mf_state '.versions["9.9.9"] | {status, reasons, investigation}')"
+MF_VERSION=9.9.9 MF_VERDICT=fail MF_AOT="darwin-arm64 linux-x64" MF_LATE=win32-x64 \
+  mf_run aot-fail-late "$EMPTY_STATE" '[]'
+[ "$MF_RC" -eq 0 ] && [ "$(mf_state '.versions["9.9.9"] | {status, reasons, investigation}')" = "$FAIL_LATE" ] &&
+  [ "$(mf_state '.versions["9.9.9"].status')" = fail ] && grep -qx start "$MF_ROOT/t3calls.log" &&
+  grep -qx ANNOUNCE "$MF_ROOT/calls.log" && r=0 || r=1
+mf_check "a real failure beside AOT builds and a late package pages like fail + late" "$r"
+MF_VERSION=9.9.9 MF_VERDICT=fail MF_AOT="darwin-arm64" MF_LATE=win32-x64 MF_LATE_YOUNG=1 \
+  mf_run aot-fail-late-young "$EMPTY_STATE" '[]'
+[ "$MF_RC" -eq 0 ] && [ "$(mf_state '.versions["9.9.9"].status')" = fail ] && grep -qx start "$MF_ROOT/t3calls.log" &&
+  r=0 || r=1
+mf_check "a real failure found before a late package is reported at once, AOT rows or not" "$r"
+
+# The re-test after a fix merges judges by the same rule: a mixed release whose real failure is
+# fixed becomes the AOT verdict, not another failure that would re-open forever.
+MF_VERSION=9.9.9 MF_VERDICT=pass MF_AOT="darwin-arm64" \
+  MF_PRS="[$(pr 7 fix/patch-cc-9.9.9 2026-10-30T12:00:00Z "$UNFETCHED_SHA")]" mf_run aot-reopen "$FAILED_STATE" '[]'
+[ "$MF_RC" -eq 0 ] && grep -qx BUILD "$MF_ROOT/calls.log" &&
+  [ "$(mf_state '.versions["9.9.9"].status')" = aot-unpatchable ] && ! grep -qx start "$MF_ROOT/t3calls.log" &&
+  r=0 || r=1
+mf_check "a fixed mixed release is re-tested once and settles as AOT" "$r"
+MF_VERSION=9.9.9 MF_VERDICT=pass MF_AOT="darwin-arm64" \
+  MF_PRS="[$(pr 7 fix/patch-cc-9.9.9 2026-10-30T12:00:00Z "$UNFETCHED_SHA")]" mf_run aot-reopen KEEP KEEP
+[ "$MF_RC" -eq 0 ] && ! grep -qx BUILD "$MF_ROOT/calls.log" && [ ! -s "$MF_ROOT/slack.log" ] && r=0 || r=1
+mf_check "a settled AOT release is not re-tested again for the same fix" "$r"
+
+# A plain non-AOT failure is untouched by any of this.
+MF_VERSION=9.9.9 MF_VERDICT=fail mf_run plain-fail "$EMPTY_STATE" '[]'
+[ "$MF_RC" -eq 0 ] && [ "$(mf_state '.versions["9.9.9"].status')" = fail ] &&
+  [ "$(mf_state '.versions["9.9.9"].investigation')" = started ] && grep -qx ANNOUNCE "$MF_ROOT/calls.log" &&
+  ! grep -q 'AOT' "$MF_ROOT/slack.log" && [ "$(mf_state '.versions["9.9.9"].reasons')" = "- patch anchor missing [win32-arm64]" ] && r=0 || r=1
+mf_check "a non-AOT failure takes the failure path exactly as before" "$r"
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

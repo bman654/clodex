@@ -60,6 +60,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
   listBunModuleNames,
+  readBunJavaScriptModules,
   readBunModuleTable,
   tweakccRecognizesModuleName,
 } from '../src/bun-module-table.ts';
@@ -70,6 +71,7 @@ import {
   shimBunCompiledPointer,
 } from '../src/bun-compiled-pointer.ts';
 import { checkClaudeCodeCompactPromptMarkers } from '../src/claude-code-compact-prompt.ts';
+import { classifyBunJavaScript, findClaudeCodeVersionBanners } from './probe-aot.mjs';
 
 // `src/` spells its own imports the TypeScript way — `./model-aliases.js` for a file that is
 // really `./model-aliases.ts`. tsup and vitest both understand that; bare `node` does not, and
@@ -288,6 +290,53 @@ try {
   record('pristine-parses', pristineTable !== null,
     pristineTable ? `${pristineTable.names.length} Bun modules` : 'no readable Bun module table');
   if (!pristineTable) throw new Error('nothing further can be probed');
+
+  // Claude Code 2.1.339 and later are AOT-compiled: every JavaScript module in the table is empty,
+  // so there is no bundle for any patch site to land in, by design (issue #356). See probe-aot.mjs.
+  // Reported as `aotCompiled`, which the canary turns into a distinct verdict instead of an anchor
+  // drift to investigate — but only for a binary that passed every artifact check first. An empty
+  // bundle in a binary of the wrong format, or of the wrong release, is a real failure: the canary
+  // was handed the wrong thing, and calling it AOT would bury that.
+  const javascriptModules = readBunJavaScriptModules(scratch);
+  const javascriptEmpty = classifyBunJavaScript(javascriptModules, 0).allEmpty;
+  if (javascriptEmpty) {
+    // The version check below reads the bundle through tweakcc, which an AOT build does not have,
+    // so it is made here from the `--version` banner the binary carries as a literal instead.
+    const banners = findClaudeCodeVersionBanners(scratch);
+    info.versionBanners = banners;
+    info.detectedVersion = banners.length === 1 ? banners[0] : null;
+    if (opts.expectVersion) {
+      record(
+        'expected-version',
+        banners.length === 1 && banners[0] === opts.expectVersion,
+        banners.length === 0
+          ? `no "<version> (Claude Code)" banner in the binary, so it cannot be confirmed as ${opts.expectVersion}`
+          : `binary names itself ${banners.join(', ')}, expected ${opts.expectVersion}`,
+      );
+    }
+  }
+  const javascript = classifyBunJavaScript(javascriptModules, failed);
+  info.bunModules = {
+    total: pristineTable.names.length,
+    javascript: javascript.javascript,
+    javascriptBytes: javascript.javascriptBytes,
+  };
+  info.aotCompiled = javascript.aotCompiled;
+  record(
+    'javascript-present',
+    !javascript.allEmpty,
+    javascript.aotCompiled
+      ? `AOT-compiled build: its ${javascript.javascript} JavaScript module(s) are all empty, so `
+        + 'there is no bundle to patch (#356)'
+      : javascript.allEmpty
+        ? `its ${javascript.javascript} JavaScript module(s) are all empty, but it failed the `
+          + 'artifact checks above, so it is not reported as an AOT-compiled build'
+        : javascriptModules
+          ? `${javascript.javascriptBytes} bytes across ${javascript.javascript} JavaScript module(s)`
+          : 'the JavaScript modules could not be read; left to the checks below',
+  );
+  // Nothing past this point has anything to work on in a build with no JavaScript.
+  if (javascript.allEmpty) throw new Error('nothing further can be probed');
 
   // ---- 2. seed the candidate, exactly as patcher.ts does ------------------------------------
   // Reading the candidate must never alter the pristine bytes.

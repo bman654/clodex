@@ -228,13 +228,18 @@ fetch_platform_binary() { # fetch_platform_binary <platform> <version>
 # --------------------------------------------------------------------- the legs
 #
 # Every leg leaves the same globals behind, so matrix assembly is shared across all modes:
-#   LEG_STATUS   pass | fail | error
+#   LEG_STATUS   pass | fail | error | aot (an AOT-compiled build: nothing to patch, see
+#                matrix_is_aot_release for how a release with them in it is judged)
 #   LEG_REASONS  why it failed, one "- " line each (empty on pass)
 #   LEG_SITES    named probe checks plus patch-site OK/SKIP/FAIL results as JSON
 #   LEG_MARKERS  ccpatch: markers found in the published binary, as JSON ([] likewise)
 # plus LEG_DETAIL, a JSON object of whatever else is worth recording for that leg.
 
-leg_reset() { LEG_STATUS=""; LEG_REASONS=""; LEG_SITES='{}'; LEG_MARKERS='[]'; LEG_DETAIL='{}'; }
+# LEG_NO_JAVASCRIPT is set by a probe that found every JavaScript module empty, AOT verdict or not:
+# there is nothing for the real `clodex patch` to work on either way.
+leg_reset() {
+  LEG_STATUS=""; LEG_REASONS=""; LEG_SITES='{}'; LEG_MARKERS='[]'; LEG_DETAIL='{}'; LEG_NO_JAVASCRIPT=0
+}
 
 # Shared by the host and container legs: turn a captured patch report into a verdict. Reads
 # PATCH_OUT/PATCH_ERR/PATCH_EXIT, which both legs set.
@@ -514,6 +519,41 @@ evaluate_probe_leg() { # evaluate_probe_leg <platform> <probe.json> <exit-code> 
     return 0
   fi
 
+  # An AOT-compiled build (Claude Code 2.1.339 and later, issue #356) carries no JavaScript at all,
+  # so no patch site can ever land in it and the probe stops before checking any. The probe reads
+  # that from the build's own module payloads. Checked ahead of the patch-site guard below, which
+  # would otherwise file it as an out-of-date probe.
+  #
+  # `aot` only when the structural finding is the probe's ONLY failure. The probe already withholds
+  # `aotCompiled` from a binary that failed its format or version check, and this does not take
+  # that on trust: an AOT row is excluded from every investigation, so one that hid a wrong artifact
+  # would hide it for good.
+  if jq -e '.aotCompiled == true
+            and ([.checks[] | select(.ok != true) | .name] == ["javascript-present"])' \
+       "$json" >/dev/null 2>&1; then
+    LEG_STATUS=aot
+    LEG_NO_JAVASCRIPT=1
+    LEG_REASONS="- this build is AOT-compiled: its JavaScript modules are empty, so there is no bundle for \`clodex patch\` to patch (#356)
+"
+    LEG_DETAIL="$(jq -c '{format, detectedVersion, durationMs, bunModules}' "$json")"
+    log "$platform probe: AOT-compiled ($(jq -r '"\(.bunModules.total) modules, \(.bunModules.javascript) JavaScript, \(.bunModules.javascriptBytes) bytes"' "$json"))"
+    return 0
+  fi
+  # Every JavaScript module empty, but the binary also failed a check saying it is not the artifact
+  # it was downloaded as (wrong executable format, wrong release, or its version cannot be read).
+  # That is a real failure, not #356: the probe stopped there, so it never reaches the patch-site
+  # guard below, which would misfile it as an out-of-date probe.
+  if jq -e 'any(.checks[]; .name == "javascript-present" and .ok == false)' "$json" >/dev/null 2>&1; then
+    LEG_STATUS=fail
+    LEG_NO_JAVASCRIPT=1
+    LEG_REASONS="$(jq -r '(.reasons // []) | map("- " + .) | join("\n")' "$json")
+"
+    LEG_SITES="$(jq -c '[.checks[] | {key: .name, value: (if .ok then "OK" else "FAIL" end)}] | from_entries' "$json")"
+    LEG_DETAIL="$(jq -c '{format, detectedVersion, durationMs, bunModules}' "$json")"
+    log "$platform probe: fail (empty JavaScript modules in a binary that failed its artifact checks)"
+    return 0
+  fi
+
   # A probe that reports no patch sites is the OLD probe — the one that checked executable-format
   # handling only and reported a clean pass on win32-arm64 while `PATCH 5: model picker options`
   # had stopped matching there. Its verdict says nothing about the anchors, so it may not be
@@ -613,6 +653,9 @@ run_platform_leg() { # run_platform_leg <platform> <version> <mode>
 
   run_leg_probe "$platform" "$version"
   [ "$mode" != "probe" ] || return 0
+  # Running the real command on a build with no JavaScript can only rediscover the probe's answer,
+  # whether that answer was AOT or a wrong artifact with nothing in it.
+  [ "$LEG_NO_JAVASCRIPT" -ne 1 ] || return 0
 
   probe_status="$LEG_STATUS"
   probe_reasons="$LEG_REASONS"
@@ -697,8 +740,9 @@ run_platform_matrix() { # run_platform_matrix <version> <first-seen-epoch>
     log "$platform [$mode]: $LEG_STATUS"
 
     # Each of these is ~300 MB and there are eight. A leg that came out clean has nothing left to
-    # investigate, so its binary goes immediately; a failing one is kept as evidence.
-    if [ "$LEG_STATUS" = "pass" ]; then
+    # investigate, so its binary goes immediately; a failing one is kept as evidence. An AOT build
+    # is not evidence of anything clodex can fix, so it goes too.
+    if [ "$LEG_STATUS" = "pass" ] || [ "$LEG_STATUS" = "aot" ]; then
       [ -z "$binary" ] || [ ! -f "$binary" ] || rm -f "$binary"
       # The pristine backup `clodex patch` snapshots is another ~281 MB, and it is only evidence
       # for a leg that failed. Leaving it behind for passing legs is what made a preserved sandbox
@@ -713,6 +757,25 @@ run_platform_matrix() { # run_platform_matrix <version> <first-seen-epoch>
 }
 
 # ------------------------------------------------------------ reading the matrix
+
+# Does this release get the AOT verdict? An AOT row is never a failure clodex can fix, so it never
+# feeds an investigation: the release is judged on its other rows.
+#   0  at least one AOT row, and every other row settled clean: no fail, no error (a package not
+#      published in time, a leg that could not run), no pass on a leg downgraded to a probe
+#   1  anything else, and the matrix is left untouched. A real fail takes the failure path with its
+#      AOT rows listed as out of scope; with no real fail, an untested row keeps the release
+#      incomplete (`partial`, retried later) exactly as it would be without the AOT rows.
+# The caller adds the one condition the matrix cannot show: no check that passed on the baseline
+# regressed on a row that otherwise passed.
+matrix_is_aot_release() {
+  local aot fail error downgraded
+  aot="$(matrix_count aot)" || return 1
+  fail="$(matrix_count fail)" || return 1
+  error="$(matrix_count error)" || return 1
+  downgraded="$(jq -s -r 'map(select(.status == "pass" and .downgraded == true)) | length' "$MATRIX")" \
+    || return 1
+  [ "$aot" -gt 0 ] && [ "$fail" -eq 0 ] && [ "$error" -eq 0 ] && [ "$downgraded" -eq 0 ]
+}
 
 matrix_platforms() { # matrix_platforms <status> — space-separated names
   jq -r -s --arg s "$1" 'map(select(.status == $s) | .platform) | join(" ")' "$MATRIX"
@@ -787,10 +850,12 @@ matrix_coverage_line() {
   jq -r -s '
     def sym: if .status == "pass" and .downgraded then ":warning:"
              elif .status == "pass" then ":white_check_mark:"
-             elif .status == "fail" then ":x:" else ":grey_question:" end;
+             elif .status == "fail" then ":x:"
+             elif .status == "aot" then ":information_source:" else ":grey_question:" end;
     def marker_failed:
       .status == "fail" and ((.sites // {})["compact-prompt-markers"] == "FAIL");
-    def how: if .status != "pass" and .status != "fail" then "NOT TESTED"
+    def how: if .status == "aot" then "AOT-compiled, no JavaScript to patch (#356)"
+             elif .status != "pass" and .status != "fail" then "NOT TESTED"
              elif marker_failed and .mode == "host" then
                "compaction prompt marker check failed; full patch also ran on this Mac"
              elif marker_failed and .mode == "container" then
@@ -811,10 +876,12 @@ matrix_coverage_line() {
 # the failure reasons below the fold on a phone.
 matrix_coverage_brief() {
   jq -r -s '
-    def sym: if .status == "fail" then ":x:" else ":grey_question:" end;
+    def sym: if .status == "fail" then ":x:"
+             elif .status == "aot" then ":information_source:" else ":grey_question:" end;
     def marker_failed:
       .status == "fail" and ((.sites // {})["compact-prompt-markers"] == "FAIL");
-    def how: if marker_failed and .mode == "host" then
+    def how: if .status == "aot" then "AOT-compiled, expected and out of scope (#356)"
+             elif marker_failed and .mode == "host" then
                "compaction prompt marker check failed; full patch also ran on this Mac"
              elif marker_failed and .mode == "container" then
                "compaction prompt marker check failed; full patch also ran in \(.detail.image // "a container")"
@@ -871,7 +938,7 @@ matrix_mode_of() { # matrix_mode_of <platform>
 coverage_gap_action() { # coverage_gap_action <host-platform> <retry-hours>
   local host="$1" retry_h="$2" acts="" downgraded errors
   downgraded="$(jq -s -r 'map(select(.downgraded == true) | .platform) | join(" and ")' "$MATRIX")"
-  errors="$(jq -s -r 'map(select(.status != "pass" and .status != "fail") | .platform) | join(", ")' "$MATRIX")"
+  errors="$(jq -s -r 'map(select(.status == "error") | .platform) | join(", ")' "$MATRIX")"
 
   if [ -n "${opt_platforms:-}" ]; then
     acts="$acts
