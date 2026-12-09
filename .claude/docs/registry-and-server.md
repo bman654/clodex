@@ -215,8 +215,9 @@ Sign in with ChatGPT) per-account `available_access_programs.cyber` is stored as
 model and carried onto routes and server models; `resolveAliasDaybreak` turns an alias's opt-in into
 the program to send (Blue before Red, as Codex chooses) or a reason it cannot be met. Every alias
 resolver calls it — `buildHttpProxyRoutes` (proxy mode), `resolveCatalogModelAliases` (endpoint
-switch menu), `singleModelDaybreakAliases` (explicit/print-mode endpoint launch, which otherwise
-answers unknown ids with its one model) and `createGatewayModelCatalog` (endpoint server). An alias
+switch menu), `singleModelAliases` (explicit/print-mode endpoint launch, which serves aliases of its one
+model, refuses aliases of any other, and answers a stock Claude id it has no route for with its
+one model) and `createGatewayModelCatalog` (endpoint server). An alias
 that opts in never sends its target without the program: an unmet opt-in is refused with its reason
 (the gateway's `ModelCatalog.refusal`). A name the endpoint server answers as one of its own model
 ids is different — exact ids win over aliases there, so that name reaches the model that owns (and

@@ -1,0 +1,20 @@
+{
+  "_doc": "Claude Code's context-size decorations, [1m] and [2m] in any case, and the id it sends after removing them from anywhere in the id: `e.replace(/\\[(1|2)m\\]/gi, \"\")` in 2.1.324, 2.1.335 and 2.1.340. Other bracketed suffixes are not decorations and stay. Pairs are [model id as configured or written, route key].",
+  "cases": [
+    ["sol", "sol"],
+    ["sol[1m]", "sol"],
+    ["sol[2m]", "sol"],
+    ["SOL[1M]", "SOL"],
+    ["sol[2M]", "sol"],
+    ["sol[1m][1m]", "sol"],
+    ["sol[1m][2m]", "sol"],
+    ["[1m]sol", "sol"],
+    ["so[2m]l", "sol"],
+    ["clodex:chatgpt:gpt-6.2-sol[1m]", "clodex:chatgpt:gpt-6.2-sol"],
+    ["claude-opus-5-5[1m]", "claude-opus-5-5"],
+    ["models/x[1m]", "models/x"],
+    ["sol[3m]", "sol[3m]"],
+    ["sol[1k]", "sol[1k]"],
+    ["sol[m]", "sol[m]"]
+  ]
+}

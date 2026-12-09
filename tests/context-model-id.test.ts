@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { describe, it, expect } from 'vitest';
 import {
   claudeCodeClientModelId,
@@ -54,6 +56,18 @@ describe('routeLookupIds', () => {
   it('normalizes context suffix case and the Google models prefix to one key', () => {
     expect(normalizeRouteLookupId('sol[1M]')).toBe('sol');
     expect(normalizeRouteLookupId('models/sol[1m]')).toBe('sol');
+  });
+
+  it('removes [2m] exactly as [1m], by the decoration rule Claude Code applies before sending', () => {
+    // A route advertised as qwen3.8-max[2m] arrives as qwen3.8-max, so both must key the same.
+    expect(normalizeRouteLookupId('qwen3.8-max[2m]')).toBe('qwen3.8-max');
+    expect(normalizeRouteLookupId('qwen3.8-max[2M]')).toBe(normalizeRouteLookupId('qwen3.8-max'));
+    const { cases } = JSON.parse(
+      readFileSync(join(import.meta.dirname, 'fixtures', 'model-id-decorations.json'), 'utf8'),
+    ) as { cases: Array<[string, string]> };
+    for (const [id, key] of cases) {
+      expect(normalizeRouteLookupId(id), id).toBe(key.replace(/^models\//, ''));
+    }
   });
 });
 

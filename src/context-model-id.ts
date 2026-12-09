@@ -1,4 +1,5 @@
 // Claude Code treats third-party routes as 200K unless the model id ends with [1m].
+import { stripContextDecorations } from '../claude-mod/hooks/tag.js';
 import { resolveContextWindow } from './context-window.js';
 
 export const ONE_M_CONTEXT_SUFFIX = '[1m]';
@@ -12,9 +13,13 @@ export function hasOneMContextSuffix(modelId: string): boolean {
   return /\[1m\]$/i.test(modelId);
 }
 
-/** Canonical key for matching route ids across context suffix and Google prefix variants. */
+/**
+ * Canonical key for matching route ids across context-size decorations and the Google prefix.
+ * Claude Code removes `[1m]` and `[2m]` before it sends an id, so a route configured as
+ * `qwen3.8-max[2m]` arrives as `qwen3.8-max`; both sides are keyed by the same rule.
+ */
 export function normalizeRouteLookupId(id: string): string {
-  const bare = stripOneMContextSuffix(id);
+  const bare = stripContextDecorations(id);
   return bare.startsWith('models/') ? bare.slice('models/'.length) : bare;
 }
 

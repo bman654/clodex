@@ -125,13 +125,13 @@ describe('translated route response identity', () => {
     mock.mock.calls[0]?.[2];
 
   it('reports the routed model, not the request id, on a non-stream default-route fallback', async () => {
-    // The requested id named no route we honoured, so the default route
+    // A stock Claude id named no route we honoured, so the default route
     // answered. Report that answering/default model rather than the unresolved
     // requested id; patched Claude Code keys its context window off that id,
     // and built-in Anthropic-format fallback is routine in this PR.
     const handle = await startProxyCatalog([route], route.aliasId, false);
     const res = await postToProxy(handle.port, handle.token, {
-      model: 'some-unconfigured-model',
+      model: 'claude-haiku-5-5',
       max_tokens: 100,
       messages: [{ role: 'user', content: 'hi' }],
       stream: false,
@@ -148,7 +148,7 @@ describe('translated route response identity', () => {
     // phantom id either.
     const handle = await startProxyCatalog([route], route.aliasId, false);
     const res = await postToProxy(handle.port, handle.token, {
-      model: 'some-unconfigured-model',
+      model: 'claude-haiku-5-5',
       max_tokens: 100,
       messages: [{ role: 'user', content: 'hi' }],
       stream: true,
