@@ -1,0 +1,6 @@
+#!/bin/sh
+# Stand-in for macOS `security` during packed-gate runs. A scratch HOME has no keychain, so the real
+# tool makes macOS show a "Keychain Not Found" dialog for every Claude Code launch. Exit 44 is
+# "item not found". The gate checks that this log grows, so it knows the shim is the one being run.
+echo "$(date +%s) security $*" >> "${PACKED_GATE_SHIM_LOG:-/dev/null}"
+exit 44

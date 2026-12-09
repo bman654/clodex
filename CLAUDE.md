@@ -238,7 +238,9 @@ parameter differently on its arm64 builds, so `PATCH 5: model picker options` ma
 and missed `linux-arm64`, `linux-arm64-musl` and `win32-arm64`. The probe now applies every patch
 site to each build's own bundle; run it per format when you touch `src/patch-transforms.ts` too.
 
-**`claude -p` end-to-end tests are manual only — NEVER add them to the automated suite.**
+**`claude -p` end-to-end tests are manual only — NEVER add them to the automated suite.** The ones
+a release depends on live in `scripts/packed-gate.sh` (`RELEASING.md`), which runs the installed
+tarball against a stub upstream; CI's `packed` job runs only its structural leg, with no Claude Code.
 
 `tests/vscode-launcher.windows.test.ts`, `tests/wrapper-substitution.windows.test.ts` and
 `tests/claude-launch.windows.test.ts` are skipped off Windows; CI runs them on the

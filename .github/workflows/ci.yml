@@ -26,6 +26,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -47,6 +49,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -54,3 +58,27 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
       - run: pnpm vitest run tests/vscode-launcher.windows.test.ts tests/wrapper-substitution.windows.test.ts tests/claude-launch.windows.test.ts
+
+  # The package as npm will publish it: build this PR's head, `npm pack`, install the tarball into a
+  # scratch prefix, and check that it ships clodex's Claude Code mod with one build id everywhere
+  # (plugin.json, the mod's own constant, what both launchers set) and that both bins start. No
+  # Claude Code runs here; the mod, skew and Windows legs are run by hand (RELEASING.md) and by
+  # packed-gate-windows.yml.
+  packed:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: corepack enable
+      - run: scripts/packed-gate.sh --from-commit HEAD --out packed-gate-records
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: packed-gate-records
+          path: packed-gate-records
+          if-no-files-found: ignore

@@ -1,0 +1,83 @@
+name: Packed gate (Windows)
+
+# Run by hand only, never on pull requests: it starts a real Claude Code. Claude Code talks only to
+# the gate's local stub upstream with a placeholder API key; nothing signs in.
+#
+# One tarball is packed on Linux and checked structurally there, then installed on Windows, where
+# `clodex claude` and `clodex-claude` launch a real native Claude Code against the stub. The mod leg
+# asserts the mod loaded (its marker in the Agent tool description), that a `[model: …]` tag
+# routed, and that with the mod switched off a tagged agent is refused before any upstream request.
+on:
+  workflow_dispatch:
+    inputs:
+      claude-code-version:
+        description: Claude Code version to test (an npm version or dist-tag)
+        required: true
+        default: latest
+
+permissions:
+  contents: read
+
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: corepack enable
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: mkdir -p pack && npm pack --ignore-scripts --pack-destination pack
+      - run: scripts/packed-gate.sh --tarball pack/*.tgz --out packed-gate-records
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clodex-tarball
+          path: pack/*.tgz
+          if-no-files-found: error
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: packed-gate-records-linux
+          path: packed-gate-records
+          if-no-files-found: ignore
+
+  windows-mod:
+    needs: pack
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@v4
+        with:
+          name: clodex-tarball
+          path: pack
+      # The platform package carries the native claude.exe. Packing it and unpacking the tarball
+      # runs no install script.
+      - name: Fetch Claude Code
+        env:
+          CLAUDE_CODE_VERSION: ${{ inputs.claude-code-version }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/claude-code"
+          cd "$RUNNER_TEMP/claude-code"
+          npm pack "@anthropic-ai/claude-code-win32-x64@$CLAUDE_CODE_VERSION"
+          tar -xzf anthropic-ai-claude-code-win32-x64-*.tgz
+          ls -la package
+          test -f package/claude.exe
+      - run: bash scripts/packed-gate.sh --tarball pack/*.tgz --claude "$RUNNER_TEMP/claude-code/package/claude.exe" --out packed-gate-records
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: packed-gate-records-windows
+          path: packed-gate-records
+          if-no-files-found: ignore

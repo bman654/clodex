@@ -100,6 +100,15 @@ the mod cannot route it refuses with a reason; it never lets a tagged agent run 
   version) into the plugin name `clodex-<id>` and the mod's `OWN_ID`, and the version into
   `OWN_VERSION`. The launcher reads the id back from the shipped plugin name and sets
   `CLODEX_MOD_ID`; while that build is loaded, a mod of any other build is inert in that session.
+- **The packed gate** (`scripts/packed-gate.sh`, run before a release is approved; how to run it is
+  in `RELEASING.md`) checks all of this on the installed tarball rather than the working tree: the
+  shipped folder, one build id across `plugin.json`, `OWN_ID`, a re-hash of the shipped files and
+  what both launchers set, and, given real Claude Code binaries, the marker, a routed tag, the mod
+  switch as rollback, and a skewed previous-release server. CI's `packed` job runs the structural
+  part on every pull request. Its stub upstream, launch helpers (`lib.sh`) and real-launch legs
+  (`legs.sh`) live in `scripts/packed-gate/`; new mod-leg assertions go in `mod_leg` as
+  `check NAME DETAIL -- COMMAND`, and must require an exit status and exact output. Run
+  `scripts/packed-gate.sh --self-test` after changing the gate.
 - **Roll call.** A warm `claude --bg` process keeps the environment of the launch that started it,
   while the launch that claims it brings its own plugin folders, so after an upgrade the environment
   can name a build that is not loaded at all. Claude Code gives a mod no list of the other loaded
