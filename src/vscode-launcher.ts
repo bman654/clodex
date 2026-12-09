@@ -26,7 +26,7 @@ import { fileURLToPath } from 'node:url';
 import { claudeExtensionDriftWarnings, compareVersionKeys, readNpmGlobalRoot } from './editor-extension-version.js';
 import { getPatchManifestPath, readPatchManifest } from './patch-manifest.js';
 import { getAppHome } from './paths.js';
-import { publishFileByRename } from './patcher.js';
+import { publishFileByRename } from './publish-file.js';
 
 export const LAUNCHER_EXE_NAME = 'clodex-claude.exe';
 export const VSCODE_WRAPPER_SETTING = 'claudeCode.claudeProcessWrapper';

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { codexClientVersionWarning, compareCodexClientVersions } from '../src/codex-client-version.js';
 import { CODEX_RESPONSES_LITE_VERSION } from '../src/constants.js';
-import { buildDesiredPatchConfig } from '../src/patcher.js';
+import { buildDesiredPatchConfig } from '../src/claude-identities.js';
 import { refreshProviderModels, refreshProviderModelsWithCredential } from '../src/registry/refresh-models.js';
 import { loadRegistryStrict, saveRegistry } from '../src/registry/io.js';
 import { withRegistryWriteLockSync } from '../src/registry/lock.js';

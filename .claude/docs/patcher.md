@@ -617,8 +617,8 @@ relocates the Bun section and strands its old copy; that is independent of the r
   (`src/http-proxy/routes.ts`, built on `formatModelLabel`) — the same string `clodex server` prints
   at startup and `clodex models --list` shows, e.g. `GPT-5.6 Sol (OpenAI (ChatGPT))`. Missing label
   → the old `Custom model (<id>)` wording.
-- `buildDesiredPatchConfig()` is disk-only (preferences + registry models cache — no network, no
-  credentials).
+- `buildDesiredPatchConfig()` (`src/claude-identities.ts`, shared with `clodex models --json`) is
+  disk-only (preferences + registry models cache — no network, no credentials).
 - `computePatchConfigHash` = sha256 of `[PATCH_TRANSFORMS_VERSION, key-sorted [key, alias??null,
   context??null, display??null, effort-levels??null, default-effort??null] array]`, with an entry's
   `moreAliases` array appended to its tuple as a seventh element only when the entry has one — so a
@@ -652,10 +652,11 @@ relocates the Bun section and strands its old copy; that is independent of the r
   materially** — a site added or removed, or a site's regex, replacement, or ordering changed. That
   hash is the manifest's only record of the transform set; without the version folded in, a user
   whose favorites are unchanged stays `current` forever and silently never receives the new
-  transforms. A test pins a sha256 of `patch-transforms.ts` plus `network-env.ts` so the decision is
-  forced rather than forgotten; for a comment-only edit, re-pin the digest and leave the version
-  alone. **That pin is a tripwire, not a behavioural test** — never let it be the only red test in a
-  mutation check (see `.claude/skills/pr-verification/SKILL.md`).
+  transforms. A test pins a sha256 of `patch-transforms.ts`, `network-env.ts` and
+  `native-effort.ts` so the decision is forced rather than forgotten; for a comment-only edit,
+  re-pin the digest and leave the version alone. **That pin is a tripwire, not a behavioural
+  test** — never let it be the only red test in a mutation check (see
+  `.claude/skills/pr-verification/SKILL.md`).
 - **Never patch on top of a patch, and never publish a partial patch.** `applyPatch` never writes
   the live binary in place. It builds into a *candidate* inside a sibling temp dir
   (`.clodex-patch-*`, removed in a `finally`) and `renameSync`s it over the binary only after every
