@@ -1,0 +1,138 @@
+// The context-window guard's rule: a pure function of one request.
+//
+// Some clodex windows are pricing stops, not provider limits (a ChatGPT 272k window sits below the
+// ~872k the provider accepts). Claude Code only knows a model's window when something tells it, so a
+// subagent can run far past its stop. In `enforce`, the guard answers a translated Claude Code
+// request that has reached the point where Claude Code would auto-compact with Claude Code's own
+// "prompt is too long" error, which makes it compact; it never stops a request that compacting
+// cannot shrink. Nothing is remembered between requests.
+
+import { estimateAnthropicInputTokens } from './anthropic-endpoints.js';
+
+/** What Claude Code holds back below the window it is told: min(max output, 20k) + 13k. */
+export const CLAUDE_CODE_COMPACTION_RESERVE = 33_000;
+/** Pmin never exceeds this: it must sit above the largest summary (~32k) and stay reachable. */
+const PREFIX_MIN_CAP = 100_000;
+
+/** `off` (the default) does nothing at all; `enforce` refuses requests at or past T. */
+export type ContextGuardMode = 'off' | 'enforce';
+export const CONTEXT_GUARD_ENV = 'CLODEX_CONTEXT_GUARD';
+
+export interface ResolvedContextGuardMode {
+  mode: ContextGuardMode;
+  /** Set when the deciding value was not `off` or `enforce`; the guard is then off. */
+  unrecognised?: { source: 'env' | 'config'; value: string };
+}
+
+/**
+ * The environment, when it is set to anything but blank, decides; otherwise the saved
+ * `contextGuard` does; otherwise the guard is off. A value that is neither `off` nor `enforce`
+ * turns the guard off: the guard can only refuse requests, so the safe reading of a setting nobody
+ * can understand is the one that refuses nothing.
+ */
+export function resolveContextGuardMode(configured: unknown, env: string | undefined): ResolvedContextGuardMode {
+  const fromEnv = env !== undefined && env.trim() !== '';
+  const value: unknown = fromEnv ? env : configured;
+  if (value === undefined) return { mode: 'off' };
+  const normalized = typeof value === 'string' ? value.trim().toLowerCase() : undefined;
+  if (normalized === 'off' || normalized === 'enforce') return { mode: normalized };
+  const shown = typeof value === 'string' ? value.slice(0, 100) : value === null ? 'null' : typeof value;
+  return { mode: 'off', unrecognised: { source: fromEnv ? 'env' : 'config', value: shown } };
+}
+
+export interface ContextGuardLimits {
+  /** W: the route's effective window, the one clodex reports to clients. */
+  window: number;
+  /** T = max(W − 33k, ⌈W/2⌉): about where Claude Code itself would auto-compact. */
+  threshold: number;
+  /** Pmin = min(⌈T/2⌉, 100k): history below this is not worth compacting for. */
+  prefixMin: number;
+}
+
+export function contextGuardLimits(window: number): ContextGuardLimits {
+  const threshold = Math.max(window - CLAUDE_CODE_COMPACTION_RESERVE, Math.ceil(window / 2));
+  return { window, threshold, prefixMin: Math.min(Math.ceil(threshold / 2), PREFIX_MIN_CAP) };
+}
+
+const isAssistant = (message: unknown): boolean =>
+  !!message && typeof message === 'object' && (message as { role?: unknown }).role === 'assistant';
+
+/**
+ * The history Claude Code's prompt-too-long recovery can summarize: the messages before the final
+ * round, and none at all when they hold no `assistant` message.
+ *
+ * Claude Code 2.1.335's reactive compaction (`Fjo`) splits a transcript into rounds, each starting
+ * at an `assistant` message (`Cne`), keeps the newest round and summarizes the rounds before it;
+ * with no `assistant` message in that set its main path bails ("no assistant messages in summarize
+ * set"). Its fallback can still split at the latest eligible user prompt, or summarize an opening
+ * user-only round when the reported token gap allows, so this rule is the conservative reading: a
+ * user prompt followed by a single tool call counts as nothing compactable, and the guard sends it.
+ * Once a turn has two or more rounds, its earlier rounds (prompt included) count.
+ *
+ * Recovery may also keep several rounds, sized by the reported gap, and Claude Code gives up after
+ * a fixed number of attempts. A history several times the window (a session resumed from a
+ * larger-window model) can therefore still end its turn with "Prompt is too long" after repeated
+ * compactions; the provider's own refusal at W, which those requests also exceed, ends it the same
+ * way.
+ */
+export function compactableHistory(messages: readonly unknown[]): readonly unknown[] {
+  let finalRound = messages.length - 1;
+  while (finalRound >= 0 && !isAssistant(messages[finalRound])) finalRound -= 1;
+  if (finalRound <= 0) return [];
+  const before = messages.slice(0, finalRound);
+  return before.some(isAssistant) ? before : [];
+}
+
+export interface ContextGuardSizes {
+  window: number;
+  /** N̂: the local estimate of the whole request. */
+  requestTokens: number;
+  /** P̂: the same estimate of the history compaction can summarize (`compactableHistory`). */
+  prefixTokens: number;
+}
+
+export interface ContextGuardEvaluation extends ContextGuardLimits {
+  estimate: number;
+  prefixEstimate: number;
+  refuse: boolean;
+}
+
+/**
+ * Refuse an ordinary request at or above T that has history compaction can reclaim. A request
+ * whose compactable history is at most Pmin (a huge first round, a prompt and its first tool call,
+ * or a request that is already "summary + newest round") is sent: refusing it cannot make Claude
+ * Code send anything smaller, it only ends the turn. Compaction requests never reach this rule.
+ */
+export function decideContextGuard(sizes: ContextGuardSizes): ContextGuardEvaluation {
+  const limits = contextGuardLimits(sizes.window);
+  return {
+    ...limits,
+    estimate: sizes.requestTokens,
+    prefixEstimate: sizes.prefixTokens,
+    refuse: sizes.requestTokens >= limits.threshold && sizes.prefixTokens > limits.prefixMin,
+  };
+}
+
+/** Measure one ordinary request body and decide. `messages` must already be known to be an array. */
+export function evaluateContextGuard(body: { messages: readonly unknown[] } & object, window: number): ContextGuardEvaluation {
+  const prefix = compactableHistory(body.messages);
+  return decideContextGuard({
+    window,
+    requestTokens: estimateAnthropicInputTokens(body),
+    prefixTokens: prefix.length === 0 ? 0 : estimateAnthropicInputTokens({ messages: prefix }),
+  });
+}
+
+/** The help section `clodex claude --help` and `clodex server --help` share. */
+export const CONTEXT_GUARD_HELP_TITLE = 'Context guard (OpenAI-format models):';
+export const CONTEXT_GUARD_HELP_BODY = `  Off unless you opt in. Set CLODEX_CONTEXT_GUARD=enforce, or
+  "contextGuard": "enforce" in ~/.clodex/config.json (the env var wins).
+  enforce  Answer a request that reaches the point where Claude Code would
+           auto-compact (window - 33k tokens) with "prompt is too long",
+           so Claude Code compacts at that model's own window. The size is
+           a local estimate, not the provider's count. Compaction requests,
+           and requests compaction cannot shrink, are still sent.
+           Unsupported for windows below 113k. A request just after a
+           compaction can itself be refused when the summary plus the
+           rounds Claude Code kept exceed min(threshold / 2, 100k).
+  off      (default) Do nothing. Any other value also means off.`;

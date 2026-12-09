@@ -51,6 +51,7 @@ import {
   silenceSdkWarnings,
 } from './sdk-adapter.js';
 import { claudeCodeCompactionKind, claudeCodeRequestClass } from './claude-code-compact-prompt.js';
+import { loadContextGuardMode, refuseOverWindow } from './context-guard-request.js';
 import {
   anthropicErrorType,
   formatUpstreamError,
@@ -358,6 +359,7 @@ export async function startProxyCatalog(
   const defaultRoute = lookupRoute(byAlias, defaultAliasId) ?? routes[0]!;
 
   const plog = makeProxyLog(debug, debugLogPath);
+  const contextGuardMode = loadContextGuardMode(message => plog(message));
 
   const onRejection = (reason: unknown) => {
     plog(() => `Unhandled Rejection: ${reason instanceof Error ? reason.stack || reason.message : String(reason)}`);
@@ -488,6 +490,26 @@ export async function startProxyCatalog(
         plog(() => `token-count: local estimate model=${originalModel} input_tokens=${inputTokens}`);
         res.setHeader('x-relay-token-count-source', 'local-estimate');
         sendJson(res, 200, { input_tokens: inputTokens });
+        return;
+      }
+
+      // The context-window guard, opt-in. Checked first, so with it off nothing else here runs; in
+      // `enforce` it decides before any credential or provider work.
+      if (
+        contextGuardMode === 'enforce'
+        && messagesEndpoint === 'messages'
+        && route.modelFormat !== 'anthropic'
+        && isSdkMigratedNpm(route.npm)
+        && refuseOverWindow({
+          req,
+          res,
+          body: anthropicBody,
+          window: () => resolveContextWindow(route.realModelId, route.contextWindow),
+          requestId: relayRequestId,
+          route: route.aliasId,
+          log: message => plog(message),
+        })
+      ) {
         return;
       }
 

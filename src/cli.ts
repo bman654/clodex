@@ -28,6 +28,7 @@ import { projectProviderCachedModels } from './registry/materialize.js';
 import { needsFirstRunSetup, runFirstRunWizard } from './first-run.js';
 import { MAX_MODEL_CATALOG } from './constants.js';
 import { startProxy, startProxyCatalog } from './proxy.js';
+import { CONTEXT_GUARD_HELP_BODY, CONTEXT_GUARD_HELP_TITLE } from './context-guard.js';
 import type { ProxyHandle, ProxyModelAlias, ProxyRoute } from './proxy.js';
 import {
   buildCatalogRoutes,
@@ -510,6 +511,9 @@ ${pc.bold('Proxy mode:')}
   Save short names with clodex models --alias, and run --list to print them.
   Run clodex patch to make those names first-class inside Claude Code.
 
+${pc.bold(CONTEXT_GUARD_HELP_TITLE)}
+${CONTEXT_GUARD_HELP_BODY}
+
 ${pc.bold('Note:')}
   Claude Code may save the launched model to ~/.claude/settings.json.
   Bare claude later can still show that model — reset with claude --model sonnet.
@@ -591,6 +595,9 @@ ${pc.bold('--mask-gateway-ids explained:')}
 ${pc.bold('Proxy mode env:')}
   Start clodex server --proxy, then export the HTTPS_PROXY, HTTP_PROXY,
   and NODE_EXTRA_CA_CERTS values it prints. Do not set ANTHROPIC_BASE_URL.
+
+${pc.bold(CONTEXT_GUARD_HELP_TITLE)}
+${CONTEXT_GUARD_HELP_BODY}
 
 ${pc.bold('Gateway endpoints (endpoint mode):')}
   Anthropic-compatible:  ANTHROPIC_BASE_URL=http://127.0.0.1:17645/anthropic

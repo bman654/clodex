@@ -106,6 +106,12 @@ export interface UserPreferences {
   /** Explicit opt-in to execute ~/.clodex/local-patches.mjs during patch runs. */
   localPatchesEnabled?: boolean;
   recentLaunchFolders?: string[];
+  /**
+   * The context-window guard: `off` (the default) does nothing, `enforce` refuses requests past
+   * the window's compaction point. `CLODEX_CONTEXT_GUARD` overrides it. Read as `unknown`: a
+   * hand-edited value is parsed, and anything else means `off`.
+   */
+  contextGuard?: unknown;
   server?: {
     savedPassword?: string;
     /** Provider ids exposed by `clodex server`. */

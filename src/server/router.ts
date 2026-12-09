@@ -66,6 +66,8 @@ import {
   type AnthropicRequest,
 } from '../sdk-adapter.js';
 import { claudeCodeCompactionKind, claudeCodeRequestClass } from '../claude-code-compact-prompt.js';
+import { loadContextGuardMode, refuseOverWindow } from '../context-guard-request.js';
+import type { ContextGuardMode } from '../context-guard.js';
 import { withResponsesWebSocketDiagnosticContext } from '../oauth/responses-websocket.js';
 import { openCodeGoSessionHeaders } from '../data/opencode-go-models.js';
 import { listenTcpServer, tcpListenerUrlHost } from '../listener-ready.js';
@@ -201,9 +203,10 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
   silenceSdkWarnings();
   const languageModelCache: LanguageModelCache = new Map();
   const plog = makeServerLog(options.debugLogPath);
+  const contextGuardMode = loadContextGuardMode(message => plog(message));
 
   const server = createServer((req, res) => {
-    void routeRequest(req, res, options, languageModelCache, plog);
+    void routeRequest(req, res, options, languageModelCache, plog, contextGuardMode);
   });
 
   const address = await listenTcpServer(server, options.port, options.host);
@@ -220,7 +223,14 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
   };
 }
 
-async function routeRequest(req: IncomingMessage, res: ServerResponse, options: ServerOptions, modelCache: LanguageModelCache, plog: PLog): Promise<void> {
+async function routeRequest(
+  req: IncomingMessage,
+  res: ServerResponse,
+  options: ServerOptions,
+  modelCache: LanguageModelCache,
+  plog: PLog,
+  contextGuardMode: ContextGuardMode,
+): Promise<void> {
   try {
     const pathname = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`).pathname;
     plog(`${req.method} ${pathname}`);
@@ -261,7 +271,7 @@ async function routeRequest(req: IncomingMessage, res: ServerResponse, options: 
     }
 
     if (req.method === 'POST' && pathname === '/anthropic/v1/messages') {
-      await handleAnthropicMessages(req, res, options, modelCache, plog);
+      await handleAnthropicMessages(req, res, options, modelCache, plog, contextGuardMode);
       return;
     }
 
@@ -287,6 +297,7 @@ async function handleAnthropicMessages(
   options: ServerOptions,
   modelCache: LanguageModelCache,
   plog: PLog,
+  contextGuardMode: ContextGuardMode,
 ): Promise<void> {
   const clientAbort = watchClientDisconnect(res);
   const body = await readJson(req);
@@ -415,6 +426,22 @@ async function handleAnthropicMessages(
   if (model.modelFormat === 'openai') {
     if (!isSdkMigratedNpm(model.npm)) {
       sendJson(res, 400, { error: { message: `No SDK provider for model: ${model.id}` } });
+      return;
+    }
+    // The context-window guard, opt-in. Checked first, so with it off nothing else here runs; in
+    // `enforce` it decides before any credential or provider work.
+    if (
+      contextGuardMode === 'enforce'
+      && refuseOverWindow({
+        req,
+        res,
+        body,
+        window: () => resolveContextWindow(upstreamModelId(model), model.contextWindow),
+        requestId,
+        route: model.id,
+        log: message => plog(message),
+      })
+    ) {
       return;
     }
     let apiKey: string;
