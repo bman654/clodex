@@ -465,6 +465,9 @@ describe.skipIf(!onWindows)('clodex-claude.exe runs the clodex-patched install f
       identity: 'patched-install',
       pid: launchedProcess.pid,
       args,
+      // The fake also reports the raw command line as Windows itself splits it; it must agree.
+      argv: args,
+      commandLine: expect.any(String),
       baseUrl: null,
       httpProxy: `http://127.0.0.1:${proxy.port}`,
       httpsProxy: `http://127.0.0.1:${proxy.port}`,
