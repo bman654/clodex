@@ -1,0 +1,363 @@
+// What `clodex claude` hands `launchClaude` for clodex's Claude Code mod, in each bridge mode: the
+// folder that goes in front of the argv, and the environment that names the mod, the gateway's
+// bridge file and the window seed. The gateways and Claude Code are stand-ins; the decision, the
+// materialised folder and the environment are real.
+
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { buildClaudeMod } from '../scripts/build-claude-mod.mjs';
+import { probeClaudeVersion } from '../src/claude-binary.js';
+import { bridgeFilePath } from '../src/claude-mod-bridge.js';
+import { parseArgs, runClaudeCommand } from '../src/cli.js';
+import { loadHttpProxyRoutes, startConfiguredHttpProxy } from '../src/http-proxy/index.js';
+import { findClaudeBinary, launchClaude } from '../src/launch.js';
+import { runLaunchPatchCheck } from '../src/patcher.js';
+import { fetchProviderCatalog, resolveLocalProviderApiKey } from '../src/provider-catalog.js';
+import { startProxyCatalog } from '../src/proxy.js';
+
+const hoisted = vi.hoisted(() => ({ shippedDir: '', selections: [] as string[] }));
+
+// The interactive wizard: each `select` takes the next scripted answer.
+vi.mock('@clack/prompts', async importOriginal => ({
+  ...(await importOriginal<typeof import('@clack/prompts')>()),
+  select: vi.fn(async () => hoisted.selections.shift()),
+  spinner: () => ({ start: () => {}, stop: () => {}, message: () => {} }),
+}));
+
+vi.mock('../src/launch.js', async importOriginal => ({
+  ...(await importOriginal<typeof import('../src/launch.js')>()),
+  findClaudeBinary: vi.fn(() => '/fake/claude'),
+  launchClaude: vi.fn(async () => 0),
+}));
+vi.mock('../src/claude-binary.js', async importOriginal => ({
+  ...(await importOriginal<typeof import('../src/claude-binary.js')>()),
+  probeClaudeVersion: vi.fn(async () => '2.1.340'),
+}));
+vi.mock('../src/claude-mod-package.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/claude-mod-package.js')>();
+  return { ...actual, readShippedClaudeMod: (dir?: string) => actual.readShippedClaudeMod(dir ?? hoisted.shippedDir) };
+});
+vi.mock('../src/proxy.js', async importOriginal => ({
+  ...(await importOriginal<typeof import('../src/proxy.js')>()),
+  startProxyCatalog: vi.fn(),
+}));
+vi.mock('../src/http-proxy/index.js', async importOriginal => ({
+  ...(await importOriginal<typeof import('../src/http-proxy/index.js')>()),
+  startConfiguredHttpProxy: vi.fn(),
+}));
+vi.mock('../src/first-run.js', async importOriginal => ({
+  ...(await importOriginal<typeof import('../src/first-run.js')>()),
+  needsFirstRunSetup: vi.fn(async () => false),
+}));
+vi.mock('../src/patcher.js', async importOriginal => ({
+  ...(await importOriginal<typeof import('../src/patcher.js')>()),
+  runLaunchPatchCheck: vi.fn(async () => undefined),
+}));
+vi.mock('../src/provider-catalog.js', async importOriginal => ({
+  ...(await importOriginal<typeof import('../src/provider-catalog.js')>()),
+  fetchProviderCatalog: vi.fn(),
+  resolveLocalProviderApiKey: vi.fn(),
+  selectionWarningAlreadyPrinted: vi.fn(() => false),
+}));
+
+let buildRoot: string;
+let modId: string;
+const PROXY_PORT = 45555;
+const ENDPOINT_PORT = 43123;
+
+const modFolder = () => join(process.env.CLODEX_HOME!, 'claude-mod', modId);
+
+beforeAll(() => {
+  buildRoot = mkdtempSync(join(tmpdir(), 'clodex-run-command-mod-'));
+  hoisted.shippedDir = join(buildRoot, 'claude-mod');
+  modId = buildClaudeMod({ outDir: hoisted.shippedDir });
+});
+
+afterAll(() => {
+  rmSync(buildRoot, { recursive: true, force: true });
+});
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  vi.mocked(probeClaudeVersion).mockResolvedValue('2.1.340');
+  for (const name of ['CLODEX_MOD_ID', 'CLODEX_MOD_DATA', 'CLODEX_MOD_LOADED', 'CLODEX_MOD_SEED',
+    'CLAUDE_CODE_PLUGIN_DIRS', 'CLAUDE_CODE_MAX_CONTEXT_TOKENS', 'CLODEX_CLAUDE_MOD']) delete process.env[name];
+  hoisted.selections = [];
+});
+
+/** Run `body` with a clodex home of its own, so nothing an earlier test materialised is there. */
+async function withFreshHome(body: (home: string) => Promise<void>): Promise<void> {
+  const previous = process.env.CLODEX_HOME;
+  const home = mkdtempSync(join(tmpdir(), 'clodex-run-command-home-'));
+  process.env.CLODEX_HOME = home;
+  try {
+    await body(home);
+  } finally {
+    process.env.CLODEX_HOME = previous;
+    rmSync(home, { recursive: true, force: true });
+  }
+}
+
+function writeBridge(path: string, body: Record<string, unknown>): void {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, JSON.stringify({ contract: 1, clodexVersion: 'test', pid: process.pid, ...body }));
+}
+
+function stubProxyMode(): void {
+  vi.mocked(startConfiguredHttpProxy).mockImplementation(async () => ({
+    // An empty configuration's routes, as the real loader reads them.
+    loaded: await loadHttpProxyRoutes(),
+    handle: {
+      host: '127.0.0.1',
+      port: PROXY_PORT,
+      caCertPath: join(process.env.CLODEX_HOME!, 'ca.pem'),
+      modelIds: [],
+      close: async () => {},
+    },
+  }));
+  writeBridge(bridgeFilePath('proxy', PROXY_PORT), {
+    mode: 'proxy',
+    port: PROXY_PORT,
+    baseWindow: 400_000,
+    lookup: 'route-id',
+    routes: { sol: { label: 'Sol', window: 500_000, advertise: true, identity: 'sol' } },
+  });
+}
+
+function stubEndpointLaunch(): void {
+  const model = {
+    id: 'opencode-go/qwen3.8-max',
+    name: 'Qwen 3.8 Max',
+    family: 'qwen',
+    brand: 'Qwen',
+    modelFormat: 'anthropic' as const,
+    baseUrl: 'https://api.opencode.ai',
+    contextWindow: 262_144,
+    compatibility: { supportsCountTokens: false },
+  };
+  const provider = { id: 'opencode-go', name: 'OpenCode Go', apiKey: 'k', authType: 'api' as const, models: [model] };
+  vi.mocked(fetchProviderCatalog).mockResolvedValue(Object.assign([provider], { blockedProviders: new Map() }) as never);
+  vi.mocked(resolveLocalProviderApiKey).mockResolvedValue('opencode-api-key');
+  vi.mocked(startProxyCatalog).mockResolvedValue({ port: ENDPOINT_PORT, token: 'proxy-token', close: vi.fn() });
+}
+
+const endpointArgs = ['claude', '--endpoint', '--provider', 'opencode-go', '--model', 'opencode-go/qwen3.8-max'];
+
+function launched() {
+  expect(launchClaude).toHaveBeenCalledOnce();
+  const [env, model, args, options] = vi.mocked(launchClaude).mock.calls[0]!;
+  return { env, model, args, options };
+}
+
+describe('clodex claude --proxy', () => {
+  it('launches with the mod, the MITM\'s bridge and the base window', async () => {
+    stubProxyMode();
+    // An outer session's roll call never reaches this one, which loads the mod itself.
+    process.env.CLODEX_MOD_LOADED = 'aaaaaaaaaaaa';
+    expect(await runClaudeCommand(parseArgs(['claude', '--proxy', '--', '-p', 'hi']))).toBe(0);
+    const { env, model, args, options } = launched();
+    expect(env).not.toHaveProperty('CLODEX_MOD_LOADED');
+    expect(model).toBeUndefined();
+    expect(args).toEqual(['-p', 'hi']);
+    expect(options).toEqual({ modFolder: modFolder() });
+    expect(env).toMatchObject({
+      CLAUDE_CODE_PLUGIN_DIRS: modFolder(),
+      CLODEX_MOD_ID: modId,
+      CLODEX_MOD_DATA: bridgeFilePath('proxy', PROXY_PORT),
+      CLAUDE_CODE_MAX_CONTEXT_TOKENS: '400000',
+      CLODEX_MOD_SEED: '400000',
+      HTTPS_PROXY: `http://127.0.0.1:${PROXY_PORT}`,
+    });
+    expect(existsSync(join(modFolder(), 'hooks', 'register.ts'))).toBe(true);
+    expect(vi.mocked(runLaunchPatchCheck).mock.calls[0]?.[0]).toMatchObject({ mod: { kind: 'inject' }, modLoaded: true });
+  });
+
+  it('keeps and leaves unmarked a caller\'s window equal to the base window', async () => {
+    stubProxyMode();
+    process.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS = '400000';
+    expect(await runClaudeCommand(parseArgs(['claude', '--proxy', '--', '-p', 'hi']))).toBe(0);
+    const { env } = launched();
+    expect(env).toMatchObject({ CLODEX_MOD_ID: modId, CLAUDE_CODE_MAX_CONTEXT_TOKENS: '400000' });
+    expect(env).not.toHaveProperty('CLODEX_MOD_SEED');
+  });
+
+  it('puts the mod in place before the patch check, and tells it when that failed', async () => {
+    await withFreshHome(async () => {
+      stubProxyMode();
+      const modHome = join(process.env.CLODEX_HOME!, 'claude-mod');
+      // Keep the bridge, and make the build's own folder unpublishable: a file where it would go.
+      for (let copy = 0; copy <= 9; copy++) writeFileSync(join(modHome, copy === 0 ? modId : `${modId}-${copy}`), 'x');
+      expect(await runClaudeCommand(parseArgs(['claude', '--proxy', '--', '-p', 'hi']))).toBe(0);
+      expect(vi.mocked(runLaunchPatchCheck).mock.calls[0]?.[0]).toMatchObject({ mod: { kind: 'inject' }, modLoaded: false });
+      expect(launched().options).toEqual({ modFolder: undefined });
+      expect(launched().env).not.toHaveProperty('CLODEX_MOD_ID');
+    });
+  });
+
+  it('writes nothing on a dry run, and previews the patch check as the plan would run', async () => {
+    await withFreshHome(async home => {
+      stubProxyMode();
+      // A binary that exists, so a real launch would record its version.
+      const claude = join(home, 'claude');
+      writeFileSync(claude, '#!/bin/sh\n', { mode: 0o755 });
+      vi.mocked(findClaudeBinary).mockReturnValueOnce(claude);
+      expect(await runClaudeCommand(parseArgs(['claude', '--proxy', '--dry-run']))).toBe(0);
+      expect(probeClaudeVersion).toHaveBeenCalledOnce();
+      expect(launchClaude).not.toHaveBeenCalled();
+      expect(existsSync(modFolder())).toBe(false);
+      expect(existsSync(join(home, 'claude-versions.json'))).toBe(false);
+      expect(vi.mocked(runLaunchPatchCheck).mock.calls[0]?.[0]).toMatchObject({
+        dryRun: true, mod: { kind: 'inject' }, modLoaded: true,
+      });
+    });
+  });
+
+  it('seeds the launch model\'s own window when it is a clodex route', async () => {
+    stubProxyMode();
+    expect(await runClaudeCommand(parseArgs(['claude', '--proxy', '--', '--model', 'sol', '-p', 'hi']))).toBe(0);
+    expect(launched().env).toMatchObject({ CLAUDE_CODE_MAX_CONTEXT_TOKENS: '500000', CLODEX_MOD_SEED: '500000' });
+  });
+
+  it('injects nothing below the floor, and removes what an earlier launcher passed down', async () => {
+    stubProxyMode();
+    vi.mocked(probeClaudeVersion).mockResolvedValue('2.1.323');
+    process.env.CLODEX_MOD_ID = 'aaaaaaaaaaaa';
+    process.env.CLODEX_MOD_DATA = '/old/bridge.json';
+    process.env.CLODEX_MOD_LOADED = 'aaaaaaaaaaaa';
+    process.env.CLODEX_MOD_SEED = '272000';
+    process.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS = '272000';
+    process.env.CLAUDE_CODE_PLUGIN_DIRS = join(process.env.CLODEX_HOME!, 'claude-mod', 'aaaaaaaaaaaa');
+    expect(await runClaudeCommand(parseArgs(['claude', '--proxy', '--', '-p', 'hi']))).toBe(0);
+    const { env, options } = launched();
+    expect(options).toEqual({ modFolder: undefined });
+    for (const name of ['CLODEX_MOD_ID', 'CLODEX_MOD_DATA', 'CLODEX_MOD_LOADED', 'CLODEX_MOD_SEED',
+      'CLAUDE_CODE_MAX_CONTEXT_TOKENS', 'CLAUDE_CODE_PLUGIN_DIRS']) expect(env).not.toHaveProperty(name);
+    expect(vi.mocked(runLaunchPatchCheck).mock.calls[0]?.[0]).toMatchObject({
+      mod: { kind: 'skip', reason: 'below-floor' },
+    });
+  });
+
+  it.each(['--version', '-v', '-V', '--help', '-h'])('never probes the binary for a launch that only asks for the version or help (%s)', async flag => {
+    stubProxyMode();
+    expect(await runClaudeCommand(parseArgs(['claude', '--proxy', '--', flag]))).toBe(0);
+    expect(probeClaudeVersion).not.toHaveBeenCalled();
+    expect(launched().env).toMatchObject({ CLODEX_MOD_ID: modId });
+    // The patch check is handed the arguments, so it skips its own probe too (proven for real in
+    // claude-mod-launch-check.test.ts).
+    expect(vi.mocked(runLaunchPatchCheck).mock.calls[0]?.[0]).toMatchObject({ args: [flag] });
+  });
+
+  it.each(['0', 'false', 'NO', 'Off'])('with CLODEX_CLAUDE_MOD=%s, injects nothing and never probes', async value => {
+    stubProxyMode();
+    process.env.CLODEX_CLAUDE_MOD = value;
+    expect(await runClaudeCommand(parseArgs(['claude', '--proxy', '--', '-p', 'hi']))).toBe(0);
+    expect(launched().env).not.toHaveProperty('CLODEX_MOD_ID');
+    expect(probeClaudeVersion).not.toHaveBeenCalled();
+  });
+
+  it('with the switch off, injects nothing and never probes the binary', async () => {
+    stubProxyMode();
+    process.env.CLODEX_CLAUDE_MOD = 'off';
+    expect(await runClaudeCommand(parseArgs(['claude', '--proxy', '--', '-p', 'hi']))).toBe(0);
+    expect(launched().options).toEqual({ modFolder: undefined });
+    expect(launched().env).not.toHaveProperty('CLODEX_MOD_ID');
+    expect(probeClaudeVersion).not.toHaveBeenCalled();
+  });
+});
+
+describe('clodex claude --endpoint', () => {
+  it('launches with the mod, its own gateway\'s bridge, and its model\'s window as the seed', async () => {
+    stubEndpointLaunch();
+    expect(await runClaudeCommand(parseArgs(endpointArgs))).toBe(0);
+    const { env, args, options } = launched();
+    expect(args).toEqual([]);
+    expect(options).toEqual({ modFolder: modFolder() });
+    expect(env).toMatchObject({
+      ANTHROPIC_BASE_URL: `http://127.0.0.1:${ENDPOINT_PORT}`,
+      CLAUDE_CODE_PLUGIN_DIRS: modFolder(),
+      CLODEX_MOD_ID: modId,
+      CLODEX_MOD_DATA: bridgeFilePath('endpoint', ENDPOINT_PORT),
+      CLAUDE_CODE_MAX_CONTEXT_TOKENS: '262144',
+      CLODEX_MOD_SEED: '262144',
+    });
+  });
+
+  it('loads the mod with no bridge on the direct Anthropic-format branch', async () => {
+    const model = {
+      id: 'anthropic-direct-model', name: 'Direct', family: 'x', brand: 'X', modelFormat: 'anthropic' as const,
+      baseUrl: 'https://api.anthropic.com', contextWindow: 200_000,
+    };
+    const provider = { id: 'anthropic-direct', name: 'Direct', apiKey: 'k', authType: 'api' as const, models: [model] };
+    vi.mocked(fetchProviderCatalog).mockResolvedValue(Object.assign([provider], { blockedProviders: new Map() }) as never);
+    expect(await runClaudeCommand(parseArgs(['claude', '--endpoint', '--provider', 'anthropic-direct', '--model',
+      'anthropic-direct-model']))).toBe(0);
+    const { env, options } = launched();
+    expect(startProxyCatalog).not.toHaveBeenCalled();
+    expect(options).toEqual({ modFolder: modFolder() });
+    expect(env).toMatchObject({ CLODEX_MOD_ID: modId, ANTHROPIC_BASE_URL: 'https://api.anthropic.com' });
+    expect(env).not.toHaveProperty('CLODEX_MOD_DATA');
+  });
+});
+
+// A `clodex claude --endpoint` started inside a clodex session (from its Bash tool) inherits that
+// session's window and seed. Its own window for its launch model is a fresh write, even when it
+// equals the inherited seed, and must survive the scrub of what the outer launcher passed down.
+describe('a nested endpoint launch', () => {
+  /** The outer session: the mod's variables, and a clodex-owned window equal to this launch's. */
+  function insideClodexSession(): void {
+    process.env.CLODEX_MOD_ID = 'aaaaaaaaaaaa';
+    process.env.CLODEX_MOD_DATA = '/outer/bridge.json';
+    process.env.CLODEX_MOD_LOADED = 'aaaaaaaaaaaa@1.0.0';
+    process.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS = '262144';
+    process.env.CLODEX_MOD_SEED = '262144';
+  }
+
+  /** The switch menu: favorites saved, a terminal, and the favorites catalog chosen in the wizard. */
+  function switchMenu(home: string): string[] {
+    writeFileSync(join(home, 'config.json'), JSON.stringify({
+      favoriteModels: [{ providerId: 'opencode-go', modelId: 'opencode-go/qwen3.8-max' }],
+    }));
+    Object.defineProperty(process.stdin, 'isTTY', { value: true, configurable: true });
+    hoisted.selections = ['__favorites__', '0'];
+    return ['claude', '--endpoint'];
+  }
+
+  const tty = process.stdin.isTTY;
+  afterAll(() => {
+    Object.defineProperty(process.stdin, 'isTTY', { value: tty, configurable: true });
+  });
+
+  for (const path of ['one model', 'switch menu'] as const) {
+    for (const mod of ['on', 'off'] as const) {
+      it(`keeps its own window equal to the outer seed (${path}, mod ${mod})`, async () => {
+        await withFreshHome(async home => {
+          stubEndpointLaunch();
+          const args = path === 'switch menu' ? switchMenu(home) : endpointArgs;
+          insideClodexSession();
+          if (mod === 'off') process.env.CLODEX_CLAUDE_MOD = 'off';
+          try {
+            expect(await runClaudeCommand(parseArgs(args))).toBe(0);
+          } finally {
+            Object.defineProperty(process.stdin, 'isTTY', { value: tty, configurable: true });
+          }
+          if (path === 'switch menu') {
+            expect(hoisted.selections).toEqual([]);
+            expect(JSON.parse(readFileSync(join(home, 'config.json'), 'utf8'))).toMatchObject({ favoriteModels: [{}] });
+          }
+          const { env } = launched();
+          expect(env['ANTHROPIC_BASE_URL']).toBe(`http://127.0.0.1:${ENDPOINT_PORT}`);
+          expect(env['CLAUDE_CODE_MAX_CONTEXT_TOKENS']).toBe('262144');
+          expect(env).not.toHaveProperty('CLODEX_MOD_LOADED');
+          if (mod === 'on') {
+            // Claimed: the window is this launch's own, which the mod may move with the main model.
+            expect(env).toMatchObject({ CLODEX_MOD_ID: modId, CLODEX_MOD_SEED: '262144' });
+          } else {
+            for (const name of ['CLODEX_MOD_ID', 'CLODEX_MOD_DATA', 'CLODEX_MOD_SEED']) expect(env).not.toHaveProperty(name);
+          }
+        });
+      });
+    }
+  }
+});

@@ -91,6 +91,16 @@ import {
   startConfiguredHttpProxy,
 } from './http-proxy/index.js';
 import { runPatchCommand, runLaunchPatchCheck } from './patcher.js';
+import { bridgeFilePath } from './claude-mod-bridge.js';
+import {
+  claudeModLaunchBase,
+  claudeModLaunchEnv,
+  launchWindowOf,
+  planClaudeModLaunch,
+  prepareClaudeModLaunch,
+  proxyLaunchSeed,
+} from './claude-mod-launch.js';
+import type { MaterialisedClaudeMod } from './claude-mod-package.js';
 import { installOutboundDispatcher } from './outbound-proxy.js';
 import { exitAfterDrain } from './process-exit.js';
 import { runInstallVscodeLauncherCommand } from './vscode-launcher.js';
@@ -802,6 +812,14 @@ function startSingleModelGateway(
   );
 }
 
+/** Where a launch reports a problem: stderr, unless stdout belongs to an agent protocol. */
+function reportLaunchProblem(agentStdout: boolean): (message: string) => void {
+  return message => {
+    if (agentStdout) emitParentNotice(message);
+    else p.log.warn(message);
+  };
+}
+
 async function launchClaudeViaCatalog(
   catalogRoutes: ProxyRoute[],
   startingRoute: ProxyRoute,
@@ -809,6 +827,7 @@ async function launchClaudeViaCatalog(
   contextWindow: number | undefined,
   trace: boolean,
   claudeArgs: string[],
+  mod: MaterialisedClaudeMod | null,
 ): Promise<number> {
   reportInactiveCatalogAliases(modelAliases);
   let proxyHandle: ProxyHandle;
@@ -838,6 +857,7 @@ async function launchClaudeViaCatalog(
     proxyHandle.port,
     contextWindow,
     true,
+    claudeModLaunchBase(),
   );
 
   const debugLogPath = prepareClaudeTraceLog();
@@ -845,9 +865,14 @@ async function launchClaudeViaCatalog(
   if (trace) p.log.info(`Debug log: ${debugLogPath}`);
 
   const exitCode = await launchClaude(
-    childEnv,
+    claudeModLaunchEnv(childEnv, mod, {
+      path: bridgeFilePath('endpoint', proxyHandle.port),
+      seed: launchWindowOf(childEnv),
+      launchSetWindow: true,
+    }),
     claudeCodeClientModelId(startingRoute.aliasId, contextWindow),
     [...traceArgs, ...claudeArgs],
+    { modFolder: mod?.folder },
   );
   proxyHandle.close();
   if (trace) printTraceLog(debugLogPath);
@@ -1283,6 +1308,7 @@ async function runClaudeHttpProxyCommand(
   parsed: ParsedArgs,
   claudeArgs: string[],
   agentStdout: boolean,
+  mod: MaterialisedClaudeMod | null,
 ): Promise<number> {
   if (parsed.launchProvider || parsed.launchModel) {
     p.log.error('--provider/--model select endpoint-mode routes and cannot be combined with --proxy.');
@@ -1372,7 +1398,7 @@ async function runClaudeHttpProxyCommand(
     }
   }
 
-  const childEnv = buildHttpProxyChildEnv(handle.port, handle.caCertPath);
+  const childEnv = buildHttpProxyChildEnv(handle.port, handle.caCertPath, claudeModLaunchBase());
   const debugLogPath = parsed.trace
     ? prepareClaudeTraceLog(getSessionLogPath('claude-debug'))
     : undefined;
@@ -1383,7 +1409,13 @@ async function runClaudeHttpProxyCommand(
   }
 
   try {
-    const exitCode = await launchClaude(childEnv, undefined, [...traceArgs, ...claudeArgs]);
+    const bridgePath = bridgeFilePath('proxy', handle.port);
+    const exitCode = await launchClaude(
+      claudeModLaunchEnv(childEnv, mod, { path: bridgePath, seed: proxyLaunchSeed(bridgePath, childEnv, claudeArgs) }),
+      undefined,
+      [...traceArgs, ...claudeArgs],
+      { modFolder: mod?.folder },
+    );
     if (debugLogPath) printTraceLog(debugLogPath);
     return exitCode;
   } finally {
@@ -1431,11 +1463,22 @@ export async function runClaudeCommand(parsed: ParsedArgs): Promise<number> {
     persist: Boolean(parsed.saveBridgeMode) && !dryRun,
   });
 
-  // Launch-time patch check: prompt on TTY, notice otherwise. Never blocks the launch.
-  await runLaunchPatchCheck({ agentStdout, dryRun });
+  // clodex's Claude Code mod, from this package, on Claude Code 2.1.324 and later. It replaces the
+  // patch, so the launch-time patch check stays quiet only where the mod is loaded: it is put in
+  // place first, and a mod that could not be written leaves the check to speak as before. A dry run
+  // writes nothing, so its preview follows the plan.
+  const modPlan = await planClaudeModLaunch(claudePath, { dryRun, args: claudeArgs });
+  const mod = dryRun ? null : prepareClaudeModLaunch(modPlan, reportLaunchProblem(agentStdout));
+  await runLaunchPatchCheck({
+    agentStdout,
+    dryRun,
+    mod: modPlan,
+    modLoaded: dryRun ? modPlan.kind === 'inject' : mod !== null,
+    args: claudeArgs,
+  });
 
   if (bridgeMode === 'proxy') {
-    return runClaudeHttpProxyCommand(parsed, claudeArgs, agentStdout);
+    return runClaudeHttpProxyCommand(parsed, claudeArgs, agentStdout, mod);
   }
 
   const prefs = dryRun ? {} as ReturnType<typeof loadPreferences> : loadPreferences();
@@ -1650,6 +1693,7 @@ export async function runClaudeCommand(parsed: ParsedArgs): Promise<number> {
       selectedModel.contextWindow,
       trace,
       claudeArgs,
+      mod,
     );
   }
 
@@ -1732,6 +1776,8 @@ export async function runClaudeCommand(parsed: ParsedArgs): Promise<number> {
       proxyHandle.token,
       proxyHandle.port,
       selectedModel.contextWindow,
+      undefined,
+      claudeModLaunchBase(),
     );
   } else if (selectedModel.modelFormat === 'anthropic') {
     childEnv = buildChildEnv(
@@ -1740,6 +1786,8 @@ export async function runClaudeCommand(parsed: ParsedArgs): Promise<number> {
       launchApiKey ?? '',
       undefined,
       selectedModel.contextWindow,
+      undefined,
+      claudeModLaunchBase(),
     );
   } else {
     try {
@@ -1761,6 +1809,8 @@ export async function runClaudeCommand(parsed: ParsedArgs): Promise<number> {
       proxyHandle.token,
       proxyHandle.port,
       selectedModel.contextWindow,
+      undefined,
+      claudeModLaunchBase(),
     );
   }
 
@@ -1772,10 +1822,17 @@ export async function runClaudeCommand(parsed: ParsedArgs): Promise<number> {
   const traceArgs = trace ? ['--debug-file', debugLogPath] : [];
   if (trace) p.log.info(`Debug log: ${debugLogPath}`);
 
+  // A gateway in this process serves the launch, except on the direct Anthropic-format branch, where
+  // the mod is loaded with no bridge and only refuses what clodex would have routed.
   const exitCode = await launchClaude(
-    childEnv,
+    claudeModLaunchEnv(childEnv, mod, {
+      ...(proxyHandle ? { path: bridgeFilePath('endpoint', proxyHandle.port) } : {}),
+      seed: launchWindowOf(childEnv),
+      launchSetWindow: true,
+    }),
     claudeCodeClientModelId(selectedModel.id, selectedModel.contextWindow),
     [...traceArgs, ...claudeArgs],
+    { modFolder: mod?.folder },
   );
   proxyHandle?.close();
   if (trace) printTraceLog(debugLogPath);

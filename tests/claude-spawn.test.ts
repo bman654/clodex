@@ -12,6 +12,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'tsup';
+import { buildClaudeMod } from '../scripts/build-claude-mod.mjs';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   forwardsInterruptToChild,
@@ -278,6 +279,23 @@ describe('launchClaude on Windows', () => {
     expect(spawned.calls).toEqual([{ file: launcher, args: ['-p', 'hi'], shell: true }]);
   });
 
+  it('puts clodex\'s mod folder in front of a direct spawn, path with spaces and all', async () => {
+    const prefix = npmPrefix('npm prefix', NATIVE_LAUNCHERS);
+    process.env.CLODEX_CLAUDE_PATH = join(prefix, 'claude.cmd');
+    const folder = join(root, 'clodex home', 'claude-mod', 'abcdefabcdef');
+    await asWindows(() => launchClaude({}, 'sol', ['-p', 'hi'], { modFolder: folder }));
+    expect(spawned.calls).toEqual([
+      { file: installedExe(prefix), args: ['--plugin-dir', folder, '--model', 'sol', '-p', 'hi'], shell: false },
+    ]);
+  });
+
+  it('adds no argument of clodex\'s to a spawn through cmd.exe', async () => {
+    const launcher = unfollowableCmd();
+    process.env.CLODEX_CLAUDE_PATH = launcher;
+    await asWindows(() => launchClaude({}, undefined, ['-p', 'hi'], { modFolder: join(root, 'clodex home', 'mod') }));
+    expect(spawned.calls).toEqual([{ file: launcher, args: ['-p', 'hi'], shell: true }]);
+  });
+
   /** Start a launch, deliver two Ctrl+Cs through the listener it installed, and let it exit. */
   async function interruptTwiceDuringLaunch(): Promise<{ kills: unknown[]; stillListening: boolean }> {
     process.env.CLODEX_CLAUDE_PATH = join(npmPrefix('npm prefix', NATIVE_LAUNCHERS), 'claude.cmd');
@@ -379,6 +397,7 @@ describe('the clodex-claude wrapper on Windows', () => {
   let buildRoot: string;
   let wrapperPath: string;
   let preloadPath: string;
+  let modId: string;
 
   beforeAll(async () => {
     buildRoot = mkdtempSync(join(tmpdir(), 'clodex-claude-spawn-build-'));
@@ -397,6 +416,8 @@ describe('the clodex-claude wrapper on Windows', () => {
       splitting: false,
     });
     wrapperPath = join(buildRoot, 'claude-wrapper.mjs');
+    // The mod ships beside the wrapper, as in the package.
+    modId = buildClaudeMod({ outDir: join(buildRoot, 'claude-mod') });
     preloadPath = join(buildRoot, 'as-windows.mjs');
     writeFileSync(preloadPath, [
       "import childProcess from 'node:child_process';",
@@ -405,7 +426,10 @@ describe('the clodex-claude wrapper on Windows', () => {
       "import { syncBuiltinESMExports } from 'node:module';",
       "Object.defineProperty(process, 'platform', { value: 'win32' });",
       "const before = new Set(process.rawListeners('SIGINT'));",
+      'const realSpawn = childProcess.spawn;',
       'childProcess.spawn = (file, args, options) => {',
+      "  // The launch's own version probe runs for real; only the spawn of Claude Code is recorded.",
+      "  if ((args ?? []).includes('--version') || String(file).endsWith(' --version')) return realSpawn(file, args, options);",
       "  if (process.env.SPAWN_THROW) throw Object.assign(new Error(`spawn ${file} EFTYPE`), { code: 'EFTYPE' });",
       '  if (process.env.SPAWN_ERROR) {',
       '    const child = new EventEmitter();',
@@ -470,6 +494,8 @@ describe('the clodex-claude wrapper on Windows', () => {
     const prefix = npmPrefix('npm prefix', NATIVE_LAUNCHERS);
     await expect(runWrapperAsWindows(join(prefix, 'claude.cmd'), HOSTILE_ARGS)).resolves.toEqual({
       file: installedExe(prefix),
+      // The version probe cannot run the fake, so its version is unknown: the launch gets clodex's
+      // mod through the environment only, and every argument reaches the .exe untouched.
       args: HOSTILE_ARGS,
       shell: false,
     });
@@ -503,7 +529,7 @@ describe('the clodex-claude wrapper on Windows', () => {
     });
   });
 
-  it('keeps the shell for a .cmd it cannot follow', async () => {
+  it('keeps the shell for a .cmd it cannot follow, and adds no argument of clodex\'s to it', async () => {
     const launcher = unfollowableCmd();
     await expect(runWrapperAsWindows(launcher, ['-p', 'hi'])).resolves.toEqual({
       file: launcher,

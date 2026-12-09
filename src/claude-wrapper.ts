@@ -50,7 +50,16 @@ import {
   wrapperSpawnShell,
   wrapperSubstitutionEligible,
 } from './wrapper-env.js';
-import { finalizeWrapperTarget, prepareWrapperTarget } from './wrapper-target.js';
+import {
+  finalizeWrapperTarget,
+  prepareWrapperTarget,
+  type WrapperTargetDecision,
+} from './wrapper-target.js';
+import {
+  MOD_SETUP_FAILED_NOTICE,
+  SERVER_PREDATES_MOD_NOTICE,
+  wrapperClaudeModLaunch,
+} from './wrapper-claude-mod.js';
 import { exitAfterDrain } from './process-exit.js';
 
 const isWindows = process.platform === 'win32';
@@ -209,18 +218,36 @@ async function main(): Promise<void> {
   // On Windows this runs under the native launcher and reaches the spawn
   // fallback below, which starts a `.exe` directly — the selector accepts
   // nothing else there.
+  let substitution: WrapperTargetDecision | undefined;
   if (
     handedInClaudePath
     && wrapperSubstitutionEligible(process.env, state)
   ) {
-    const target = finalizeWrapperTarget(prepareWrapperTarget(handedInClaudePath));
-    claudePath = target.path;
-    if (target.notice && wrapperInvocationIsChat(claudeArgs)) {
-      emitPreExecNotice(target.notice);
-    }
+    substitution = finalizeWrapperTarget(prepareWrapperTarget(handedInClaudePath));
+    claudePath = substitution.path;
   }
 
-  execIntoClaude(claudePath!, claudeArgs, env);
+  // clodex's Claude Code mod, from this package, on Claude Code 2.1.324 and later.
+  const launch = await wrapperClaudeModLaunch({
+    claudePath: claudePath!,
+    args: claudeArgs,
+    env,
+    inherited: process.env,
+    state,
+    substitution: substitution?.reason,
+  });
+  const chat = wrapperInvocationIsChat(claudeArgs) || process.stderr.isTTY === true;
+  // The fallback notice tells the user to re-run `clodex patch`, which is wrong advice where the
+  // mod is loaded instead — only once it is actually in place: a mod that could not be written
+  // leaves the launch unpatched and without it, and the notice stands.
+  if (substitution?.notice && wrapperInvocationIsChat(claudeArgs) && !launch.modLoaded) {
+    emitPreExecNotice(substitution.notice);
+  }
+  if (launch.modSetupFailed && chat) emitPreExecNotice(MOD_SETUP_FAILED_NOTICE);
+  if (launch.serverPredatesMod && chat) emitPreExecNotice(SERVER_PREDATES_MOD_NOTICE);
+  const launchEnv = launch.env;
+
+  execIntoClaude(claudePath!, launch.args, launchEnv);
 
   // Only reached when exec is unavailable or failed. On Windows a native .exe —
   // handed in, or the one behind an npm .cmd launcher — is spawned directly so
@@ -251,9 +278,11 @@ async function main(): Promise<void> {
   // non-program named claude.exe (EFTYPE), or a .cmd without a shell (EINVAL).
   let child: ReturnType<typeof spawn>;
   try {
-    child = spawn(plan.file, claudeArgs, {
+    // No clodex-added argument crosses a cmd.exe command line; a shell spawn carries the mod in
+    // the environment alone.
+    child = spawn(plan.file, plan.shell ? claudeArgs : launch.args, {
       stdio: 'inherit',
-      env,
+      env: launchEnv,
       shell: plan.shell,
     });
   } catch (err) {

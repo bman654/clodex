@@ -1,0 +1,130 @@
+// src/claude-mod-launch.ts — clodex's Claude Code mod for `clodex claude` launches.
+
+import { readBridgeSeed } from './claude-mod-bridge.js';
+import {
+  claudeModSetupFailed,
+  claudeModSwitchedOff,
+  isQueryOnlyLaunch,
+  planClaudeMod,
+  reachesClaudeModFloor,
+  scrubInheritedModEnv,
+  withClaudeModEnv,
+  type ClaudeModPlan,
+} from './claude-mod-inject.js';
+import {
+  materialiseClaudeMod,
+  readShippedClaudeMod,
+  type MaterialisedClaudeMod,
+} from './claude-mod-package.js';
+import { claudeVersionForLaunch } from './claude-version-cache.js';
+import { loadPreferences } from './config.js';
+import { launchBinaryPatchState } from './patcher.js';
+
+/**
+ * Decide whether this launch of `claudePath` carries the mod, from the switch, the binary's version
+ * and patch state, and the shipped mod. The version comes from the cache when the binary is the one
+ * it records, and a probe's answer is recorded there, except on a dry run, which writes nothing. A
+ * launch that only asks for the version or the help is not probed.
+ */
+export async function planClaudeModLaunch(
+  claudePath: string,
+  options: { dryRun?: boolean; args?: readonly string[] } = {},
+): Promise<ClaudeModPlan> {
+  if (claudeModSwitchedOff(process.env, loadPreferences().claudeMod)) return { kind: 'skip', reason: 'switch-off' };
+  const version = isQueryOnlyLaunch(options.args ?? [])
+    ? null
+    : await claudeVersionForLaunch(claudePath, { write: options.dryRun !== true });
+  // Below the floor nothing is injected, so the patch state (a full hash of a patched binary) is
+  // never read there.
+  if (version !== null && !reachesClaudeModFloor(version)) return { kind: 'skip', reason: 'below-floor', version };
+  return planClaudeMod({
+    switchedOff: false,
+    version,
+    patchState: launchBinaryPatchState(claudePath, version),
+    shipped: readShippedClaudeMod(),
+  });
+}
+
+/**
+ * Put the planned mod in place for a real launch. `null` when the plan leaves it out, or when it
+ * could not be written; the launch goes on without it. A package that carries no usable mod
+ * (`no-mod`) is reported as the same failure: the launch wanted it and goes on without it.
+ */
+export function prepareClaudeModLaunch(plan: ClaudeModPlan, report: (message: string) => void): MaterialisedClaudeMod | null {
+  const mod = plan.kind === 'inject' ? materialiseClaudeMod(plan.mod) : null;
+  if (!mod && claudeModSetupFailed(plan)) {
+    report('clodex: could not set up clodex\'s Claude Code mod, so agents in this session cannot use '
+      + 'clodex models');
+  }
+  return mod;
+}
+
+/** The `--model` a launch's arguments name, if any. */
+export function mainModelArgument(args: readonly string[]): string | undefined {
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index]!;
+    if (arg === '--') return undefined;
+    if (arg === '--model') return args[index + 1];
+    if (arg.startsWith('--model=')) return arg.slice('--model='.length);
+  }
+  return undefined;
+}
+
+/**
+ * The environment a `clodex claude` launch builds Claude Code's on: this process's own, with what
+ * an earlier clodex launcher passed down removed. It is scrubbed BEFORE the launch writes its own
+ * values, because afterwards a value the launch wrote (an endpoint launch's window for its launch
+ * model) cannot be told from an inherited one it happens to equal.
+ */
+export function claudeModLaunchBase(inherited: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  return scrubInheritedModEnv(inherited);
+}
+
+/**
+ * The environment Claude Code is launched with: `childEnv`, built on `claudeModLaunchBase()`, and,
+ * when this launch carries the mod, the mod's own.
+ *
+ * @param bridge the gateway this launch connects the session to, if any: its bridge file, and the
+ *   window to seed (the launch model's, which endpoint launches already set — `launchSetWindow`,
+ *   claimed when it is still the value the launch wrote — or one read from the bridge file, seeded
+ *   only where no caller set a window)
+ */
+export function claudeModLaunchEnv(
+  childEnv: NodeJS.ProcessEnv,
+  mod: MaterialisedClaudeMod | null,
+  bridge: { path?: string; seed: number | undefined; launchSetWindow?: boolean },
+): NodeJS.ProcessEnv {
+  if (!mod) return childEnv;
+  return withClaudeModEnv(childEnv, {
+    folder: mod.folder,
+    id: mod.id,
+    ...(bridge.path === undefined ? {} : { bridgePath: bridge.path }),
+    ...(bridge.seed === undefined ? {} : { seed: bridge.seed }),
+    ...(bridge.launchSetWindow === true ? { launchSetWindow: true } : {}),
+  });
+}
+
+/**
+ * The window an endpoint launch already set for its launch model. It is seeded without reading the
+ * bridge, and is right by construction: the launch writes `CLAUDE_CODE_MAX_CONTEXT_TOKENS` itself,
+ * mod or no mod, so the seed only marks that value as clodex's. The mod moves it only while it
+ * routes by the bridge, which it judges itself on every hook; with no live bridge on the session's
+ * port (the gateway could not publish, or the direct Anthropic-format branch has none) it leaves the
+ * launch's own value alone.
+ */
+export function launchWindowOf(env: NodeJS.ProcessEnv): number | undefined {
+  const window = Number(env['CLAUDE_CODE_MAX_CONTEXT_TOKENS']);
+  return Number.isInteger(window) && window > 0 ? window : undefined;
+}
+
+/**
+ * The window a proxy-mode launch seeds: its `--model`'s route window, else the base window; none
+ * unless the mod would route by the bridge in a session started with `childEnv`.
+ */
+export function proxyLaunchSeed(
+  bridgePath: string,
+  childEnv: NodeJS.ProcessEnv,
+  claudeArgs: readonly string[],
+): number | undefined {
+  return readBridgeSeed(bridgePath, childEnv, mainModelArgument(claudeArgs));
+}

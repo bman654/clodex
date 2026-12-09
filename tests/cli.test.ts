@@ -465,6 +465,8 @@ describe('main dispatch', () => {
       }),
       'opencode-go/qwen3.8-max',
       [],
+      // No mod ships beside the sources, so this launch carries none.
+      { modFolder: undefined },
     );
     expect(close).toHaveBeenCalledOnce();
   });
@@ -509,6 +511,8 @@ describe('main dispatch', () => {
       }),
       'anthropic-direct-model',
       [],
+      // No mod ships beside the sources, so this launch carries none.
+      { modFolder: undefined },
     );
   });
 

@@ -1,0 +1,152 @@
+// src/wrapper-claude-mod.ts — clodex's Claude Code mod for launches through the `clodex-claude`
+// wrapper (T3 Code, Agent SDK hosts, VS Code, the Windows launcher).
+//
+// The wrapper runs for every spawned agent process, so this costs a few small file reads, a
+// `--version` probe (25-70 ms) only the first time a binary is seen (`claude-version-cache.ts`),
+// and a full hash only for a binary the size of the recorded patched one.
+
+import { existsSync, statSync } from 'node:fs';
+import { bridgeFilePath, readBridgeSeed } from './claude-mod-bridge.js';
+import {
+  claudeModSetupFailed,
+  claudeModSwitchedOff,
+  isQueryOnlyLaunch,
+  planClaudeMod,
+  reachesClaudeModFloor,
+  scrubInheritedModEnv,
+  withClaudeModEnv,
+  withPluginDirArg,
+  type ClaudeModPlan,
+} from './claude-mod-inject.js';
+import { materialiseClaudeMod, readShippedClaudeMod } from './claude-mod-package.js';
+import { planClaudeSpawn } from './claude-spawn.js';
+import { claudeVersionForLaunch } from './claude-version-cache.js';
+import { loadPreferences } from './config.js';
+import { sha256File } from './patch-backup.js';
+import { readPatchManifest } from './patch-manifest.js';
+import type { ServerRuntimeState } from './server-runtime.js';
+import type { WrapperTargetReason } from './wrapper-target.js';
+
+export const SERVER_PREDATES_MOD_NOTICE = 'clodex-claude: the running clodex server predates this clodex; '
+  + 'restart it to use clodex models in agents';
+
+/** The wording `clodex claude` reports for the same failure (`prepareClaudeModLaunch`). */
+export const MOD_SETUP_FAILED_NOTICE = 'clodex-claude: could not set up clodex\'s Claude Code mod, so agents in '
+  + 'this session cannot use clodex models';
+
+/**
+ * Substitution verdicts that settle the question without reading the file again: the selector
+ * verified the bytes it launches as the patched install, or found the handed-in bytes to be neither
+ * the patched nor the pristine ones (`handed-in-not-recorded-pristine`), or hashed them as the
+ * pristine source before the patched install failed verification. Every other verdict — the
+ * handed-in file being the manifest's own target, a missing or unreadable manifest or install, a
+ * change mid-check — says nothing about the bytes being launched, which may still be the patched
+ * install, so those fall through to the size and hash check.
+ */
+const SETTLED: ReadonlyMap<WrapperTargetReason, boolean> = new Map([
+  ['verified-patched-install', true],
+  ['handed-in-already-patched', true],
+  ['handed-in-not-recorded-pristine', false],
+  ['patched-install-verification-failed', false],
+]);
+
+/**
+ * Whether the binary carries clodex's patch: the VS Code selector's verdict where it settled that,
+ * else the file the launch actually starts — on Windows the `.exe` behind npm's `.cmd` launcher —
+ * compared with the recorded patched install by size, and by hash only when the size matches.
+ */
+export function wrapperBinaryIsPatched(path: string, substitution: WrapperTargetReason | undefined): boolean {
+  const settled = substitution === undefined ? undefined : SETTLED.get(substitution);
+  if (settled !== undefined) return settled;
+  try {
+    const manifest = readPatchManifest();
+    if (!manifest?.patchedSha256) return false;
+    const started = planClaudeSpawn(process.platform, path, false).file;
+    if (statSync(started).size !== manifest.patchedSize) return false;
+    return sha256File(started) === manifest.patchedSha256;
+  } catch {
+    return false;
+  }
+}
+
+export interface WrapperLaunch {
+  env: NodeJS.ProcessEnv;
+  args: string[];
+  plan: ClaudeModPlan;
+  /** The mod was put in place and this launch loads it; false when the plan left it out or it failed. */
+  modLoaded: boolean;
+  /** The launch wanted the mod but goes on without it (`claudeModSetupFailed`). */
+  modSetupFailed: boolean;
+  /** The mod is loaded but the server it connects to published no bridge file. */
+  serverPredatesMod: boolean;
+}
+
+/**
+ * The environment and arguments the wrapper starts Claude Code with: whatever an earlier clodex
+ * launcher passed down removed, then the mod's own when this launch carries it. A launch the mod
+ * cannot be set up for goes on without it.
+ */
+export async function wrapperClaudeModLaunch(options: {
+  claudePath: string;
+  args: readonly string[];
+  env: NodeJS.ProcessEnv;
+  inherited: NodeJS.ProcessEnv;
+  state: ServerRuntimeState | null;
+  substitution: WrapperTargetReason | undefined;
+}): Promise<WrapperLaunch> {
+  const env = scrubInheritedModEnv(options.env, options.inherited);
+  const { plan, version } = await decide(options);
+  const mod = plan.kind === 'inject' ? materialiseClaudeMod(plan.mod) : null;
+  if (!mod) {
+    return {
+      env,
+      args: [...options.args],
+      plan,
+      modLoaded: false,
+      modSetupFailed: claudeModSetupFailed(plan),
+      serverPredatesMod: false,
+    };
+  }
+  const bridgePath = options.state ? bridgeFilePath(options.state.mode, options.state.port, options.inherited) : undefined;
+  const seed = bridgePath === undefined ? undefined : readBridgeSeed(bridgePath, env);
+  return {
+    env: withClaudeModEnv(env, {
+      folder: mod.folder,
+      id: mod.id,
+      ...(bridgePath === undefined ? {} : { bridgePath }),
+      ...(seed === undefined ? {} : { seed }),
+    }),
+    // A binary that did not answer as Claude Code (an unknown version) gets the mod through the
+    // environment only: its argv is never edited, since `--plugin-dir` in front of another
+    // program's arguments (a `node` running a script, say) breaks it.
+    args: version === null ? [...options.args] : withPluginDirArg(options.args, mod.folder),
+    plan,
+    modLoaded: true,
+    modSetupFailed: false,
+    serverPredatesMod: bridgePath !== undefined && !existsSync(bridgePath),
+  };
+}
+
+async function decide(options: {
+  claudePath: string;
+  args: readonly string[];
+  inherited: NodeJS.ProcessEnv;
+  substitution: WrapperTargetReason | undefined;
+}): Promise<{ plan: ClaudeModPlan; version: string | null }> {
+  let configured: unknown;
+  try {
+    configured = loadPreferences().claudeMod;
+  } catch {
+    configured = undefined;
+  }
+  if (claudeModSwitchedOff(options.inherited, configured)) return { plan: { kind: 'skip', reason: 'switch-off' }, version: null };
+  const version = isQueryOnlyLaunch(options.args) ? null : await claudeVersionForLaunch(options.claudePath);
+  if (version !== null && !reachesClaudeModFloor(version)) return { plan: { kind: 'skip', reason: 'below-floor', version }, version };
+  const plan = planClaudeMod({
+    switchedOff: false,
+    version,
+    patchState: wrapperBinaryIsPatched(options.claudePath, options.substitution) ? 'current' : 'not-patched',
+    shipped: readShippedClaudeMod(),
+  });
+  return { plan, version };
+}
