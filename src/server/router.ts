@@ -65,6 +65,7 @@ import {
   oauthServiceTier,
   type AnthropicRequest,
 } from '../sdk-adapter.js';
+import { claudeCodeCompactionKind, claudeCodeRequestClass } from '../claude-code-compact-prompt.js';
 import { withResponsesWebSocketDiagnosticContext } from '../oauth/responses-websocket.js';
 import { openCodeGoSessionHeaders } from '../data/opencode-go-models.js';
 import { listenTcpServer, tcpListenerUrlHost } from '../listener-ready.js';
@@ -447,6 +448,8 @@ async function handleAnthropicMessages(
       defaultEffort: anthropicEffortFromRequest(body as AnthropicRequest) ? undefined : model.defaultEffort,
       openAiOAuth,
       claudeSessionId,
+      compactionKind: claudeCodeCompactionKind(req.headers),
+      requestClass: claudeCodeRequestClass(req.headers),
       reasoningMetadata: {
         providerId: model.providerId,
         apiBaseUrl: model.apiBaseUrl,

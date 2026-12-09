@@ -65,6 +65,57 @@ export function removeAnthropicProxyBypass(env: NodeJS.ProcessEnv): void {
 }
 
 /**
+ * Claude Code sends its gateway hint headers — `x-claude-code-compaction` among them, which tells
+ * clodex's gateway to send a compaction request with tool calls disabled — to Anthropic's own
+ * address by default, but to a custom base URL only with this variable set to `1`. A child pointed
+ * at a clodex endpoint gateway gets it unless the variable is already set: the headers then go only
+ * to that local gateway, which sends none of them on to a provider. A proxy-mode child gets
+ * nothing: its base URL is Anthropic's own, so the headers are already on. A `0` in a Claude Code
+ * settings file still wins over this; compaction then falls back to recognising the prompt text.
+ */
+export const GATEWAY_HINT_HEADERS_ENV = 'CLAUDE_CODE_GATEWAY_HINT_HEADERS';
+
+/**
+ * Set beside `GATEWAY_HINT_HEADERS_ENV`, to the value clodex gave it, only when clodex set it. Like
+ * the network contract (`network-env.ts`), it lets a later clodex launch in the same process tree
+ * tell its own value from the user's: every launch first undoes a value clodex set
+ * (`releaseGatewayHintHeaders`), so a launch toward anything but a clodex gateway — proxy mode, a
+ * direct third-party base URL — does not pass the opt-in on, and a user's own value, `0` included,
+ * is never touched.
+ */
+export const GATEWAY_HINT_HEADERS_OWNER_ENV = 'CLAUDE_CODE_CLODEX_GATEWAY_HINT_HEADERS';
+
+/**
+ * Remove an inherited `GATEWAY_HINT_HEADERS_ENV` that a clodex launch set, compare-before-revert:
+ * a value changed since (by the user, or a settings layer) stays. Always drops the marker.
+ */
+export function releaseGatewayHintHeaders(env: NodeJS.ProcessEnv): void {
+  const owned = env[GATEWAY_HINT_HEADERS_OWNER_ENV];
+  delete env[GATEWAY_HINT_HEADERS_OWNER_ENV];
+  if (owned !== undefined && env[GATEWAY_HINT_HEADERS_ENV] === owned) delete env[GATEWAY_HINT_HEADERS_ENV];
+}
+
+/**
+ * For a child pointed at a clodex gateway: turn the hint headers on, and mark the value clodex's,
+ * unless the variable is set already. Call after `releaseGatewayHintHeaders`, so what is left is
+ * the user's own.
+ */
+export function claimGatewayHintHeaders(
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform = process.platform,
+): void {
+  if (env[GATEWAY_HINT_HEADERS_ENV] !== undefined) return;
+  // Windows environment names are case-insensitive, and when a spawn env holds two spellings Node
+  // keeps the one that sorts first, so an uppercase `1` here would beat a user's lowercase `0`.
+  if (platform === 'win32') {
+    const upper = GATEWAY_HINT_HEADERS_ENV.toUpperCase();
+    if (Object.keys(env).some(name => name.toUpperCase() === upper && env[name] !== undefined)) return;
+  }
+  env[GATEWAY_HINT_HEADERS_ENV] = '1';
+  env[GATEWAY_HINT_HEADERS_OWNER_ENV] = '1';
+}
+
+/**
  * Any non-empty key satisfies the local endpoint gateway (`isAuthorized`
  * accepts everything when no server password is set, i.e. local listen mode).
  */
@@ -109,9 +160,14 @@ export function computeWrapperEnv(
   baseEnv: NodeJS.ProcessEnv,
   state: ServerRuntimeState | null,
 ): NodeJS.ProcessEnv {
-  // No live server: launch claude completely untouched — a down server must
-  // never break launching claude.
-  if (!state) return { ...baseEnv };
+  // No live server: launch claude untouched — a down server must never break launching claude —
+  // except that an opt-in an outer clodex launch set for its own gateway is withdrawn, because
+  // this child may be pointed anywhere.
+  if (!state) {
+    const untouched = { ...baseEnv };
+    releaseGatewayHintHeaders(untouched);
+    return untouched;
+  }
 
   const baseline = networkEnvBaseline(baseEnv);
   const env: NodeJS.ProcessEnv = { ...baseline };
@@ -124,6 +180,7 @@ export function computeWrapperEnv(
     for (const name of PROXY_ENV_VARS) env[name] = proxyUrl;
     if (state.caPath) env['NODE_EXTRA_CA_CERTS'] = state.caPath;
     removeAnthropicProxyBypass(env);
+    releaseGatewayHintHeaders(env);
     recordNetworkEnvMutation(baseline, env);
     return env;
   }
@@ -132,6 +189,8 @@ export function computeWrapperEnv(
   for (const name of PROXY_ENV_VARS) delete env[name];
   env['ANTHROPIC_BASE_URL'] = `http://127.0.0.1:${state.port}/anthropic`;
   env['ANTHROPIC_API_KEY'] = LOCAL_GATEWAY_API_KEY;
+  releaseGatewayHintHeaders(env);
+  claimGatewayHintHeaders(env);
   recordNetworkEnvMutation(baseline, env);
   return env;
 }

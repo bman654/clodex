@@ -50,6 +50,7 @@ import {
   sdkTranslationErrorSignature,
   silenceSdkWarnings,
 } from './sdk-adapter.js';
+import { claudeCodeCompactionKind, claudeCodeRequestClass } from './claude-code-compact-prompt.js';
 import {
   anthropicErrorType,
   formatUpstreamError,
@@ -670,6 +671,8 @@ export async function startProxyCatalog(
           const params = sdkTranslateRequest(anthropicBody, route.npm!, {
             openAiOAuth,
             claudeSessionId,
+            compactionKind: claudeCodeCompactionKind(req.headers),
+            requestClass: claudeCodeRequestClass(req.headers),
             maxTools: maxToolsForNpm(route.npm),
             log: plog,
             reasoningMetadata: {

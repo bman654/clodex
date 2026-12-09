@@ -758,6 +758,9 @@ describe('translateRequest', () => {
     expect(partialMarker.tools && Object.keys(partialMarker.tools)).toEqual(['Read', 'StructuredOutput']);
     expect(partialMarker.toolChoice).toBe('required');
 
+    // Claude Code 2.1.286+ sends `diagnostics` on every first-party request,
+    // compaction included. With it, the two marker lines alone are what a quoting
+    // prompt carries; the envelope's whole closing line is what decides.
     const ordinary = translateRequest({
       ...compactBody,
       diagnostics: { previous_message_id: null },
@@ -766,6 +769,20 @@ describe('translateRequest', () => {
     expect(ordinary.toolChoice).toBe('required');
     expect(compact.providerOptions?.openai?.promptCacheKey)
       .toBe(ordinary.providerOptions?.openai?.promptCacheKey);
+
+    const closingLine = 'REMINDER: Do NOT call any tools. Respond with plain text only — an <analysis> '
+      + 'block followed by a <summary> block. Tool calls will be rejected and you will fail the task.';
+    const firstPartyCompact = translateRequest({
+      ...compactBody,
+      diagnostics: { previous_message_id: 'msg_3' },
+      messages: [{
+        role: 'user',
+        content: compactInstruction.replace(/\nREMINDER:.*$/, `\n\n${closingLine}`),
+      }],
+    }, '@ai-sdk/openai', { openAiOAuth: true });
+    expect(firstPartyCompact.tools && Object.keys(firstPartyCompact.tools))
+      .toEqual(['Read', 'StructuredOutput']);
+    expect(firstPartyCompact.toolChoice).toBe('none');
   });
 
   // Head and tail verbatim from the Claude Code 2.1.259 bundle (the summary
@@ -874,6 +891,35 @@ describe('translateRequest', () => {
     }
   });
 
+  it('warns for a reworded compact prompt in proxy shape: diagnostics and a trailing system message', () => {
+    // Claude Code 2.1.286+ sends `diagnostics` on every proxy-mode request, compaction included,
+    // and often a `system` message after the last turn; neither may silence the warning.
+    const notices: string[] = [];
+    const traces: string[] = [];
+    const releaseNotices = installParentNoticeSink(line => notices.push(line));
+    resetCompactPromptDriftWarningsForTests();
+    try {
+      const result = translateRequest({
+        model: 'gpt-5.6-sol',
+        diagnostics: { previous_message_id: 'msg_3' },
+        messages: [
+          { role: 'user', content: driftedCompactPrompt() },
+          { role: 'system', content: 'Available agent types for the Agent tool: general-purpose.' },
+        ],
+        tools: shellSessionTools,
+        tool_choice: { type: 'auto' },
+      }, '@ai-sdk/openai', { openAiOAuth: true, log: m => traces.push(m) });
+
+      expect(result.toolChoice).toBe('auto');
+      expect(notices).toHaveLength(1);
+      expect(notices[0]).toContain('Tools were left enabled');
+      expect(traces).toEqual(['possible Claude Code compact prompt drift: unknown-version']);
+    } finally {
+      resetCompactPromptDriftWarningsForTests();
+      releaseNotices();
+    }
+  });
+
   it('caps compact-prompt drift notices while continuing to trace later sightings', () => {
     const notices: string[] = [];
     const traces: string[] = [];
@@ -930,7 +976,7 @@ describe('translateRequest', () => {
     }
   });
 
-  it('does not warn on probes, quotes, tool results, split blocks, history, or prefills', () => {
+  it('does not warn on quotes, tool results, split blocks, history, or prefills', () => {
     const notices: string[] = [];
     const traces: string[] = [];
     const releaseNotices = installParentNoticeSink(line => notices.push(line));
@@ -942,11 +988,6 @@ describe('translateRequest', () => {
     };
     try {
       const requests = [
-        {
-          ...base,
-          diagnostics: { previous_message_id: null },
-          messages: [{ role: 'user' as const, content: driftedCompactPrompt() }],
-        },
         {
           ...base,
           messages: [{
