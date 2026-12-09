@@ -78,6 +78,8 @@ export interface ModelCatalog {
   list: () => ServerModelInfo[];
   /** Why a saved alias this catalog will not serve is refused, if it is one. */
   refusal?: (id: string) => string | undefined;
+  /** Every id `get` answers, and every id `refusal` refuses: what clodex's Claude Code mod reads. */
+  servedIds?: () => { byId: ReadonlyMap<string, ServerModelInfo>; refusals: ReadonlyMap<string, string> };
   /**
    * The catalog the OpenAI-format endpoint resolves ids against: the same models minus
    * Sign in with ChatGPT ones, which that endpoint never serves. Present only when the
@@ -228,6 +230,7 @@ export function createGatewayModelCatalog(
     get: (id: string) => byId.get(id),
     list: () => [...models],
     refusal: (id: string) => refusals.get(id),
+    servedIds: () => ({ byId, refusals }),
     ...(openAiModels.length === models.length
       ? {}
       : { openAi: createGatewayModelCatalog(openAiModels, opts, openAiModelAliases ?? modelAliases) }),

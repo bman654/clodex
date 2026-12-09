@@ -85,6 +85,7 @@ export function loadPreferences(): UserPreferences {
     localPatchesEnabled: config.localPatchesEnabled,
     recentLaunchFolders: config.recentLaunchFolders,
     contextGuard: config.contextGuard,
+    baseWindow: config.baseWindow,
     server: config.server,
   };
 }

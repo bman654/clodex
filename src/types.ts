@@ -112,6 +112,11 @@ export interface UserPreferences {
    * hand-edited value is parsed, and anything else means `off`.
    */
   contextGuard?: unknown;
+  /**
+   * The context window a session gets when its main model is not a clodex model, and so the window
+   * clodex subagents compact at. Defaults to the largest window the gateway serves.
+   */
+  baseWindow?: number;
   server?: {
     savedPassword?: string;
     /** Provider ids exposed by `clodex server`. */

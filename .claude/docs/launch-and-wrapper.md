@@ -36,28 +36,29 @@ will also load as part of clodex's mod, so it imports nothing; the request-aware
   a removed alias, `claude-review` included, is refused rather than answered by a different model.
   `clodex server --endpoint` has no fallback and refuses every unknown id. The asymmetry between
   the MITM and the private endpoint is deliberate and pinned by tests.
-- **The tag backstop.** An agent request (`x-claude-code-agent-id`) whose own directive opens
-  with a `[model: …]` tag, well-formed or not, was routed by nothing, so it would run on whatever
-  model it names. "Opens with" means the first column of the first non-blank line, with only a
-  byte-order mark and blank lines (empty, or only spaces, tabs and `\r`) before it; a model that
-  opens a prompt with a newline still means its tag. An indented line (a Markdown code sample) is
-  prompt text, after blank lines or not. The same rule reads near misses and later messages. The
-  directive is a fork's Agent-call `prompt` (found by structure: a
-  `tool_result` paired with an `Agent` `tool_use` in the nearest earlier assistant message,
-  directly followed by a `<fork-boilerplate>` text block), otherwise the first non-reminder text
-  of `messages[0]`. It never reads quoted text or unwraps a workflow frame, so a tagged workflow
-  agent with no mod is outside its reach. Later messages to an existing agent (SendMessage, a
-  resume, the user typing to it) are read too: every text block of the latest user message, tool
-  results never. A block that is exactly one of Claude Code's delivery frames (`DELIVERY_FRAMES`:
-  the coordinator's `ous()` and the user's `trr()`, full opening and ending, bare or inside a
-  `<system-reminder>` / `<system-reminder id="…">` wrapper) gives the message it carries; any other
-  reminder is skipped; plain text is read as it is. A later message is refused only when its tag
-  names a model other than the request's wire model, compared by the gateway's own lookup
-  (`RouteIdentity`: same route and same route options, so a Daybreak alias differs from its plain
-  target). On the private endpoint that is the route each id is actually served on, the launch-model
-  fallback included, so a native `haiku` agent on a one-model Qwen launch runs on, and may be told
-  `[model: qwen]`. Not covered: a queued message Claude Code folds into a tool result's content, the
-  peer frame a subagent's SendMessage uses, and any frame Claude Code adds later.
+- **The tag backstop.** An agent request (`x-claude-code-agent-id`) whose own directive opens with a
+  `[model: …]` tag, well-formed or not, was routed by nothing, so it would run on whatever model it
+  names. "Opens with" means the first column of the first non-blank line, with only a byte-order
+  mark and blank lines (empty, or only spaces, tabs and `\r`) before it; a model that opens a prompt
+  with a newline still means its tag. An indented line (a Markdown code sample) is prompt text,
+  after blank lines or not. The same rule reads near misses and later messages. The directive is a
+  fork's Agent-call `prompt` (found by structure: a `tool_result` paired with an `Agent` `tool_use`
+  in the nearest earlier assistant message, directly followed by a `<fork-boilerplate>` text block),
+  otherwise the first non-reminder text of `messages[0]`. It never reads quoted text or unwraps a
+  workflow frame, so a tagged workflow agent with no mod is outside its reach. Later messages to an
+  existing agent (SendMessage, a resume, the user typing to it) are read too: every text block of
+  the latest user message, tool results never. A block that is exactly one of Claude Code's delivery
+  frames or wrappers (`deliveredMessage` in `tag.ts`, which the mod also applies to a resumed
+  agent's message: the coordinator's `ous()`, the user's `trr()`, the peer frame `jMn()` another
+  agent's SendMessage arrives in and the `<agent-message from="…">` wrapper inside it, each matched
+  by its full opening and ending, bare or inside a `<system-reminder>` / `<system-reminder id="…">`
+  wrapper) gives the message it carries; any other reminder is skipped; plain text is read as it is.
+  A later message is refused only when its tag names a model other than the request's wire model,
+  compared by the gateway's own lookup (`RouteIdentity`: same route and same route options, so a
+  Daybreak alias differs from its plain target). On the private endpoint that is the route each id
+  is actually served on, the launch-model fallback included, so a native `haiku` agent on a
+  one-model Qwen launch runs on, and may be told `[model: qwen]`. Not covered: a queued message
+  Claude Code folds into a tool result's content, and any frame Claude Code adds later.
   `tests/tag-backstop-corpus.test.ts` scores it against hand-labelled captures from Claude Code
   2.1.324 and 2.1.340.
 - **Refusals never echo prompt text.** Claude Code classifies an API error by substring

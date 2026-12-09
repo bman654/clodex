@@ -1,5 +1,5 @@
 // Claude Code treats third-party routes as 200K unless the model id ends with [1m].
-import { stripContextDecorations } from '../claude-mod/hooks/tag.js';
+import { routeLookupKey } from '../claude-mod/hooks/tag.js';
 import { resolveContextWindow } from './context-window.js';
 
 export const ONE_M_CONTEXT_SUFFIX = '[1m]';
@@ -19,8 +19,7 @@ export function hasOneMContextSuffix(modelId: string): boolean {
  * `qwen3.8-max[2m]` arrives as `qwen3.8-max`; both sides are keyed by the same rule.
  */
 export function normalizeRouteLookupId(id: string): string {
-  const bare = stripContextDecorations(id);
-  return bare.startsWith('models/') ? bare.slice('models/'.length) : bare;
+  return routeLookupKey(id, 'route-id');
 }
 
 /** Model id to pass to Claude Code (--model / ANTHROPIC_MODEL) for accurate context UX. */

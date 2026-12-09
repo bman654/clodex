@@ -20,6 +20,8 @@ import {
   type RouteIdentity,
 } from './model-refusals.js';
 import { passesWithoutRoute } from '../claude-mod/hooks/tag.js';
+import type { BridgeRoutes } from './claude-mod-bridge.js';
+import { catalogBridgeRoutes, publishGatewayBridge } from './gateway-bridge.js';
 import type { AccessPrograms, CyberAccessProgram } from './daybreak.js';
 import {
   getProxyDebugLogPath,
@@ -237,6 +239,8 @@ function anthropicError(res: ServerResponse, status: number, message: string, re
 export interface ProxyHandle {
   port: number;
   token: string;
+  /** What this gateway serves and refuses, as clodex's Claude Code mod reads it. */
+  bridgeRoutes?: BridgeRoutes;
   close: () => void;
 }
 
@@ -336,6 +340,13 @@ export async function startProxyCatalog(
   debugLogPath?: string,
   webSocketDiagnosticsLogPath?: string,
   modelAliases?: ProxyModelAlias[],
+  options: {
+    /**
+     * Whether this gateway publishes its own endpoint bridge file. The proxy-mode MITM, which
+     * fronts it, publishes one for its own port instead.
+     */
+    publishBridge?: boolean;
+  } = {},
 ): Promise<ProxyHandle> {
   const proxyToken = randomUUID();
   silenceSdkWarnings();
@@ -388,6 +399,11 @@ export async function startProxyCatalog(
     const route = servingRoute(id);
     return route && routeIdentityKey(route.aliasId, route.accessPrograms);
   };
+  const bridgeRoutes = catalogBridgeRoutes(
+    byAlias,
+    new Set(routes.map(route => normalizeRouteLookupId(route.aliasId))),
+    new Map([...configuredAliasNames].map(name => [name, unavailableAliasReasons.get(name)] as const)),
+  );
 
   const plog = makeProxyLog(debug, debugLogPath);
   const contextGuardMode = loadContextGuardMode(message => plog(message));
@@ -1006,10 +1022,15 @@ export async function startProxyCatalog(
   plog(() =>
     `started on port ${address.port}, catalog=${routes.length} model(s), default=${defaultRoute.aliasId}`,
   );
+  const bridge = options.publishBridge === false
+    ? null
+    : publishGatewayBridge('endpoint', address.port, 'route-id', bridgeRoutes);
   return {
     port: address.port,
     token: proxyToken,
+    bridgeRoutes,
     close: () => {
+      bridge?.remove();
       process.off('unhandledRejection', onRejection);
       process.off('uncaughtException', onException);
       server.close();

@@ -104,6 +104,8 @@ import {
 } from './model-aliases.js';
 import { buildDesiredPatchConfig, type DesiredPatchConfig } from './claude-identities.js';
 import { publishFileByRename } from './publish-file.js';
+import { classifyBunJavaScript } from './bun-aot.js';
+import { readBunJavaScriptModules } from './bun-module-table.js';
 import {
   applyClodexPatches,
   formatPatchSiteLine,
@@ -1289,6 +1291,15 @@ export async function runPatchCommand(opts: {
 }
 
 // ── Launch-time check ───────────────────────────────────────────────────────
+
+/** Whether a binary is an AOT-compiled Claude Code build, which has nothing to patch. */
+export function isAotCompiledClaudeBinary(path: string): boolean {
+  try {
+    return classifyBunJavaScript(readBunJavaScriptModules(path), 0).aotCompiled;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Cheap patch-state probe for `clodex claude`:
