@@ -62,7 +62,8 @@ branches are asymmetric:
   `ANTHROPIC_BASE_URL`, sets `NODE_EXTRA_CA_CERTS` when the record carries a CA path, and removes
   the Anthropic proxy bypass.
 - **endpoint-mode server** — deletes the proxy variables and sets `ANTHROPIC_BASE_URL` to
-  `http://127.0.0.1:<port>/anthropic` plus the local gateway API key.
+  `http://127.0.0.1:<port>/anthropic` plus the local gateway API key, and
+  `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1` unless the user set it (below).
 - **no live server** — an untouched env: **a down server must never break launching claude.**
 
 Env computation is the pure `computeWrapperEnv`.
@@ -251,6 +252,24 @@ suite records the NTFS facts listed above and prints the SHA-256 time for a 200 
   `ANTHROPIC_BASE_URL`/`ANTHROPIC_API_KEY`/`ANTHROPIC_MODEL` **for the child only**. Claude Code may
   persist the model to `~/.claude/settings.json` itself; that is outside clodex's control (reset
   with `claude --model sonnet`).
+- **`CLAUDE_CODE_GATEWAY_HINT_HEADERS=1` goes to every child pointed at a clodex endpoint gateway**
+  — `buildChildEnv` with a gateway port, and the wrapper's endpoint-mode branch — and nowhere else
+  (`GATEWAY_HINT_HEADERS_ENV`, `src/wrapper-env.ts`). It makes Claude Code send its gateway hint
+  headers to a custom base URL; clodex needs one of them, `x-claude-code-compaction`, to send
+  compaction requests with tool calls disabled (`translation.md`). The headers stay on this machine:
+  neither gateway forwards inbound headers to a provider. A direct third-party base URL
+  (`buildChildEnv` without a port) does not get it, because that provider would receive the headers.
+  Proxy mode does not either: Claude Code sends them to Anthropic's own base URL by default.
+  **clodex owns only a value it set.** A user's own value, `0` included, is never touched, even
+  toward a clodex gateway. When clodex sets it, it also sets `CLAUDE_CODE_CLODEX_GATEWAY_HINT_HEADERS`
+  to the same value (`GATEWAY_HINT_HEADERS_OWNER_ENV`), and every launch path — `buildChildEnv`,
+  `buildHttpProxyChildEnv` and both wrapper branches with a live server — first undoes an inherited
+  value that still matches its marker (`releaseGatewayHintHeaders`, compare-before-revert like the
+  network contract). So an endpoint launch's Claude Code that runs clodex again toward proxy mode or
+  a third-party URL does not pass the opt-in on. A plain `claude` started from inside an endpoint
+  session (the Bash tool, say) still inherits it, along with `ANTHROPIC_BASE_URL`; no clodex code
+  runs there. A `0` in a Claude Code settings file beats the process env (measured on 2.1.286 and
+  2.1.340), and compaction then falls back to the prompt-text rule.
 - `CLODEX_UPSTREAM_IDLE_TIMEOUT_MS` and `CLODEX_UPSTREAM_TOTAL_TIMEOUT_MS` are resolved by the
   process serving provider requests. `clodex claude` owns that server in-process. With a standalone
   `clodex server`, restart that server with the variables set; putting them only on a

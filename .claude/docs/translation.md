@@ -158,12 +158,72 @@ hand-rolled per-provider translation. Preserved hard-won behavior:
   automatic compaction with no API
   call, until a successful compaction or a fresh query invocation resets it — which never happens
   inside one headless or subagent run, so the context grows until "Prompt is too long".
-  `isClaudeCodeCompactRequest` keys on the envelope text and nothing else. Two rules it must keep:
+  **Claude Code's own marks come first.** Since 2.1.273 it sends `x-claude-code-compaction: auto |
+  manual | reactive` on every compaction request, main loop and subagent; `translateRequest` takes
+  a request carrying one of those values (`claudeCodeCompactionKind`, `compactionKind`) as a
+  compaction whatever its text says. It is a gateway hint header: on by default when the base URL
+  is Anthropic's own, and sent to a custom base URL only with `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1`,
+  which clodex sets — unless the user already set it — for every child it points at its own
+  endpoint gateway (`buildChildEnv` with a gateway port, and `computeWrapperEnv` for an
+  endpoint-mode server; see `launch-and-wrapper.md`). Measured on 2.1.286 and 2.1.340 against
+  stubs: proxy-shaped requests carry it by default; a `0` in a user or project settings file turns
+  it off and beats the process env. Two more headers back it up:
+  - **`x-cc-compaction-request`** carries the same value; the bundle sets both in one function
+    (2.1.337's `A1o`), this one whenever the base URL is first-party, hint headers on or off. So it
+    still marks a proxy-mode compaction under a user's `0`; it never reaches a custom base URL. It
+    counts as the compaction header (the hint header wins if both are present and differ).
+  - **`x-claude-code-request-class`** (`claudeCodeRequestClass`, `requestClass`: `main`,
+    `subagent`, `auxiliary`, `compaction`, `workflow`) rides on every request while hint headers
+    are on: in captures from 2.1.208 to 2.1.340, all 7,862 requests of the 950 sessions with hint
+    headers on carried it, and all 474 compaction requests carried `compaction` beside the
+    compaction header. `compaction` marks a compaction too; any other class means hint headers are
+    on and Claude Code left the compaction header off, so the request is **not** a compaction and
+    the text rule is not consulted — a pasted prompt after a request for a tool keeps its tools.
+  `forwardToAdapter` passes exactly these three headers, each value checked, across proxy mode's
+  otherwise allow-listed hop to the gateway. With none of them — such a `0` outside proxy mode,
+  Claude Code before 2.1.273, a hand-configured endpoint launch, other clients — the text rule
+  below decides alone.
+  `isClaudeCodeCompactRequest` is that text rule and keys on the envelope text and nothing else.
+  Two rules it must keep:
   **do not re-narrow it to a particular tool** (`StructuredOutput` was the old precondition and
   missed every session without a schema — 15 of 173 real translated compact requests in the local
   ledgers), and **keep the header match anchored to the start of a text block**, because clodex's
   own sources, agent reports and pasted prompts quote the envelope and an unanchored match strips
   their tools. Tool *definitions* stay in the request so the cached prompt prefix still matches.
+  It accepts two shapes. The original: no `diagnostics` key, and the final message is the user turn
+  whose text block opens with the START marker and contains the END marker. Claude Code 2.1.286+
+  sends `diagnostics` on every request to a first-party base URL — every proxy-mode request,
+  compaction included — and often appends a `system` message after the compaction turn, so the
+  second shape ignores `diagnostics` and skips trailing `system` messages. In exchange the envelope
+  must be the final turn's **last content block** — save for one exception below — and must end
+  with its **whole closing line** followed only by paragraphs Claude Code itself appends there
+  (`endsWithCompactPromptClosing` in `src/claude-code-compact-prompt.ts`): the note that tool
+  results were left out, the retry paragraph, the three summary-part instructions, and two marker
+  lines, verbatim from the 2.1.314–2.1.337 bundles, plus 2.1.340's longer third part (its binary's
+  strings add "All else that the summary is asked to hold stays as asked, in full." to that part's
+  scope; it has no bundle, so the string's boundaries are read from the 2.1.337 template). The
+  exception: 2.1.337's full and partial compaction (`kyo`) append the conversation's carried marker
+  lines after the prompt message as a reminder of their own — `<system-reminder>\n` + one or both
+  marker lines, each once + `\n</system-reminder>`, optionally one trailing newline — so text
+  blocks of exactly that shape may follow the envelope (`isCarriedMarkerReminder`). Captured on
+  2.1.337 and 2.1.340 against a stub (`reminder-*` fixtures), it never did: the cache-sharing fork
+  sent the bare marker as a trailing `system` message, and the fallback folded the wrapped form
+  into the turn's tool result or put it first as a block of its own. Where it lands is decided by
+  rendering flags clodex cannot see, so the trailing form stays accepted. A pasted prompt followed
+  by a question — same block, same line, or next block — keeps its tools. Blocks *before* the envelope are not checked: real captures put tool
+  results, reminders, slash-command output and the user's just-submitted prompt there. The closing
+  line's reply-shape phrase is a parameter (two values by 2.1.335), so it is matched as one line
+  without a full stop. If Claude Code appends a new paragraph, the second shape stops matching and
+  those requests keep their tools, as on `main` before this rule; the release probe does not check
+  these paragraphs.
+  **The drift warning** (`reportClaudeCodeCompactPromptDrift`) never changes tool choice, and
+  fires, once per `cc_version`, in three cases. Best: the headers mark a compaction the text rule
+  missed — tools are disabled anyway, but a setup without the headers would fail. It is silent when
+  the request class says hint headers are on and nothing marks a compaction. Without any header:
+  a final-turn text block opens with START and holds the whole closing line, so only what follows
+  it is unknown (a person pasting the whole prompt and adding a question trips this too). And
+  the older recognizer below. None of them bails on `diagnostics` any more, which used to keep the
+  warning silent for every proxy-mode request.
   If the strict header changes, a deliberately bounded warning-only recognizer can report one
   subset of drift without changing tool choice: after an optional known severity label, the new
   header must still start with `respond`, `return`, `answer`, `output`, `write`, or `provide`, then

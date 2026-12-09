@@ -1,0 +1,911 @@
+{
+  "compaction": [
+    {
+      "version": "2.1.208",
+      "capture": "d208-none-sl-B5main/req-005.json",
+      "compactionHeader": null,
+      "body": {
+        "model": "clodex:chatgpt:gpt-6-luna",
+        "messages": [
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "toolu_2_53",
+                "name": "Bash",
+                "input": {}
+              },
+              {
+                "type": "tool_use",
+                "id": "toolu_2_54",
+                "name": "Bash",
+                "input": {}
+              },
+              {
+                "type": "tool_use",
+                "id": "toolu_2_55",
+                "name": "Bash",
+                "input": {}
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_2_50",
+                "content": "line 011500 charlie india bravo delta golf echo echo bravo f..."
+              },
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_2_48",
+                "content": "line 011040 foxtrot juliet charlie foxtrot charlie echo juli..."
+              },
+              {
+                "type": "text",
+                "text": "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n- Do NOT use Read, Bash, Grep, Glob, Edit, Write, or ANY other tool.\n- You already have all the context you need in the conversation above.\n- Tool calls will be REJECTED and will waste your only turn — you will fail the task.\n- Your entire response must be plain text: an <analysis> block followed by a <summary> block.\n\n[... summary instructions elided by the fixture projection ...]\n\nREMINDER: Do NOT call any tools. Respond with plain text only — an <analysis> block followed by a <summary> block. Tool calls will be rejected and you will fail the task."
+              }
+            ]
+          },
+          {
+            "role": "system",
+            "content": "The task tools haven't been used recently. If you're working..."
+          }
+        ]
+      }
+    },
+    {
+      "version": "2.1.208",
+      "capture": "d3-208-B2-plan/req-018.json",
+      "compactionHeader": null,
+      "body": {
+        "model": "clodex:chatgpt:gpt-6-luna",
+        "messages": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_14_2",
+                "content": "line 008740 delta golf juliet india charlie echo hotel delta..."
+              },
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_14_1",
+                "content": "line 008510 alpha juliet delta echo india delta juliet golf ..."
+              },
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_14_0",
+                "content": "line 008280 golf charlie juliet golf bravo hotel echo charli..."
+              }
+            ]
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "toolu_15_0",
+                "name": "Bash",
+                "input": {}
+              },
+              {
+                "type": "tool_use",
+                "id": "toolu_15_1",
+                "name": "Bash",
+                "input": {}
+              },
+              {
+                "type": "tool_use",
+                "id": "toolu_15_2",
+                "name": "Bash",
+                "input": {}
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_15_1",
+                "content": "line 009200 juliet foxtrot bravo echo alpha hotel bravo indi..."
+              },
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_15_0",
+                "content": "line 008970 charlie alpha hotel golf alpha echo golf delta f..."
+              },
+              {
+                "type": "text",
+                "text": "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n- Do NOT use Read, Bash, Grep, Glob, Edit, Write, or ANY other tool.\n- You already have all the context you need in the conversation above.\n- Tool calls will be REJECTED and will waste your only turn — you will fail the task.\n- Your entire response must be plain text: an <analysis> block followed by a <summary> block.\n\n[... summary instructions elided by the fixture projection ...]\n\nREMINDER: Do NOT call any tools. Respond with plain text only — an <analysis> block followed by a <summary> block. Tool calls will be rejected and you will fail the task."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "version": "2.1.286",
+      "capture": "hh-main-on-2.1.286/req-003.json",
+      "compactionHeader": "auto",
+      "body": {
+        "model": "clodex:chatgpt:gpt-6.2-sol",
+        "messages": [
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "toolu_2",
+                "name": "Bash",
+                "input": {}
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_2",
+                "content": "(Bash completed with no output)"
+              },
+              {
+                "type": "text",
+                "text": "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n- Do NOT use Read, Bash, Grep, Glob, Edit, Write, or ANY other tool.\n- You already have all the context you need in the conversation above.\n- Tool calls will be REJECTED and will waste your only turn — you will fail the task.\n- Your entire response must be plain text: an <analysis> block followed by a <summary> block.\n\n[... summary instructions elided by the fixture projection ...]\n\nREMINDER: Do NOT call any tools. Respond with plain text only — an <analysis> block followed by a <summary> block. Tool calls will be rejected and you will fail the task."
+              }
+            ]
+          },
+          {
+            "role": "system",
+            "content": "<total_tokens>14699995 tokens left</total_tokens>"
+          }
+        ]
+      }
+    },
+    {
+      "version": "2.1.286",
+      "capture": "M-set1env0-2.1.286/req-004.json",
+      "compactionHeader": "auto",
+      "body": {
+        "model": "clodex:chatgpt:gpt-6-luna",
+        "messages": [
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "toolu_3",
+                "name": "Bash",
+                "input": {}
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_3",
+                "content": "(Bash completed with no output)"
+              },
+              {
+                "type": "text",
+                "text": "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n- Do NOT use Read, Bash, Grep, Glob, Edit, Write, or ANY other tool.\n- You already have all the context you need in the conversation above.\n- Tool calls will be REJECTED and will waste your only turn — you will fail the task.\n- Your entire response must be plain text: an <analysis> block followed by a <summary> block.\n\n[... summary instructions elided by the fixture projection ...]\n\nREMINDER: Do NOT call any tools. Respond with plain text only — an <analysis> block followed by a <summary> block. Tool calls will be rejected and you will fail the task."
+              }
+            ]
+          },
+          {
+            "role": "system",
+            "content": "<total_tokens>14699995 tokens left</total_tokens>"
+          }
+        ],
+        "diagnostics": {
+          "previous_message_id": "msg_3"
+        }
+      }
+    },
+    {
+      "version": "2.1.286",
+      "capture": "T-none-286/req-005.json",
+      "compactionHeader": "manual",
+      "body": {
+        "model": "claude-opus-5-5",
+        "messages": [
+          {
+            "role": "system",
+            "content": "# Environment\nYou have been invoked in the following environ..."
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "MAIN_DONE"
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n- Do NOT use Read, Bash, Grep, Glob, Edit, Write, or ANY other tool.\n- You already have all the context you need in the conversation above.\n- Tool calls will be REJECTED and will waste your only turn — you will fail the task.\n- Your entire response must be plain text: an <analysis> block followed by a <summary> block.\n\n[... summary instructions elided by the fixture projection ...]\n\nREMINDER: Do NOT call any tools. Respond with plain text only — an <analysis> block followed by a <summary> block. Tool calls will be rejected and you will fail the task."
+          }
+        ],
+        "diagnostics": {
+          "previous_message_id": "msg_4"
+        }
+      }
+    },
+    {
+      "version": "2.1.337",
+      "capture": "b337-none-sl-B6main/req-017.json",
+      "compactionHeader": "reactive",
+      "body": {
+        "model": "clodex:chatgpt:gpt-6-luna",
+        "messages": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_13_1",
+                "content": "line 008510 alpha juliet delta echo india delta juliet golf ..."
+              },
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_13_2",
+                "content": "line 008740 delta golf juliet india charlie echo hotel delta..."
+              },
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_13_0",
+                "content": "line 008280 golf charlie juliet golf bravo hotel echo charli..."
+              }
+            ]
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "toolu_14_0",
+                "name": "Bash",
+                "input": {}
+              },
+              {
+                "type": "tool_use",
+                "id": "toolu_14_1",
+                "name": "Bash",
+                "input": {}
+              },
+              {
+                "type": "tool_use",
+                "id": "toolu_14_2",
+                "name": "Bash",
+                "input": {}
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_14_1",
+                "content": "line 009200 juliet foxtrot bravo echo alpha hotel bravo indi..."
+              },
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_14_2",
+                "content": "line 009430 echo delta echo juliet charlie bravo hotel foxtr..."
+              },
+              {
+                "type": "text",
+                "text": "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n- Do NOT use Read, Bash, Grep, Glob, Edit, Write, or ANY other tool.\n- You already have all the context you need in the conversation above.\n- Tool calls will be REJECTED and will waste your only turn — you will fail the task.\n- Your entire response must be plain text: an <analysis> block followed by a <summary> block.\n\n[... summary instructions elided by the fixture projection ...]\n\nREMINDER: Do NOT call any tools. Respond with plain text only — an <analysis> block followed by a <summary> block. Tool calls will be rejected and you will fail the task."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "version": "2.1.337",
+      "capture": "b337-none-sl-B6main/req-020.json",
+      "compactionHeader": "reactive",
+      "body": {
+        "model": "clodex:chatgpt:gpt-6-luna",
+        "messages": [
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "toolu_15_44",
+                "name": "Bash",
+                "input": {}
+              },
+              {
+                "type": "tool_use",
+                "id": "toolu_15_45",
+                "name": "Bash",
+                "input": {}
+              },
+              {
+                "type": "tool_use",
+                "id": "toolu_15_46",
+                "name": "Bash",
+                "input": {}
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_15_16",
+                "content": "line 013340 golf foxtrot india echo alpha golf echo delta in..."
+              },
+              {
+                "type": "text",
+                "text": "<system-reminder>\nAttribution for git commits and pull reque..."
+              },
+              {
+                "type": "text",
+                "text": "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n- Do NOT use Read, Bash, Grep, Glob, Edit, Write, or ANY other tool.\n- You already have all the context you need in the conversation above.\n- Tool calls will be REJECTED and will waste your only turn — you will fail the task.\n- Your entire response must be plain text: an <analysis> block followed by a <summary> block.\n\n[... summary instructions elided by the fixture projection ...]\n\nREMINDER: Do NOT call any tools. Respond with plain text only — an <analysis> block followed by a <summary> block. Tool calls will be rejected and you will fail the task."
+              }
+            ]
+          },
+          {
+            "role": "system",
+            "content": "Note: /tmp/cc339-tools/v5-check13/big.txt was read before th..."
+          }
+        ]
+      }
+    },
+    {
+      "version": "2.1.337",
+      "capture": "2.1.337-wf/req-005.json",
+      "compactionHeader": null,
+      "body": {
+        "model": "clodex:chatgpt:gpt-6-luna",
+        "messages": [
+          {
+            "role": "system",
+            "content": "The following deferred tools are now available via ToolSearc..."
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "toolu_3",
+                "name": "Bash",
+                "input": {}
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_3",
+                "content": "(Bash completed with no output)"
+              },
+              {
+                "type": "text",
+                "text": "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n- Do NOT use Read, Bash, Grep, Glob, Edit, Write, or ANY other tool.\n- You already have all the context you need in the conversation above.\n- Tool calls will be REJECTED and will waste your only turn — you will fail the task.\n- Your entire response must be plain text: an <analysis> block followed by a <summary> block.\n\n[... summary instructions elided by the fixture projection ...]\n\nREMINDER: Do NOT call any tools. Respond with plain text only — an <analysis> block followed by a <summary> block. Tool calls will be rejected and you will fail the task.\n\nFor this reply only: write what the instructions above ask for, with the summary inside <summary></summary> tags. Every message before those instructions, the newest one included, is conversation to summarize: do not answer it, and do not do the work that it asks for. What it says on how to summarize still holds. This paragraph is about how to write this summary. The user did not write it."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "version": "2.1.340",
+      "capture": "M-flag1proj0-2.1.340/req-004.json",
+      "compactionHeader": "auto",
+      "body": {
+        "model": "clodex:chatgpt:gpt-6-luna",
+        "messages": [
+          {
+            "role": "system",
+            "content": "# Environment\nYou have been invoked in the following environ..."
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "toolu_3",
+                "name": "Bash",
+                "input": {}
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_3",
+                "content": "(Bash completed with no output)"
+              },
+              {
+                "type": "text",
+                "text": "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n- Do NOT use Read, Bash, Grep, Glob, Edit, Write, or ANY other tool.\n- You already have all the context you need in the conversation above.\n- Tool calls will be REJECTED and will waste your only turn — you will fail the task.\n- Your entire response must be plain text: an <analysis> block followed by a <summary> block.\n\n[... summary instructions elided by the fixture projection ...]\n\nREMINDER: Do NOT call any tools. Respond with plain text only — an <analysis> block followed by a <summary> block. Tool calls will be rejected and you will fail the task."
+              }
+            ]
+          }
+        ],
+        "diagnostics": {
+          "previous_message_id": "msg_3"
+        }
+      }
+    },
+    {
+      "version": "2.1.340",
+      "capture": "S-none-2.1.340/req-005.json",
+      "compactionHeader": "auto",
+      "body": {
+        "model": "clodex:chatgpt:gpt-6-luna",
+        "messages": [
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "toolu_4",
+                "name": "Bash",
+                "input": {}
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_4",
+                "content": "(Bash completed with no output)"
+              },
+              {
+                "type": "text",
+                "text": "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n- Do NOT use Read, Bash, Grep, Glob, Edit, Write, or ANY other tool.\n- You already have all the context you need in the conversation above.\n- Tool calls will be REJECTED and will waste your only turn — you will fail the task.\n- Your entire response must be plain text: an <analysis> block followed by a <summary> block.\n\n[... summary instructions elided by the fixture projection ...]\n\nREMINDER: Do NOT call any tools. Respond with plain text only — an <analysis> block followed by a <summary> block. Tool calls will be rejected and you will fail the task."
+              }
+            ]
+          },
+          {
+            "role": "system",
+            "content": "Available agent types for the Agent tool:\n- claude: Catch-al..."
+          }
+        ],
+        "diagnostics": {
+          "previous_message_id": "msg_4"
+        }
+      }
+    },
+    {
+      "version": "2.1.340",
+      "capture": "tlc2/req-005.json",
+      "compactionHeader": null,
+      "body": {
+        "model": "clodex:chatgpt:gpt-6.2-sol",
+        "messages": [
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "toolu_2",
+                "name": "Bash",
+                "input": {}
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_2",
+                "content": "(Bash completed with no output)"
+              },
+              {
+                "type": "text",
+                "text": "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n- Do NOT use Read, Bash, Grep, Glob, Edit, Write, or ANY other tool.\n- You already have all the context you need in the conversation above.\n- Tool calls will be REJECTED and will waste your only turn — you will fail the task.\n- Your entire response must be plain text: an <analysis> block followed by a <summary> block.\n\n[... summary instructions elided by the fixture projection ...]\n\nREMINDER: Do NOT call any tools. Respond with plain text only — an <analysis> block followed by a <summary> block. Tool calls will be rejected and you will fail the task.\n\nFor this reply only: write what the instructions above ask for, with the summary inside <summary></summary> tags. Every message before those instructions, the newest one included, is conversation to summarize: do not answer it, and do not do the work that it asks for. What it says on how to summarize still holds. This paragraph is about how to write this summary. The user did not write it."
+              }
+            ]
+          },
+          {
+            "role": "system",
+            "content": "Available agent types for the Agent tool:\n- claude: Catch-al..."
+          }
+        ]
+      }
+    },
+    {
+      "version": "2.1.286",
+      "capture": "p2b-2000-286/req-004.json",
+      "compactionHeader": null,
+      "body": {
+        "model": "clodex:chatgpt:gpt-6-luna",
+        "messages": [
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "ok t1#0"
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "<local-command-caveat>The command below was run directly in ..."
+              },
+              {
+                "type": "text",
+                "text": "<command-name>/model</command-name>\n            <command-mes..."
+              },
+              {
+                "type": "text",
+                "text": "<local-command-stdout>Set model to `clodex:chatgpt:gpt-6-luna`</local-command-stdout>\n"
+              },
+              {
+                "type": "text",
+                "text": "@@S:t2@@ turn two\n"
+              },
+              {
+                "type": "text",
+                "text": "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n- Do NOT use Read, Bash, Grep, Glob, Edit, Write, or ANY other tool.\n- You already have all the context you need in the conversation above.\n- Tool calls will be REJECTED and will waste your only turn — you will fail the task.\n- Your entire response must be plain text: an <analysis> block followed by a <summary> block.\n\n[... summary instructions elided by the fixture projection ...]\n\nREMINDER: Do NOT call any tools. Respond with plain text only — an <analysis> block followed by a <summary> block. Tool calls will be rejected and you will fail the task."
+              }
+            ]
+          },
+          {
+            "role": "system",
+            "content": "You are powered by the model clodex:chatgpt:gpt-6-luna.\n\n<total_tokens>15000000 tokens left</total_tokens>"
+          }
+        ]
+      }
+    },
+    {
+      "version": "2.1.337",
+      "capture": "reminder-r6-337/req-002.json",
+      "compactionHeader": "auto",
+      "body": {
+        "model": "stubmodel",
+        "messages": [
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "toolu_1",
+                "name": "Bash",
+                "input": {}
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_1",
+                "content": "answered-by-mod"
+              },
+              {
+                "type": "text",
+                "text": "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n- Do NOT use Read, Bash, Grep, Glob, Edit, Write, or ANY other tool.\n- You already have all the context you need in the conversation above.\n- Tool calls will be REJECTED and will waste your only turn — you will fail the task.\n- Your entire response must be plain text: an <analysis> block followed by a <summary> block.\n\n[... summary instructions elided by the fixture projection ...]\n\nREMINDER: Do NOT call any tools. Respond with plain text only — an <analysis> block followed by a <summary> block. Tool calls will be rejected and you will fail the task."
+              }
+            ]
+          },
+          {
+            "role": "system",
+            "content": "<artifact-content-authored-by-others/>"
+          }
+        ]
+      }
+    },
+    {
+      "version": "2.1.337",
+      "capture": "reminder-r6-337/req-003.json",
+      "compactionHeader": "auto",
+      "body": {
+        "model": "stubmodel",
+        "messages": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "<system-reminder>\n# Environment\nYou have been invoked in the..."
+              },
+              {
+                "type": "text",
+                "text": "<system-reminder>\nYou are powered by the model stubmodel.\n</system-reminder>"
+              },
+              {
+                "type": "text",
+                "text": "<system-reminder>\nThe following deferred tools are now avail..."
+              },
+              {
+                "type": "text",
+                "text": "<system-reminder>\nAvailable agent types for the Agent tool:\n..."
+              },
+              {
+                "type": "text",
+                "text": "<system-reminder>\nThe following skills are available for use..."
+              },
+              {
+                "type": "text",
+                "text": "<system-reminder>\nToday's date is 2026-12-09.\n</system-reminder>"
+              },
+              {
+                "type": "text",
+                "text": "<system-reminder>\nAttribution for git commits and pull reque..."
+              },
+              {
+                "type": "text",
+                "text": "MAINPROMPT do the thing"
+              }
+            ]
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "toolu_1",
+                "name": "Bash",
+                "input": {}
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_1",
+                "content": "answered-by-mod\n\n<system-reminder>\n<artifact-content-authored-by-others/>\n</system-reminder>"
+              },
+              {
+                "type": "text",
+                "text": "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n- Do NOT use Read, Bash, Grep, Glob, Edit, Write, or ANY other tool.\n- You already have all the context you need in the conversation above.\n- Tool calls will be REJECTED and will waste your only turn — you will fail the task.\n- Your entire response must be plain text: an <analysis> block followed by a <summary> block.\n\n[... summary instructions elided by the fixture projection ...]\n\nREMINDER: Do NOT call any tools. Respond with plain text only — an <analysis> block followed by a <summary> block. Tool calls will be rejected and you will fail the task."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "version": "2.1.337",
+      "capture": "reminder-c1/2/req-002.json",
+      "compactionHeader": "auto",
+      "body": {
+        "model": "stubmodel",
+        "messages": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_1",
+                "content": "hi"
+              }
+            ]
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "MAIN_DONE"
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "<system-reminder>\n<artifact-content-authored-by-others/>\n</system-reminder>\n"
+              },
+              {
+                "type": "text",
+                "text": "SECONDPROMPT [stripped] continue\n"
+              },
+              {
+                "type": "text",
+                "text": "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n- Do NOT use Read, Bash, Grep, Glob, Edit, Write, or ANY other tool.\n- You already have all the context you need in the conversation above.\n- Tool calls will be REJECTED and will waste your only turn — you will fail the task.\n- Your entire response must be plain text: an <analysis> block followed by a <summary> block.\n\n[... summary instructions elided by the fixture projection ...]\n\nREMINDER: Do NOT call any tools. Respond with plain text only — an <analysis> block followed by a <summary> block. Tool calls will be rejected and you will fail the task."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "version": "2.1.340",
+      "capture": "reminder-r6-340/req-003.json",
+      "compactionHeader": "auto",
+      "body": {
+        "model": "stubmodel",
+        "messages": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "<system-reminder>\n# Environment\nYou have been invoked in the..."
+              },
+              {
+                "type": "text",
+                "text": "<system-reminder>\nYou are powered by the model stubmodel.\n</system-reminder>"
+              },
+              {
+                "type": "text",
+                "text": "<system-reminder>\nThe following deferred tools are now avail..."
+              },
+              {
+                "type": "text",
+                "text": "<system-reminder>\nAvailable agent types for the Agent tool:\n..."
+              },
+              {
+                "type": "text",
+                "text": "<system-reminder>\nThe following skills are available for use..."
+              },
+              {
+                "type": "text",
+                "text": "<system-reminder>\nToday's date is 2026-12-09.\n</system-reminder>"
+              },
+              {
+                "type": "text",
+                "text": "<system-reminder>\nAttribution for git commits and pull reque..."
+              },
+              {
+                "type": "text",
+                "text": "MAINPROMPT do the thing"
+              }
+            ]
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_use",
+                "id": "toolu_1",
+                "name": "Bash",
+                "input": {}
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "tool_result",
+                "tool_use_id": "toolu_1",
+                "content": "answered-by-mod\n\n<system-reminder>\n<artifact-content-authored-by-others/>\n</system-reminder>"
+              },
+              {
+                "type": "text",
+                "text": "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n- Do NOT use Read, Bash, Grep, Glob, Edit, Write, or ANY other tool.\n- You already have all the context you need in the conversation above.\n- Tool calls will be REJECTED and will waste your only turn — you will fail the task.\n- Your entire response must be plain text: an <analysis> block followed by a <summary> block.\n\n[... summary instructions elided by the fixture projection ...]\n\nREMINDER: Do NOT call any tools. Respond with plain text only — an <analysis> block followed by a <summary> block. Tool calls will be rejected and you will fail the task."
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "ordinary": [
+    {
+      "version": "2.1.340",
+      "capture": "compact-quote/req-001.json",
+      "why": "quotes the START and END markers, then asks for a Read",
+      "body": {
+        "model": "claude-opus-5-5",
+        "messages": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "<system-reminder>\nAttribution for git commits and pull reque..."
+              },
+              {
+                "type": "text",
+                "text": "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\nPlease review this quoted instruction and inspect the local fixture with Read.\n\nREMINDER: Do NOT call any tools. Respond with plain text only"
+              }
+            ]
+          },
+          {
+            "role": "system",
+            "content": [
+              {
+                "type": "text",
+                "text": "# Environment\nYou have been invoked in the following environ..."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "version": "2.1.340",
+      "capture": "compact-prefix/req-001.json",
+      "why": "quotes only the START marker, then asks for an agent",
+      "body": {
+        "model": "claude-opus-5-5",
+        "messages": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "<system-reminder>\nAttribution for git commits and pull reque..."
+              },
+              {
+                "type": "text",
+                "text": "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\nThat line is from a bug report. MAINPROMPT inspect it using an agent."
+              }
+            ]
+          },
+          {
+            "role": "system",
+            "content": [
+              {
+                "type": "text",
+                "text": "# Environment\nYou have been invoked in the following environ..."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "version": "2.1.340",
+      "capture": "ordinary-multiparts/req-001.json",
+      "why": "pastes a whole compaction prompt, then asks for a Read in the next block",
+      "body": {
+        "model": "claude-opus-5-5",
+        "messages": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "<system-reminder>\nAttribution for git commits and pull reque..."
+              },
+              {
+                "type": "text",
+                "text": "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n- Do NOT use Read, Bash, Grep, Glob, Edit, Write, or ANY other tool.\n- You already have all the context you need in the conversation above.\n- Tool calls will be REJECTED and will waste your only turn — you will fail the task.\n- Your entire response must be plain text: an <analysis> block followed by a <summary> block.\n\n[... summary instructions elided by the fixture projection ...]\n\nREMINDER: Do NOT call any tools. Respond with plain text only — an <analysis> block followed by a <summary> block. Tool calls will be rejected and you will fail the task."
+              },
+              {
+                "type": "text",
+                "text": "Review the pasted compaction prompt. Use Read to inspect the source file and report the difference."
+              }
+            ]
+          },
+          {
+            "role": "system",
+            "content": [
+              {
+                "type": "text",
+                "text": "# Environment\nYou have been invoked in the following environ..."
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

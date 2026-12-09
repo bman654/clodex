@@ -27,7 +27,14 @@ import { anthropicErrorType, sdkUpstreamErrorDetails, upstreamHttpStatus } from 
 import { upstreamRequestBudget } from './upstream-retry.js';
 import { trackUpstreamAttempts } from './upstream-attempts.js';
 import { emitParentNotice } from './parent-notice.js';
-import { CLAUDE_CODE_COMPACT_PROMPT_MARKERS } from './claude-code-compact-prompt.js';
+import {
+  CLAUDE_CODE_COMPACT_PROMPT_MARKERS,
+  type ClaudeCodeCompactionKind,
+  type ClaudeCodeRequestClass,
+  endsWithCompactPromptClosing,
+  hasCompactPromptClosingLine,
+  isCarriedMarkerReminder,
+} from './claude-code-compact-prompt.js';
 import { CLAUDE_CODE_BILLING_HEADER_PREFIX } from './oauth/claude-identity.js';
 import { OpenAiThinkingBlock, openAiReasoningItemId, restoreOpenAiThinking } from './openai-thinking.js';
 import { NonStreamContent, addGeneratedContent } from './non-stream-content.js';
@@ -99,6 +106,18 @@ export interface TranslateRequestOptions {
   maxTools?: number;
   /** Immediate trace-log sink; diagnostics must call it before terminal-warning suppression. */
   log?: (message: string) => void;
+  /**
+   * The compaction kind the request's compaction headers declare
+   * (`claudeCodeCompactionKind`). When set, the request is a compaction whatever its text says.
+   */
+  compactionKind?: ClaudeCodeCompactionKind;
+  /**
+   * The request class Claude Code's `x-claude-code-request-class` hint header declares
+   * (`claudeCodeRequestClass`). `compaction` marks a compaction like `compactionKind` does. Any
+   * other class means hint headers are on, so the missing compaction header is trusted and the
+   * text rule is not consulted.
+   */
+  requestClass?: ClaudeCodeRequestClass;
 }
 
 const CLAUDE_SESSION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -527,29 +546,81 @@ const {
  * never resets: the conversation grows until it dies on Claude Code's own
  * "Prompt is too long" guard.
  *
- * So key on the compact envelope only — the marker text is what identifies this
- * turn, never the tool list, which is why the earlier StructuredOutput
- * precondition was too narrow. If Claude Code changes the envelope, this
- * deliberately fails open rather than stripping tools from an ordinary request.
+ * So key on what identifies this turn, never the tool list, which is why the
+ * earlier StructuredOutput precondition was too narrow. Claude Code 2.1.273+
+ * marks the request itself with `x-claude-code-compaction` (see
+ * `claudeCodeCompactionKind`); `translateRequest` trusts that header first, and
+ * trusts its absence when the request carries Claude Code's other hint headers.
+ * This function is the fallback for requests with no hint headers at all —
+ * older releases, a hand-configured endpoint launch, hint headers turned off in
+ * settings, other clients — and keys on the compact envelope's text. If Claude Code changes the
+ * envelope, this deliberately fails open rather than stripping tools from an
+ * ordinary request.
  *
  * The envelope must OPEN a text block, not merely appear in one. Every builder
  * puts the header first and appends the reminder to the same string, so an
  * anchored match costs nothing; an unanchored one fires on any turn that merely
  * quotes the envelope — a pasted prompt, a subagent's report, a read of this
  * very file — and silently takes tools away from a turn that needed them.
+ *
+ * Two shapes are recognised. The original one: no `diagnostics` key, and the
+ * final message is the user turn holding the envelope. Claude Code 2.1.286+
+ * sends `diagnostics` on every request to a first-party base URL, compaction
+ * included, so in proxy mode that shape never occurs; it also often appends a
+ * `system` message after the compaction turn. The second shape covers both: it
+ * ignores `diagnostics` and looks past trailing `system` messages. In exchange
+ * the envelope must end with its whole closing line plus only what Claude Code
+ * appends after it, and may be followed in the turn only by the carried-marker
+ * reminder block Claude Code's compaction fallback adds
+ * (`isCarriedMarkerReminder`), so a pasted prompt followed by a question, in
+ * the same block or the next, keeps its tools. Blocks before it are not
+ * checked: they are the newest turn of the conversation being summarized —
+ * tool results, reminders, slash-command output, and the prompt whose
+ * submission triggered compaction.
  */
 function isClaudeCodeCompactRequest(body: AnthropicRequest): boolean {
-  if (body.diagnostics !== undefined) return false;
+  if (body.diagnostics === undefined) {
+    const finalMessage = body.messages.at(-1);
+    if (finalMessage?.role === 'user' && messageTexts(finalMessage).some(text =>
+      text.startsWith(COMPACT_TEXT_ONLY_START) && text.includes(COMPACT_TEXT_ONLY_END))) {
+      return true;
+    }
+  }
 
-  const finalMessage = body.messages.at(-1);
-  if (!finalMessage || finalMessage.role !== 'user') return false;
-  const texts = typeof finalMessage.content === 'string'
-    ? [finalMessage.content]
-    : finalMessage.content
+  const text = finalCompactPromptCandidate(body);
+  return text !== undefined && endsWithCompactPromptClosing(text);
+}
+
+/**
+ * The text of the block that would hold the compact envelope in the second
+ * shape: the final user turn, past trailing `system` messages, its last content
+ * block once carried-marker reminder blocks are set aside — if that block is
+ * text opening with the START marker. A turn with any other block after it has
+ * none.
+ */
+function finalCompactPromptCandidate(body: AnthropicRequest): string | undefined {
+  let last = body.messages.length - 1;
+  while (last >= 0 && body.messages[last].role === 'system') last--;
+  const finalTurn = body.messages[last];
+  if (finalTurn?.role !== 'user') return undefined;
+  const blocks = typeof finalTurn.content === 'string'
+    ? [{ type: 'text', text: finalTurn.content }]
+    : finalTurn.content;
+  let end = blocks.length - 1;
+  while (end > 0 && blocks[end].type === 'text' && isCarriedMarkerReminder(blocks[end].text ?? '')) {
+    end--;
+  }
+  const block = blocks[end];
+  const text = block?.type === 'text' ? block.text ?? '' : '';
+  return text.startsWith(COMPACT_TEXT_ONLY_START) ? text : undefined;
+}
+
+function messageTexts(message: AnthropicMsg): string[] {
+  return typeof message.content === 'string'
+    ? [message.content]
+    : message.content
       .filter(block => block.type === 'text')
       .map(block => block.text ?? '');
-  return texts.some(text =>
-    text.startsWith(COMPACT_TEXT_ONLY_START) && text.includes(COMPACT_TEXT_ONLY_END));
 }
 
 // This sentence is the reason the compaction fork needs a text-only response,
@@ -569,20 +640,25 @@ const COMPACT_DRIFT_ANCHOR_LINE = new RegExp(
 );
 const COMPACT_DRIFT_OPENING = /^(?:(?:critical|important|warning|caution|urgent|notice):\s*)?(?:respond|return|answer|output|write|provide)\b(?=[^\n]{1,160}(?:\n|$))(?=[^\n]*\b(?:text\s+only|plain\s+text\s+only|only\s+(?:plain\s+)?text)\b)(?=[^\n]*\b(?:do not|don't|never|without)\b[^\n]{0,48}\btools?\b)/i;
 
+/**
+ * Whether a request the text rule did not match still looks like a compaction
+ * whose prompt Claude Code has changed. Called only for requests without the
+ * compaction header. Two signs, both in the final user turn (past trailing
+ * `system` messages, which proxy-mode requests often carry): a block that opens
+ * with START and holds the whole closing line, so only what follows it is
+ * unknown; or a reworded opening over the anchor sentence. `diagnostics` is no
+ * reason to stay silent: Claude Code 2.1.286+ sends it on every proxy-mode
+ * request, compaction included.
+ */
 function looksLikeDriftedClaudeCodeCompactRequest(body: AnthropicRequest): boolean {
-  if (body.diagnostics !== undefined) return false;
-
-  const finalMessage = body.messages.at(-1);
+  let last = body.messages.length - 1;
+  while (last >= 0 && body.messages[last].role === 'system') last--;
+  const finalMessage = body.messages[last];
   if (!finalMessage || finalMessage.role !== 'user') return false;
-  const texts = typeof finalMessage.content === 'string'
-    ? [finalMessage.content]
-    : finalMessage.content
-      .filter(block => block.type === 'text')
-      .map(block => block.text ?? '');
-  return texts.some(text =>
-    !text.startsWith(COMPACT_TEXT_ONLY_START)
-    && COMPACT_DRIFT_OPENING.test(text)
-    && COMPACT_DRIFT_ANCHOR_LINE.test(text));
+  return messageTexts(finalMessage).some(text =>
+    text.startsWith(COMPACT_TEXT_ONLY_START)
+      ? hasCompactPromptClosingLine(text)
+      : COMPACT_DRIFT_OPENING.test(text) && COMPACT_DRIFT_ANCHOR_LINE.test(text));
 }
 
 function claudeCodeVersionFromRequest(body: AnthropicRequest): string | undefined {
@@ -600,11 +676,18 @@ function claudeCodeVersionFromRequest(body: AnthropicRequest): string | undefine
 const warnedCompactPromptDrifts = new Set<string>();
 const MAX_COMPACT_PROMPT_DRIFT_WARNINGS = 3;
 
+/**
+ * Warn, once per Claude Code version, when the text rule no longer recognises
+ * a compaction: either the request's header says it is one (the surest sign,
+ * though tools are disabled anyway) or, without the header, it still looks
+ * like one. Never changes how the request is sent.
+ */
 function reportClaudeCodeCompactPromptDrift(
   body: AnthropicRequest,
+  markedByHeader: boolean,
   log?: (message: string) => void,
 ): void {
-  if (!looksLikeDriftedClaudeCodeCompactRequest(body)) return;
+  if (!markedByHeader && !looksLikeDriftedClaudeCodeCompactRequest(body)) return;
   const version = claudeCodeVersionFromRequest(body);
   const signature = version ?? 'unknown-version';
   try { log?.(`possible Claude Code compact prompt drift: ${signature}`); } catch { /* ignore */ }
@@ -614,11 +697,14 @@ function reportClaudeCodeCompactPromptDrift(
   const versionText = version ? ` from Claude Code ${version}` : '';
   // emitParentNotice, not a bare process.stderr.write: while `clodex claude` has
   // Claude Code running, launch.ts mutes the parent's stderr to protect the TUI.
-  emitParentNotice(
-    `clodex: warning: a request${versionText} looks like a compaction turn, but its prompt no longer `
+  emitParentNotice(markedByHeader
+    ? `clodex: warning: a compaction request${versionText} no longer matches clodex's text-only `
+      + 'guard. Tools were disabled because Claude Code marked the request, but compaction may fail '
+      + 'where that mark is missing (older Claude Code, or hint headers turned off). Please report '
+      + 'this at https://github.com/bman654/clodex/issues'
+    : `clodex: warning: a request${versionText} looks like a compaction turn, but its prompt no longer `
       + "matches clodex's text-only guard. Tools were left enabled and compaction may fail. Please "
-      + 'report this at https://github.com/bman654/clodex/issues',
-  );
+      + 'report this at https://github.com/bman654/clodex/issues');
   if (warnedCompactPromptDrifts.size === MAX_COMPACT_PROMPT_DRIFT_WARNINGS) {
     emitParentNotice('clodex: warning: further compact-prompt drift warnings suppressed.');
   }
@@ -654,8 +740,25 @@ export function translateRequest(
   // minimal request shapes, so cast at this boundary. Keep compact-request tool
   // definitions intact for prompt-cache prefix reuse; toolChoice='none' below
   // makes them unavailable at the provider API rather than by prompt compliance.
-  const compactRequest = isClaudeCodeCompactRequest(body);
-  if (!compactRequest) reportClaudeCodeCompactPromptDrift(body, options?.log);
+  //
+  // Claude Code's headers decide when it sent them. A compaction header, or the request class
+  // `compaction`, marks one. Any other request class means hint headers are on and Claude Code
+  // left the compaction header off, so the request is not a compaction, whatever its text quotes.
+  // Only a request with neither falls back to the text rule. A marked request still runs the text
+  // rule, so the drift warning can report a prompt the rule no longer recognises.
+  const compactionKind = options?.compactionKind;
+  const requestClass = options?.requestClass;
+  const markedByHeader = compactionKind !== undefined || requestClass === 'compaction';
+  const textRuleApplies = markedByHeader || requestClass === undefined;
+  const compactByText = textRuleApplies && isClaudeCodeCompactRequest(body);
+  const compactRequest = markedByHeader || compactByText;
+  if (textRuleApplies && !compactByText) reportClaudeCodeCompactPromptDrift(body, markedByHeader, options?.log);
+  if (compactRequest) {
+    try {
+      options?.log?.(`compaction request, tools disabled: header ${compactionKind ?? 'absent'}, `
+        + `class ${requestClass ?? 'absent'}, text ${compactByText ? 'matched' : 'not matched'}`);
+    } catch { /* ignore */ }
+  }
   let upstreamTools = resolveUpstreamTools(
     body.tools as unknown as AnthropicToolDefinition[] | undefined,
     messages as unknown as AnthropicRequestMessage[],

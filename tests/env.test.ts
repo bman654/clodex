@@ -16,6 +16,11 @@ import { createHash } from 'node:crypto';
 
 const TEST_HELPER_ID = 'a'.repeat(64);
 import { CONFLICTING_ENV_VARS } from '../src/constants.js';
+import {
+  computeWrapperEnv,
+  GATEWAY_HINT_HEADERS_ENV,
+  GATEWAY_HINT_HEADERS_OWNER_ENV,
+} from '../src/wrapper-env.js';
 
 const UPSTREAM_URL = 'https://api.example.com';
 
@@ -294,6 +299,89 @@ describe('buildChildEnv', () => {
     expect(env['CLAUDE_CODE_SIMPLE_SYSTEM_PROMPT']).toBe('0');
   });
 
+  describe("Claude Code's gateway hint headers", () => {
+    // They carry x-claude-code-compaction, which the gateway needs to send compaction with tool
+    // calls disabled. clodex turns them on only for its own gateway, never over the user's own
+    // value, and removes a value it set when a later launch goes anywhere else.
+    const saved: Record<string, string | undefined> = {};
+    const names = [GATEWAY_HINT_HEADERS_ENV, GATEWAY_HINT_HEADERS_OWNER_ENV];
+    beforeEach(() => {
+      for (const name of names) { saved[name] = process.env[name]; delete process.env[name]; }
+    });
+    afterEach(() => {
+      for (const name of names) {
+        if (saved[name] === undefined) delete process.env[name];
+        else process.env[name] = saved[name];
+      }
+    });
+    const hintVars = (env: NodeJS.ProcessEnv) => Object.fromEntries(
+      names.filter(name => Object.hasOwn(env, name)).map(name => [name, env[name]]));
+    const owned = { [GATEWAY_HINT_HEADERS_ENV]: '1', [GATEWAY_HINT_HEADERS_OWNER_ENV]: '1' };
+    const inherit = (vars: Record<string, string>) => Object.assign(process.env, vars);
+
+    it('names the variables', () => {
+      expect(GATEWAY_HINT_HEADERS_ENV).toBe('CLAUDE_CODE_GATEWAY_HINT_HEADERS');
+      expect(GATEWAY_HINT_HEADERS_OWNER_ENV).toBe('CLAUDE_CODE_CLODEX_GATEWAY_HINT_HEADERS');
+    });
+
+    it('turns them on, marked as clodex\'s, for a child pointed at a clodex gateway', () => {
+      expect(hintVars(buildChildEnv(UPSTREAM_URL, 'gemini-3.5-flash', 'my-key', 12345))).toStrictEqual(owned);
+      expect(hintVars(buildChildEnv(UPSTREAM_URL, 'big-pickle', 'k', 1234, 200_000, true))).toStrictEqual(owned);
+    });
+
+    it.each(['0', '1', ''])("keeps the user's own %j toward a clodex gateway, unmarked", value => {
+      inherit({ [GATEWAY_HINT_HEADERS_ENV]: value });
+      expect(hintVars(buildChildEnv(UPSTREAM_URL, 'gemini-3.5-flash', 'my-key', 12345)))
+        .toStrictEqual({ [GATEWAY_HINT_HEADERS_ENV]: value });
+    });
+
+    it.each(['0', '1'])("keeps the user's own %j toward a direct third-party base URL", value => {
+      inherit({ [GATEWAY_HINT_HEADERS_ENV]: value });
+      expect(hintVars(buildChildEnv(UPSTREAM_URL, 'minimax-m3', 'my-key')))
+        .toStrictEqual({ [GATEWAY_HINT_HEADERS_ENV]: value });
+    });
+
+    it('adds nothing toward a direct third-party base URL, which would receive the headers', () => {
+      expect(hintVars(buildChildEnv(UPSTREAM_URL, 'minimax-m3', 'my-key'))).toStrictEqual({});
+    });
+
+    it('removes a value an outer clodex launch set, toward a direct third-party base URL', () => {
+      inherit(owned);
+      expect(hintVars(buildChildEnv(UPSTREAM_URL, 'minimax-m3', 'my-key'))).toStrictEqual({});
+    });
+
+    it('keeps a value changed since clodex set it, and drops only the marker', () => {
+      inherit({ ...owned, [GATEWAY_HINT_HEADERS_ENV]: '0' });
+      expect(hintVars(buildChildEnv(UPSTREAM_URL, 'minimax-m3', 'my-key')))
+        .toStrictEqual({ [GATEWAY_HINT_HEADERS_ENV]: '0' });
+      expect(hintVars(buildChildEnv(UPSTREAM_URL, 'gemini-3.5-flash', 'my-key', 12345)))
+        .toStrictEqual({ [GATEWAY_HINT_HEADERS_ENV]: '0' });
+    });
+
+    it('keeps its own value, still marked, toward another clodex gateway', () => {
+      inherit(owned);
+      expect(hintVars(buildChildEnv(UPSTREAM_URL, 'gemini-3.5-flash', 'my-key', 12345))).toStrictEqual(owned);
+    });
+
+    // An endpoint launch whose Claude Code runs clodex again, toward proxy mode.
+    it.each([
+      ['unset', {}, {}],
+      ["the user's 0", { [GATEWAY_HINT_HEADERS_ENV]: '0' }, { [GATEWAY_HINT_HEADERS_ENV]: '0' }],
+      ["the user's 1", { [GATEWAY_HINT_HEADERS_ENV]: '1' }, { [GATEWAY_HINT_HEADERS_ENV]: '1' }],
+    ])('restores the user\'s state through endpoint, then proxy mode, when %s', (_label, user, expected) => {
+      inherit(user);
+      const endpointChild = buildChildEnv(UPSTREAM_URL, 'gemini-3.5-flash', 'my-key', 12345);
+      expect(hintVars(buildHttpProxyChildEnv(18181, '/tmp/relay-ca.pem', endpointChild))).toStrictEqual(expected);
+      expect(hintVars(computeWrapperEnv(endpointChild, {
+        mode: 'proxy',
+        port: 4242,
+        pid: process.pid,
+        startedAt: '2026-07-20T00:00:00.000Z',
+        caPath: '/tmp/clodex-ca.pem',
+      }))).toStrictEqual(expected);
+    });
+  });
+
   it('uses upstream URL when proxyPort is not provided', () => {
     const env = buildChildEnv(UPSTREAM_URL, 'minimax-m3', 'my-key');
     expect(env['ANTHROPIC_BASE_URL']).toBe(UPSTREAM_URL);
@@ -301,6 +389,21 @@ describe('buildChildEnv', () => {
 });
 
 describe('buildHttpProxyChildEnv', () => {
+  it.each([
+    ['unset', {}, {}],
+    ["the user's 0", { CLAUDE_CODE_GATEWAY_HINT_HEADERS: '0' }, { CLAUDE_CODE_GATEWAY_HINT_HEADERS: '0' }],
+    ["the user's 1", { CLAUDE_CODE_GATEWAY_HINT_HEADERS: '1' }, { CLAUDE_CODE_GATEWAY_HINT_HEADERS: '1' }],
+    ['set by an outer clodex launch', {
+      CLAUDE_CODE_GATEWAY_HINT_HEADERS: '1',
+      CLAUDE_CODE_CLODEX_GATEWAY_HINT_HEADERS: '1',
+    }, {}],
+  ])("leaves Claude Code's gateway hint headers to the user when %s: Anthropic's own URL already gets them",
+    (_label, inherited, expected) => {
+      const env = buildHttpProxyChildEnv(18181, '/tmp/relay-ca.pem', { PATH: '/usr/bin', ...inherited });
+      expect(Object.fromEntries(Object.entries(env).filter(([name]) => name.includes('GATEWAY_HINT_HEADERS'))))
+        .toStrictEqual(expected);
+    });
+
   it('sets proxy trust without replacing normal Anthropic credentials or model', () => {
     const env = buildHttpProxyChildEnv(18181, '/tmp/relay-ca.pem', {
       ANTHROPIC_API_KEY: 'normal-api-key',

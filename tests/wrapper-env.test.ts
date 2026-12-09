@@ -9,6 +9,9 @@ import {
   wrapperInvocationIsChat,
   wrapperRequiresServer,
   wrapperSubstitutionEligible,
+  GATEWAY_HINT_HEADERS_ENV,
+  GATEWAY_HINT_HEADERS_OWNER_ENV,
+  claimGatewayHintHeaders,
 } from '../src/wrapper-env.js';
 import {
   readLiveServerRuntimeState,
@@ -324,5 +327,80 @@ describe('wrapperSpawnShell', () => {
     ['linux', '/usr/local/bin/claude', false],
   ] as const)('%s %s -> shell=%s', (platform, target, expected) => {
     expect(wrapperSpawnShell(platform, target)).toBe(expected);
+  });
+});
+
+describe('Claude Code gateway hint headers in the wrapper env', () => {
+  // With the variable at 1, Claude Code sends x-claude-code-compaction to a custom base URL, and
+  // the endpoint gateway sends compaction requests with tool calls disabled.
+  const state = (mode: 'proxy' | 'endpoint'): ServerRuntimeState => ({
+    mode,
+    port: 4242,
+    pid: process.pid,
+    startedAt: '2026-07-20T00:00:00.000Z',
+    ...(mode === 'proxy' ? { caPath: '/tmp/clodex-ca.pem' } : {}),
+  });
+
+  const hintVars = (env: NodeJS.ProcessEnv) => Object.fromEntries(
+    [GATEWAY_HINT_HEADERS_ENV, GATEWAY_HINT_HEADERS_OWNER_ENV]
+      .filter(name => Object.hasOwn(env, name)).map(name => [name, env[name]]));
+  const owned = { [GATEWAY_HINT_HEADERS_ENV]: '1', [GATEWAY_HINT_HEADERS_OWNER_ENV]: '1' };
+  const user = (value: string) => ({ [GATEWAY_HINT_HEADERS_ENV]: value });
+
+  it.each([
+    ['unset', {}, owned],
+    ["the user's 0", user('0'), user('0')],
+    ["the user's 1", user('1'), user('1')],
+    ['set by an outer clodex launch', owned, owned],
+    ['changed since clodex set it', { ...owned, ...user('0') }, user('0')],
+  ])('turns them on for an endpoint-mode server only when unset by the user: %s', (_label, inherited, expected) => {
+    const env = computeWrapperEnv({ PATH: '/usr/bin', ...inherited }, state('endpoint'));
+    expect(hintVars(env)).toStrictEqual(expected);
+  });
+
+  // Anthropic's own base URL already gets them; setting the variable would only override a
+  // user's 0, which reaches Anthropic.
+  it.each([
+    ['unset', {}, {}],
+    ["the user's 0", user('0'), user('0')],
+    ["the user's 1", user('1'), user('1')],
+    ['set by an outer clodex launch', owned, {}],
+    ['changed since clodex set it', { ...owned, ...user('0') }, user('0')],
+  ])('leaves the user\'s state for a proxy-mode server: %s', (_label, inherited, expected) => {
+    const env = computeWrapperEnv({ PATH: '/usr/bin', ...inherited }, state('proxy'));
+    expect(hintVars(env)).toStrictEqual(expected);
+  });
+
+  it.each([
+    ['unset', {}, {}],
+    ["the user's 0", user('0'), user('0')],
+  ])('restores the user\'s state through an endpoint-mode, then a proxy-mode wrapper: %s',
+    (_label, inherited, expected) => {
+      const endpointChild = computeWrapperEnv({ PATH: '/usr/bin', ...inherited }, state('endpoint'));
+      expect(hintVars(computeWrapperEnv(endpointChild, state('proxy')))).toStrictEqual(expected);
+    });
+
+  it.each([
+    ['unset', {}, {}],
+    ["the user's 0", user('0'), user('0')],
+    ["the user's 1", user('1'), user('1')],
+    ['set by an outer clodex launch', owned, {}],
+    ['changed since clodex set it', { ...owned, ...user('0') }, user('0')],
+  ])('with no live server, keeps the user\'s state and withdraws only clodex\'s: %s',
+    (_label, inherited, expected) => {
+      const env = computeWrapperEnv({ PATH: '/usr/bin', ...inherited }, null);
+      expect(hintVars(env)).toStrictEqual(expected);
+      expect(env['PATH']).toBe('/usr/bin');
+    });
+
+  it('treats a lowercase spelling as the user\'s own value on Windows only', () => {
+    const lower = GATEWAY_HINT_HEADERS_ENV.toLowerCase();
+    const onWindows: NodeJS.ProcessEnv = { [lower]: '0' };
+    claimGatewayHintHeaders(onWindows, 'win32');
+    expect(onWindows).toStrictEqual({ [lower]: '0' });
+    // Elsewhere names are case-sensitive and Claude Code reads only the uppercase one.
+    const onLinux: NodeJS.ProcessEnv = { [lower]: '0' };
+    claimGatewayHintHeaders(onLinux, 'linux');
+    expect(onLinux).toStrictEqual({ [lower]: '0', ...owned });
   });
 });

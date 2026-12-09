@@ -31,6 +31,13 @@ import { anthropicEffortFromRequest, extractClaudeSessionId, type AnthropicReque
 import { anthropicMessagesEndpoint } from '../anthropic-endpoints.js';
 import { isOpenAiOAuthRoute, oauthServiceTier } from '../sdk-adapter.js';
 import {
+  CLAUDE_CODE_COMPACTION_HEADER,
+  CLAUDE_CODE_FIRST_PARTY_COMPACTION_HEADER,
+  CLAUDE_CODE_REQUEST_CLASS_HEADER,
+  claudeCodeCompactionHeaderKind,
+  claudeCodeRequestClass,
+} from '../claude-code-compact-prompt.js';
+import {
   getLatestMessagePreview,
   INFERENCE_PROGRESS_INTERVAL_MS,
   writeInferenceRequestLog,
@@ -895,6 +902,16 @@ function forwardToAdapter(
       resolve();
     };
 
+    // Claude Code's own marks on a compaction request, and the request class that says its hint
+    // headers are on; the adapter sends a compaction with tool calls disabled. Only a value Claude
+    // Code sends is passed on.
+    const compactionHints: Record<string, string> = {};
+    for (const name of [CLAUDE_CODE_COMPACTION_HEADER, CLAUDE_CODE_FIRST_PARTY_COMPACTION_HEADER] as const) {
+      const kind = claudeCodeCompactionHeaderKind(req.headers, name);
+      if (kind !== undefined) compactionHints[name] = kind;
+    }
+    const requestClass = claudeCodeRequestClass(req.headers);
+    if (requestClass !== undefined) compactionHints[CLAUDE_CODE_REQUEST_CLASS_HEADER] = requestClass;
     upstream = adapterRequest({
       hostname: '127.0.0.1',
       port: adapter.port,
@@ -920,6 +937,7 @@ function forwardToAdapter(
         ...(typeof req.headers['x-claude-code-parent-agent-id'] === 'string'
           ? { 'x-claude-code-parent-agent-id': req.headers['x-claude-code-parent-agent-id'] }
           : {}),
+        ...compactionHints,
         ...(lifecycle ? { 'x-relay-request-id': lifecycle.requestId } : {}),
       },
     }, upstreamRes => {
