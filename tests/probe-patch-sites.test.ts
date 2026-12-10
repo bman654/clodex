@@ -1,14 +1,14 @@
 // The patch-site half of the release canary's probe (scripts/probe-patch-sites.mjs).
 //
-// The scheduled canary targets all eight published platforms and runs this probe against each
-// build it successfully downloads, before host and container builds receive execution checks. It
+// The release canary used to run this probe against all eight published platforms; it now tests
+// only clodex's Claude Code mod, so the probe is run by hand, once per format. It
 // used to check executable-format handling only, so it reported win32-arm64 as a clean pass on Claude
 // Code 2.1.238 while `PATCH 5: model picker options` no longer matched that build's bundle at
 // all. It now applies the real transforms, which means two new ways for it to be wrong:
 //
 //   - it stops noticing a broken anchor, and the blind spot is back;
-//   - it starts failing on a clodex change rather than a Claude Code change, and pages a human at
-//     03:00 for every platform at once.
+//   - it starts failing on a clodex change rather than a Claude Code change, on every platform at
+//     once.
 //
 // Both are caught here instead of in production. Bump PATCH_TRANSFORMS_VERSION and this file
 // reddens until the probe's expectations are brought along with the transform set.

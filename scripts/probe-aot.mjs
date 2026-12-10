@@ -1,5 +1,5 @@
 // AOT detection for the canary probe (scripts/probe-patch-mechanism.mjs), split out so it can be
-// tested without a 300 MB binary. The canary turns an AOT build (src/bun-aot.ts) into a verdict of
+// tested without a 300 MB binary. The probe reports an AOT build (src/bun-aot.ts) as a verdict of
 // its own instead of an anchor drift to investigate, so the call has to be right in both
 // directions, and never made for a binary that already failed a check saying it is not the
 // artifact it was downloaded as.

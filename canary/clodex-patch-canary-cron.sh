@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# launchd entry point for the clodex patch canary. Mirrors my-pr-queue-cron.sh.
+# launchd entry point for the clodex release canary, which tests clodex's Claude Code mod against
+# new Claude Code releases (README). Mirrors my-pr-queue-cron.sh.
 set -euo pipefail
 
 # uncomment this line to temporarily disable the canary

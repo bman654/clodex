@@ -277,8 +277,9 @@ ones. Refusing beats guessing for that reason, not the other one.
   That asymmetry is why the failure was ELF-only, and why the probe must be run per format.
 
 `tests/bun-compiled-pointer.test.ts` covers the rules on hand-built ELF64 files. Only
-`scripts/probe-patch-mechanism.mjs` and the canary's container leg cover a real 300 MB build, and
-only the container leg starts the result.
+`scripts/probe-patch-mechanism.mjs`, run by hand against each format, covers a real 300 MB build, and
+nothing starts the result. (The release canary's container leg used to; the canary now tests only
+clodex's Claude Code mod, not `clodex patch`.)
 
 ## Module names and the read-only table parser (`bun-module-table.ts`)
 
@@ -328,8 +329,8 @@ relocates the Bun section and strands its old copy; that is independent of the r
   which calls the real `applyClodexPatches` with a synthetic config that activates all of them), and
   checks that the exact Claude Code compaction markers used by the runtime text-only guard still
   occur in that platform's extracted JavaScript. Both consumers import the same marker module. The
-  hourly canary runs this probe against every downloaded platform build before any stronger host or
-  container execution check. The probe fails on a missing marker or any `FAIL`, `SKIP`, missing or
+  hourly release canary used to run this probe against every platform build; it now tests only
+  clodex's Claude Code mod, so run the probe by hand, once per format. The probe fails on a missing marker or any `FAIL`, `SKIP`, missing or
   duplicated patch site, and publishes **what the transforms produced** rather than the pristine
   bytes — so the byte-for-byte readback also proves clodex's own emitted patch survives the
   PE/ELF/Mach-O round trip. Read that precisely: since the write stopped rebuilding the blob, the
@@ -357,7 +358,7 @@ relocates the Bun section and strands its old copy; that is independent of the r
 
   `tests/probe-patch-sites.test.ts` pins the probe's synthetic config and its expected-site list
   against the real transform set — so a new or renamed `PATCH` site reddens `pnpm test` rather than
-  failing the hourly canary on every downloaded platform build. Revisit it whenever you bump
+  failing the probe on every platform build. Revisit it whenever you bump
   `PATCH_TRANSFORMS_VERSION`.
 
 ## Patcher invariants
@@ -392,8 +393,8 @@ relocates the Bun section and strands its old copy; that is independent of the r
   appender would inherit that evidence; it rejects the realistic impostor, which brings its own.
   Verify with the real-bundle harness over **every downloaded platform's** bundle
   (`scripts/extract-cc-bundles.mjs` reads a foreign binary fine), not just this Mac's. This is why the
-  canary now applies the patch sites to every bundle it downloads: before that check existed,
-  win32-arm64 recorded a `pass` for the release this broke.
+  probe applies the patch sites to each build's own bundle: before that check existed, the canary
+  recorded win32-arm64 as a `pass` for the release this broke.
 - **An anchor that spells out a statement upstream can delete is a required patch waiting to fail.**
   Claude Code 2.1.239 moved BOTH ends of PATCH 10's child-env builder in a single release — the
   opening `let` gained an optional call and a *destructuring* declarator (`{settingsColorEnv:n}=e`,
@@ -597,8 +598,8 @@ relocates the Bun section and strands its old copy; that is independent of the r
   than defended. The reason is the incident itself: **this outage was caused by an over-specific
   anchor**, and every discriminator added is one more thing a benign upstream rename can break for
   real users. Weigh added specificity against that, prefer anchors that fail loud over anchors that
-  fail silent, and let the canary — which now runs the real patch sites on Linux and the host —
-  catch the loud ones.
+  fail silent, and let the probe — which runs the real patch sites against every format — catch
+  the loud ones.
 - **The alias IS the model identity in the binary.** For any favorite with aliases, each saved short
   name (`sol`) — never the canonical `clodex:<provider>:<model>` id — is what lands in the Agent-tool
   zod enum (PATCH 1), the known-alias validator list (PATCH 3), the `/model` picker value (PATCH 5 in

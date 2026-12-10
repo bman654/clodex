@@ -26,7 +26,6 @@
 // What it still does NOT establish, and must never be reported as if it did: the patched binary is
 // never started, so nothing here says a PE runs on Windows or an ELF runs on Linux. And an anchor
 // that binds to the WRONG function while still emitting valid JavaScript passes every check below.
-// Only the host and container legs of the canary run the patched binary.
 //
 //   node scripts/probe-patch-mechanism.mjs <claude-binary> [options]
 //
