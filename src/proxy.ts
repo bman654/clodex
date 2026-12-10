@@ -563,8 +563,8 @@ export async function startProxyCatalog(
         return;
       }
 
-      // The context-window guard, opt-in. Checked first, so with it off nothing else here runs; in
-      // `enforce` it decides before any credential or provider work.
+      // The context-window guard, on by default. Checked first, so with it off nothing else here
+      // runs; in `enforce` it decides before any credential or provider work.
       if (
         contextGuardMode === 'enforce'
         && messagesEndpoint === 'messages'

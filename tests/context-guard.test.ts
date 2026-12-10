@@ -57,10 +57,11 @@ describe('decision table at W = 272k (T 239k, Pmin 100k)', () => {
 
 describe('small windows', () => {
   it.each([
-    // The documented limitation: at 73k a recovery after a long summary is refused.
-    ['73k: the first recovery after a long summary', 73_000, 75_700, 47_900, 'refuse'],
-    ['73k: a later recovery', 73_000, 60_200, 32_400, 'refuse'],
+    // Below 113k nothing is refused: at 73k a recovery after a long summary would be.
+    ['73k: the first recovery after a long summary', 73_000, 75_700, 47_900, 'send'],
+    ['73k: a later recovery', 73_000, 60_200, 32_400, 'send'],
     ['73k: a recovery whose history is under Pmin', 73_000, 60_000, 19_000, 'send'],
+    ['one token under 113k: past T, with history past Pmin', 112_999, 81_000, 66_000, 'send'],
     ['113k: a crossing with history', 113_000, 81_000, 66_000, 'refuse'],
     ['113k: summary plus newest round', 113_000, 90_000, 32_000, 'send'],
     ['153k: under T', 153_000, 119_000, 100_000, 'send'],
@@ -95,20 +96,20 @@ describe('compactable history', () => {
   it('measures P̂ from that history, and N̂ from the whole body', () => {
     const body = {
       model: 'm',
-      system: pad(1_000),
-      messages: [user(15_000), { role: 'assistant', content: 'ok' }, user(10), toolUse('t1'), toolResult('t1', 10_000)],
+      system: pad(5_000),
+      messages: [user(75_000), { role: 'assistant', content: 'ok' }, user(10), toolUse('t1'), toolResult('t1', 50_000)],
     };
-    const evaluation = evaluateContextGuard(body, 40_000);
+    const evaluation = evaluateContextGuard(body, 133_000);
     expect(evaluation.estimate).toBe(estimateAnthropicInputTokens(body));
     expect(evaluation.prefixEstimate).toBe(estimateAnthropicInputTokens({ messages: body.messages.slice(0, 3) }));
-    expect(evaluation).toMatchObject({ threshold: 20_000, prefixMin: 10_000, refuse: true });
+    expect(evaluation).toMatchObject({ threshold: 100_000, prefixMin: 50_000, refuse: true });
   });
 
   it.each([
-    ['a request with no assistant message', [user(30_000)]],
-    ['a prompt and its first tool call (the review repro, scaled)', [user(13_000), toolUse('t1'), toolResult('t1', 10_000)]],
+    ['a request with no assistant message', [user(150_000)]],
+    ['a prompt and its first tool call (the review repro, scaled)', [user(65_000), toolUse('t1'), toolResult('t1', 50_000)]],
   ])('sends %s past T: no history at all', (_label, messages) => {
-    const evaluation = evaluateContextGuard({ messages }, 40_000);
+    const evaluation = evaluateContextGuard({ messages }, 133_000);
     expect(evaluation.estimate).toBeGreaterThanOrEqual(evaluation.threshold);
     expect(evaluation.prefixEstimate).toBe(0);
     expect(evaluation.refuse).toBe(false);
@@ -122,8 +123,14 @@ describe('compactable history', () => {
 });
 
 describe('mode', () => {
-  it('is off when nothing is set', () => {
-    expect(resolveContextGuardMode(undefined, undefined)).toEqual({ mode: 'off' });
+  it('enforces when nothing is set, and a blank env var counts as unset', () => {
+    expect(resolveContextGuardMode(undefined, undefined)).toEqual({ mode: 'enforce' });
+    expect(resolveContextGuardMode(undefined, ' ')).toEqual({ mode: 'enforce' });
+  });
+
+  it('is off when off is set either way', () => {
+    expect(resolveContextGuardMode('off', undefined)).toEqual({ mode: 'off' });
+    expect(resolveContextGuardMode(undefined, 'OFF')).toEqual({ mode: 'off' });
   });
 
   it('lets the environment decide in either direction, and a blank one defer', () => {
@@ -164,21 +171,31 @@ describe('the mode a gateway reads at start', () => {
     expect(loadContextGuardMode(() => {}, { CLODEX_CONTEXT_GUARD: 'enforce' })).toBe('enforce');
   });
 
-  it.each([
-    ['a config that is not JSON', '{"contextGuard": "enforce"'],
-    ['a config that is an array', '["enforce"]'],
-    ['a config that is a string', '"enforce"'],
-    ['a config whose setting is an object', '{"contextGuard": {"toString": null}}'],
-  ])('is off, without throwing, for %s', (_label, text) => {
-    saveConfig(text);
+  it('enforces with no config file, and turns off for a saved off', () => {
+    rmSync(getConfigPath(), { force: true });
+    expect(loadContextGuardMode(() => {}, {})).toBe('enforce');
+    saveConfig(JSON.stringify({ contextGuard: 'off' }));
     expect(loadContextGuardMode(() => {}, {})).toBe('off');
   });
 
-  it('is off, without throwing, when the config path is a directory', () => {
+  // An unreadable config holds no settings, so the guard takes its default as every other
+  // setting does; a setting that is there but not off or enforce turns it off.
+  it.each([
+    ['a config that is not JSON', '{"contextGuard": "off"', 'enforce'],
+    ['a config that is an array', '["off"]', 'enforce'],
+    ['a config that is a string', '"off"', 'enforce'],
+    ['a config whose setting is an object', '{"contextGuard": {"toString": null}}', 'off'],
+    ['a config whose setting is false', '{"contextGuard": false}', 'off'],
+  ])('reads %s without throwing', (_label, text, mode) => {
+    saveConfig(text);
+    expect(loadContextGuardMode(() => {}, {})).toBe(mode);
+  });
+
+  it('enforces, without throwing, when the config path is a directory', () => {
     rmSync(getConfigPath(), { force: true });
     mkdirSync(getConfigPath(), { recursive: true });
     try {
-      expect(loadContextGuardMode(() => {}, {})).toBe('off');
+      expect(loadContextGuardMode(() => {}, {})).toBe('enforce');
     } finally {
       rmSync(getConfigPath(), { recursive: true, force: true });
     }
@@ -206,20 +223,21 @@ describe('refuseOverWindow', () => {
     return res;
   }
   const req = { headers: { 'x-claude-code-session-id': 's' } } as unknown as IncomingMessage;
+  // W = 133k: T 100k, Pmin 50k. About 125k tokens, 75k of them compactable history.
   const overT = {
     messages: [
-      { role: 'user', content: 'x'.repeat(60_000) },
+      { role: 'user', content: 'x'.repeat(300_000) },
       { role: 'assistant', content: 'a' },
       { role: 'user', content: 'next' },
       { role: 'assistant', content: 'b' },
-      { role: 'user', content: 'x'.repeat(40_000) },
+      { role: 'user', content: 'x'.repeat(200_000) },
     ],
   };
 
   it('still refuses when the debug log throws', () => {
     const res = fakeResponse();
     const refused = refuseOverWindow({
-      req, res, body: overT, window: () => 40_000, requestId: 'r', route: 'route',
+      req, res, body: overT, window: () => 133_000, requestId: 'r', route: 'route',
       log: () => { throw new Error('log is broken'); },
     });
     expect(refused).toBe(true);
@@ -238,7 +256,7 @@ describe('refuseOverWindow', () => {
 
   it('measures only Claude Code requests that carry messages', () => {
     const res = fakeResponse();
-    const window = vi.fn(() => 40_000);
+    const window = vi.fn(() => 133_000);
     const input = { res, window, requestId: 'r', route: 'route', log: () => {} };
     expect(refuseOverWindow({ ...input, req: { headers: {} } as IncomingMessage, body: overT })).toBe(false);
     expect(refuseOverWindow({ ...input, req, body: { messages: 'not an array' } })).toBe(false);

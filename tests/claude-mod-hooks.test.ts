@@ -435,7 +435,7 @@ describe('clodex mod hooks', () => {
       const world = m.world({ env: { CLAUDE_CODE_MAX_CONTEXT_TOKENS: '500000' } });
       await expectRouted(world, spawnEvent('[model: luna]\ngo'), 'luna', 'go');
       expect(world.toasts).toEqual([
-        "clodex: luna agents use this session's 500k window and compact near 467k, past luna's own 272k",
+        "clodex: Claude Code gives luna agents this session's 500k window, not luna's own 272k",
       ]);
     });
 

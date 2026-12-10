@@ -407,7 +407,9 @@ const thousands = (tokens: number): string => `${Math.round(tokens / 1000)}k`;
 /**
  * Subagents compact at the session's window, not their own. Say so while it happens, when the
  * session's compaction point (its window less Claude Code's 33k reserve) lies past the routed
- * model's own window. A notice never changes routing.
+ * model's own window with default settings. The notice states only the window the agent gets: when
+ * it compacts also depends on Claude Code's auto-compact settings and on clodex's context guard,
+ * which the mod cannot see. A notice never changes routing.
  */
 async function noticeSessionWindow($: Engine, key: string, route: ServedRoute): Promise<void> {
   try {
@@ -415,8 +417,8 @@ async function noticeSessionWindow($: Engine, key: string, route: ServedRoute): 
     // Only when the session's compaction point lies past the model's own window.
     if (!(current - 33_000 > route.window)) return;
     $.ui.toast(
-      `clodex: ${key} agents use this session's ${thousands(current)} window and compact near `
-        + `${thousands(current - 33_000)}, past ${key}'s own ${thousands(route.window)}`,
+      `clodex: Claude Code gives ${key} agents this session's ${thousands(current)} window, not `
+        + `${key}'s own ${thousands(route.window)}`,
       WINDOW_TOAST,
     );
   } catch {

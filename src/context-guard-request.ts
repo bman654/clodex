@@ -24,8 +24,10 @@ function safeLog(log: ContextGuardLog, line: () => string): void {
 }
 
 /**
- * The guard's mode, read once at gateway start. Never throws: anything that goes wrong reading the
- * setting leaves the guard off. The config file is read only when the env var does not decide.
+ * The guard's mode, read once at gateway start. Never throws. A config.json that cannot be read or
+ * parsed holds no settings (`loadPreferences`), so the default applies, as for every other setting;
+ * an error that escapes that leaves the guard off. The config file is read only when the env var
+ * does not decide.
  */
 export function loadContextGuardMode(log: ContextGuardLog, env: NodeJS.ProcessEnv = process.env): ContextGuardMode {
   try {
