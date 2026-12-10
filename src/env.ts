@@ -166,8 +166,9 @@ export function buildChildEnv(
   proxyPort?: number,
   contextWindow?: number,
   enableGatewayDiscovery?: boolean,
+  baseEnv: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env };
+  const env: NodeJS.ProcessEnv = { ...baseEnv };
   for (const name of CONFLICTING_ENV_VARS) {
     delete env[name];
   }

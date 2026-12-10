@@ -1,5 +1,6 @@
 import pc from 'picocolors';
 import * as p from '@clack/prompts';
+import { materialiseShippedClaudeMod } from '../claude-mod-package.js';
 import { loadPreferences } from '../config.js';
 import { DEFAULT_SERVER_PORT } from '../constants.js';
 import { fetchProviderCatalog, resolveLocalProviderApiKey } from '../provider-catalog.js';
@@ -295,6 +296,9 @@ export async function runHttpProxyServerCommand(
       startedAt: new Date().toISOString(),
     });
   }
+
+  // Agents in Claude Code sessions bridged to this server choose its models through clodex's mod.
+  materialiseShippedClaudeMod();
 
   await waitForShutdown();
   writeProxyLifecycleLog(inferenceLogPath, {

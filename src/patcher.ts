@@ -104,6 +104,9 @@ import {
 } from './model-aliases.js';
 import { buildDesiredPatchConfig, type DesiredPatchConfig } from './claude-identities.js';
 import { publishFileByRename } from './publish-file.js';
+import { classifyBunJavaScript } from './bun-aot.js';
+import { readBunJavaScriptModules } from './bun-module-table.js';
+import { isQueryOnlyLaunch, type ClaudeModPlan } from './claude-mod-inject.js';
 import {
   applyClodexPatches,
   formatPatchSiteLine,
@@ -1290,13 +1293,88 @@ export async function runPatchCommand(opts: {
 
 // ── Launch-time check ───────────────────────────────────────────────────────
 
+/** Said once at launch when the binary carries a clodex patch for an older configuration. */
+export const STALE_PATCH_WITH_MOD_NOTICE = 'this Claude Code binary carries an out-of-date clodex patch. Run '
+  + '`clodex patch --restore` to use the clodex mod, or `clodex patch` to refresh it.';
+
+/** Whether a binary is an AOT-compiled Claude Code build, which has nothing to patch. */
+export function isAotCompiledClaudeBinary(path: string): boolean {
+  try {
+    return classifyBunJavaScript(readBunJavaScriptModules(path), 0).aotCompiled;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether the binary a launch is about to start carries clodex's patch, and for which
+ * configuration. It must be the file the manifest records, by real path after following npm
+ * launchers, at the recorded version and size, holding the recorded bytes: a copy elsewhere or a
+ * same-size replacement is not patched. The hash is read only when everything cheaper matches.
+ */
+export function launchBinaryPatchState(
+  claudePath: string,
+  version: string | null,
+): 'current' | 'stale-config' | 'not-patched' {
+  try {
+    const manifest = readPatchManifest();
+    if (!manifest || version === null) return 'not-patched';
+    const followed = resolveThroughNpmShims(realpathSync(claudePath));
+    if (!followed.ok) return 'not-patched';
+    const binaryPath = followed.path;
+    const localPatches = inspectLocalPatchSource(loadPreferences().localPatchesEnabled === true);
+    const configHash = computePatchConfigHash(
+      buildDesiredPatchConfig().config,
+      PATCH_TRANSFORMS_VERSION,
+      localPatches.enabled ? localPatches.configIdentity : undefined,
+    );
+    const state = evaluatePatchState(manifest, {
+      binaryPath,
+      claudeVersion: version,
+      configHash,
+      binarySize: statSync(binaryPath).size,
+    });
+    if (state !== 'current' && state !== 'stale-config') return 'not-patched';
+    // Patched means the recorded bytes: a manifest with no digest cannot say so, however much else
+    // matches, and an unpatched file must never lose the mod on a guess.
+    if (!manifest.patchedSha256 || sha256File(binaryPath) !== manifest.patchedSha256) return 'not-patched';
+    return state;
+  } catch {
+    return 'not-patched';
+  }
+}
+
 /**
  * Cheap patch-state probe for `clodex claude`:
- *  - TTY: offer to patch (y/N); declining continues the launch.
- *  - non-TTY (or agent stdout mode): one-line notice, never prompt, never block.
- *  - concurrent launches: the lock loser prints a notice and continues.
+ *  - the clodex mod is in place and loaded for this launch (`modLoaded`): nothing to say, never a
+ *    prompt. A planned mod that could not be written is not loaded, and the check speaks as below.
+ *  - the mod is left out because the binary is patched: silent when the patch is current, one
+ *    notice when it was made for an older configuration.
+ *  - otherwise (below the mod's floor, or the mod switched off), on a build that can be patched:
+ *    - TTY: offer to patch (y/N); declining continues the launch.
+ *    - non-TTY (or agent stdout mode): one-line notice, never prompt, never block.
+ *    - concurrent launches: the lock loser prints a notice and continues.
  */
-export async function runLaunchPatchCheck(opts: { agentStdout?: boolean; dryRun?: boolean } = {}): Promise<void> {
+export async function runLaunchPatchCheck(
+  opts: {
+    agentStdout?: boolean;
+    dryRun?: boolean;
+    mod?: ClaudeModPlan;
+    modLoaded?: boolean;
+    /** The arguments Claude Code is started with. */
+    args?: readonly string[];
+  } = {},
+): Promise<void> {
+  if (opts.modLoaded === true) return;
+  // A launch that only asks for the version or the help answers and exits: nothing to offer, and
+  // the check's own synchronous `--version` of the binary is not worth running.
+  if (isQueryOnlyLaunch(opts.args ?? [])) return;
+  if (opts.mod?.kind === 'skip' && opts.mod.reason === 'patched') {
+    if (opts.mod.patchState === 'stale-config' && !opts.agentStdout) {
+      console.error(pc.dim(`clodex: ${STALE_PATCH_WITH_MOD_NOTICE}`));
+    }
+    return;
+  }
   try {
     const desired = buildDesiredPatchConfig();
     if (Object.keys(desired.config).length === 0) return; // nothing to patch
@@ -1329,6 +1407,8 @@ export async function runLaunchPatchCheck(opts: { agentStdout?: boolean; dryRun?
       binarySize: statSync(resolved.binaryPath).size,
     });
     if (state === 'current') return;
+    // An AOT-compiled build has no JavaScript to patch: offering to patch it can only fail.
+    if (isAotCompiledClaudeBinary(resolved.binaryPath)) return;
 
     const interactive = !opts.dryRun && !opts.agentStdout
       && process.stdin.isTTY === true && process.stdout.isTTY === true;

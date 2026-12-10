@@ -36,28 +36,29 @@ will also load as part of clodex's mod, so it imports nothing; the request-aware
   a removed alias, `claude-review` included, is refused rather than answered by a different model.
   `clodex server --endpoint` has no fallback and refuses every unknown id. The asymmetry between
   the MITM and the private endpoint is deliberate and pinned by tests.
-- **The tag backstop.** An agent request (`x-claude-code-agent-id`) whose own directive opens
-  with a `[model: …]` tag, well-formed or not, was routed by nothing, so it would run on whatever
-  model it names. "Opens with" means the first column of the first non-blank line, with only a
-  byte-order mark and blank lines (empty, or only spaces, tabs and `\r`) before it; a model that
-  opens a prompt with a newline still means its tag. An indented line (a Markdown code sample) is
-  prompt text, after blank lines or not. The same rule reads near misses and later messages. The
-  directive is a fork's Agent-call `prompt` (found by structure: a
-  `tool_result` paired with an `Agent` `tool_use` in the nearest earlier assistant message,
-  directly followed by a `<fork-boilerplate>` text block), otherwise the first non-reminder text
-  of `messages[0]`. It never reads quoted text or unwraps a workflow frame, so a tagged workflow
-  agent with no mod is outside its reach. Later messages to an existing agent (SendMessage, a
-  resume, the user typing to it) are read too: every text block of the latest user message, tool
-  results never. A block that is exactly one of Claude Code's delivery frames (`DELIVERY_FRAMES`:
-  the coordinator's `ous()` and the user's `trr()`, full opening and ending, bare or inside a
-  `<system-reminder>` / `<system-reminder id="…">` wrapper) gives the message it carries; any other
-  reminder is skipped; plain text is read as it is. A later message is refused only when its tag
-  names a model other than the request's wire model, compared by the gateway's own lookup
-  (`RouteIdentity`: same route and same route options, so a Daybreak alias differs from its plain
-  target). On the private endpoint that is the route each id is actually served on, the launch-model
-  fallback included, so a native `haiku` agent on a one-model Qwen launch runs on, and may be told
-  `[model: qwen]`. Not covered: a queued message Claude Code folds into a tool result's content, the
-  peer frame a subagent's SendMessage uses, and any frame Claude Code adds later.
+- **The tag backstop.** An agent request (`x-claude-code-agent-id`) whose own directive opens with a
+  `[model: …]` tag, well-formed or not, was routed by nothing, so it would run on whatever model it
+  names. "Opens with" means the first column of the first non-blank line, with only a byte-order
+  mark and blank lines (empty, or only spaces, tabs and `\r`) before it; a model that opens a prompt
+  with a newline still means its tag. An indented line (a Markdown code sample) is prompt text,
+  after blank lines or not. The same rule reads near misses and later messages. The directive is a
+  fork's Agent-call `prompt` (found by structure: a `tool_result` paired with an `Agent` `tool_use`
+  in the nearest earlier assistant message, directly followed by a `<fork-boilerplate>` text block),
+  otherwise the first non-reminder text of `messages[0]`. It never reads quoted text or unwraps a
+  workflow frame, so a tagged workflow agent with no mod is outside its reach. Later messages to an
+  existing agent (SendMessage, a resume, the user typing to it) are read too: every text block of
+  the latest user message, tool results never. A block that is exactly one of Claude Code's delivery
+  frames or wrappers (`deliveredMessage` in `tag.ts`, which the mod also applies to a resumed
+  agent's message: the coordinator's `ous()`, the user's `trr()`, the peer frame `jMn()` another
+  agent's SendMessage arrives in and the `<agent-message from="…">` wrapper inside it, each matched
+  by its full opening and ending, bare or inside a `<system-reminder>` / `<system-reminder id="…">`
+  wrapper) gives the message it carries; any other reminder is skipped; plain text is read as it is.
+  A later message is refused only when its tag names a model other than the request's wire model,
+  compared by the gateway's own lookup (`RouteIdentity`: same route and same route options, so a
+  Daybreak alias differs from its plain target). On the private endpoint that is the route each id
+  is actually served on, the launch-model fallback included, so a native `haiku` agent on a
+  one-model Qwen launch runs on, and may be told `[model: qwen]`. Not covered: a queued message
+  Claude Code folds into a tool result's content, and any frame Claude Code adds later.
   `tests/tag-backstop-corpus.test.ts` scores it against hand-labelled captures from Claude Code
   2.1.324 and 2.1.340.
 - **Refusals never echo prompt text.** Claude Code classifies an API error by substring
@@ -82,6 +83,166 @@ only and is **never auto-persisted**; persisting requires `--save-mode` alongsid
 (`--save-mode` alone is an arg-parse error). With no flag and nothing saved, both commands default
 to **proxy** (works with existing Claude auth; non-TTY gets the same default without prompting).
 `--dry-run` never persists. `--proxy` is the only spelling; the former `--http-proxy` alias is gone.
+
+## clodex's Claude Code mod
+
+`claude-mod/` (the hooks module `hooks/register.ts`, the tag grammar `hooks/tag.ts`), launch side in
+`src/claude-mod-*.ts`, `src/wrapper-claude-mod.ts` and `src/gateway-bridge.ts`.
+
+From Claude Code 2.1.339 the binary is AOT-compiled and `clodex patch` has nothing to edit. Agents
+reach clodex models through a mod instead: a subagent's prompt opens with `[model: <alias>]`, the
+mod's `agent.spawn` hook strips that line and sets the agent's model, and its `tool.call` hook turns
+a leftover Agent `model: "sol"` (a session created under the patch) into the tag first. Whatever
+the mod cannot route it refuses with a reason; it never lets a tagged agent run on another model.
+
+- **Build and identity.** `pnpm build` (tsup's `onSuccess`, `scripts/build-claude-mod.mjs`) copies
+  `claude-mod/` to `dist/claude-mod/` and stamps a build id (a hash of its files and the clodex
+  version) into the plugin name `clodex-<id>` and the mod's `OWN_ID`, and the version into
+  `OWN_VERSION`. The launcher reads the id back from the shipped plugin name and sets
+  `CLODEX_MOD_ID`; while that build is loaded, a mod of any other build is inert in that session.
+- **Roll call.** A warm `claude --bg` process keeps the environment of the launch that started it,
+  while the launch that claims it brings its own plugin folders, so after an upgrade the environment
+  can name a build that is not loaded at all. Claude Code gives a mod no list of the other loaded
+  mods, and a mod loaded after the session started runs its hooks before its own late
+  `session.start`, which nothing awaits (2.1.337 bundle), so no build can tell "the named build is
+  absent" from "not seen yet". Every build adds `<id>@<version>` to `CLODEX_MOD_LOADED` (process
+  env, shared by every plugin) on entry to every hook; a build the environment does not name never
+  routes: until the named build shows up there it refuses tags with the restart command
+  (`claude daemon stop --any`), and after that it stays inert. One build routes, or none does and
+  tags are refused, in any interleaving. `CLODEX_CLAUDE_MOD` set to `0`/`false`/`no`/`off` (any
+  case) in the session's environment makes every build inert. Launchers scrub an inherited roll
+  call with the other mod variables.
+- **Materialised, never loaded from npm.** Claude Code writes type definitions into the plugin
+  folder it loads, so every launcher (and `clodex server`) publishes its build to
+  `$CLODEX_HOME/claude-mod/<id>/` by fresh sibling + rename, never rewriting a populated folder. A
+  folder whose files no longer match the package is left alone and the build goes to `<id>-<n>`.
+  Folders unused for 30 days, bridge files whose `pid` is dead, and bridge temporaries older than an
+  hour are swept at the same moment. Every deletion is conditional on identity: the sweep renames
+  a folder or bridge aside, checks that it is still the one it judged (a folder's age, a bridge's
+  `instance` nonce), and only then deletes it, otherwise it puts it back
+  (`removeFileIfSame`, `src/publish-folder.ts`), so a launcher reusing a folder or a gateway
+  restarting on the same port never loses its file. Where `link` is unavailable (FAT, exFAT, some
+  network shares) a file that is not the target goes back as a copy created with `O_EXCL`, so a
+  newer file at the name is never overwritten; a reader can then see it empty for one read.
+- **The bridge file.** Every gateway — `startProxyCatalog` (every private endpoint launch,
+  `startProxy` included), the proxy-mode MITM (for its own port, from its inner adapter's map) and
+  the standalone endpoint server — writes `$CLODEX_HOME/claude-mod/bridges/<mode>-<port>.json`
+  atomically at start and removes its own at close (only while its `instance` nonce is still the
+  file's): `contract`, `pid`, `instance`, `mode`, `port`, `lookup`, `baseWindow`, and `routes`
+  keyed as that gateway's map is keyed, built from the map that serves requests. A served key
+  carries `label`, `window`, `advertise` and `identity` (`routeIdentityKey` of the route serving it,
+  so an alias and its target compare equal and a Daybreak copy does not); a refused key carries
+  `unavailable`. `lookup` is how the gateway finds a key for an id, and the mod looks up the same
+  way through `routeLookupKey` (`tag.ts`): `route-id` (`startProxyCatalog`, the MITM) drops
+  `[1m]`/`[2m]` and a Google `models/` prefix; `exact` (the standalone server) drops only the
+  decorations Claude Code itself removes before sending. The mod reads it on every hook and
+  judges it alone: this session's port (`HTTPS_PROXY` or `ANTHROPIC_BASE_URL`), a contract it
+  knows, a writer still alive (`kill -0`; skipped where it cannot run, on Windows). The launcher
+  names the path in `CLODEX_MOD_DATA` and seeds the window from the same file, judged by the same
+  function (`judgeBridge`, `tag.ts`: contract, whole file, the port the launched session sends to)
+  plus a live writer (`isPidAlive`), so a file the mod would not route by seeds nothing. An endpoint
+  launch's private gateway seeds the window the launch already wrote for its own model without
+  reading the file: that value is the launch's either way, and the mod moves it only while it
+  routes by a live bridge.
+- **Injection** (`planClaudeMod`, `withPluginDirArg`, `withClaudeModEnv`): on Claude Code 2.1.324
+  or later (`--version` of the binary about to start, exit 0 only; after 5 s its whole process tree
+  is killed — a process group on POSIX, a background `taskkill /T` on Windows that the answer never
+  waits for; an unreadable version gets the mod). The answer
+  is cached in `$CLODEX_HOME/claude-versions.json` by the identity of the file actually started
+  (real path, device, inode, size, mtime, ctime; on Windows the `.exe` behind npm's `.cmd`), and
+  only for a native Claude Code binary — a Bun executable whose entry module is `<root>cli` and
+  which carries `<root>src/plugins/functionHooks/hooks-worker/hooks-worker.js`, the worker mod
+  hooks run in (`isNativeClaudeCodeBinary`, read once per cache miss; both present in every build
+  read from 2.1.324 to the AOT 2.1.340, all eight platforms of 2.1.335). A version manager's shim (asdf's script,
+  mise's native shim) or a forwarder picks its binary per project behind one file, so it is asked
+  on every launch. Never written on `--dry-run`; a launch whose first argument is
+  `--version`/`-v`/`-V`/`--help`/`-h` is not probed at all, by the mod planner or the launch-time
+  patch check, and is decided as for an unknown version. Then `--plugin-dir <folder>` goes in front of the argv — never appended — unless `argv[0]` is a
+  command word or an entry flag (`CLAUDE_COMMAND_WORDS`, `CLAUDE_ENTRY_FLAGS`) or the argv already
+  names the folder, or (wrapper only) the binary gave no Claude Code version: an unknown binary's
+  argv is never edited, since `--plugin-dir` in front of another program's arguments (a `node`
+  running a script) breaks it; the environment gains `CLAUDE_CODE_PLUGIN_DIRS`, `CLODEX_MOD_ID`,
+  `CLODEX_MOD_DATA` and the window seed. The argument is what survives a caller's `--settings`
+  replacing `CLAUDE_CODE_PLUGIN_DIRS`. Every launch first removes what an earlier clodex launcher
+  passed down (`scrubInheritedModEnv`; `clodex claude` does it before `buildChildEnv` writes the
+  launch's own window, `claudeModLaunchBase`, so a fresh window equal to an inherited seed is
+  kept). Nothing is injected below the floor, with the switch off (`CLODEX_CLAUDE_MOD` or
+  `claudeMod` in config.json set to `0`, `false`, `no` or `off`, any case; the variable wins), or
+  into a binary that carries a clodex patch (`clodex claude`: the manifest's binary by real path,
+  version, size and hash, and a manifest without a hash is not patched; the
+  wrapper: the VS Code selector's verdict where it settled the bytes, else size then hash of the
+  file the spawn starts).
+- **A forced subagent model.** While `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` is true (`1`/`true`/`yes`/
+  `on`), Claude Code drops every agent's own model — the Agent tool's, a definition's, the one a
+  hook sets, a Workflow `agent()`'s (that one before any hook sees it) — and runs the agent on
+  `CLAUDE_CODE_SUBAGENT_MODEL`, or its parent's model when that is unset or `inherit` (2.1.337
+  bundle; the same strings in 2.1.340). Model mix writes both variables. The mod routes a tag only
+  when it is exactly `CLAUDE_CODE_SUBAGENT_MODEL`'s value, and refuses every tag while the agent
+  would run on its parent's model, naming the variable; its Agent description says the choice is
+  off instead of listing models. A Workflow `{ model }` cannot be refused: Claude Code clears it first and logs
+  `Workflow agent model "<id>" ignored`.
+- **Other models Claude Code picks after the hook** (2.1.337, the strings in 2.1.323 and 2.1.340).
+  `CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL` (not empty or `inherit`) replaces the model of every agent
+  inside a Workflow run — Workflow `agent()` spawns (the event carries `workflow`) and Agent calls
+  their agents make — but not the main conversation's own agents. The hook cannot tell an Agent
+  call inside a Workflow from one any other agent makes (both carry only `parentAgentId`), so the
+  mod routes a tag on both only when it is exactly the variable's value, and the description says
+  so. Claude Code's own check (`pr()` in 2.1.335) refuses a model managed `deniedModels` matches or
+  `availableModels` does not admit, and the resolver then picks another model. The mod reads the
+  merged settings and each source (`$.settings.read`, `{ source: "policy" }` included) and refuses a
+  tag, or a new agent's clodex model, when a read fails, when any source reports `deniedModels`
+  (Claude Code keeps it only from managed policy) or a non-empty `modelOverrides`, or when any
+  `availableModels` does not hold the exact id the hook sets; it lists only admitted models in the
+  description. `modelOverrides` reaches `pr()` through its entitlement check: a model that
+  `modelOverrides` maps a Claude model the account is not entitled to onto is refused like that
+  model (`EJ()`/`D0()`), which a mod cannot predict without the account's entitlements. The rules are literal,
+  never a copy of Claude Code's prefix, case and decoration matching. Not handled: a runtime
+  fallback model (`--fallback-model`/`fallbackModel`) can still move an agent after repeated
+  overload or 404 errors, and managed settings that failed to load make Claude Code refuse every
+  model and run agents on their parent's (`pW()`), which a mod cannot see.
+- **A resumed agent.** Claude Code hands the hook the model the agent was started on. After the
+  hook, 2.1.334 and 2.1.335 first drop that model, silently, when Claude Code reads it as a retired
+  Claude model (`!S1(en(model))` in 2.1.335, `!AD(nn(model))` in 2.1.334; 2.1.323 and 2.1.325 keep
+  it), and the agent resumes on its parent's model. That reading canonicalises by substring, so
+  `clodex:requesty:anthropic/claude-sonnet-4-5` or an alias `my-claude-3-opus` is dropped; maps `4.1`
+  to `4-1`; puts `claude-` in front of a bare name on a session that talks to Anthropic directly (proxy
+  mode), so `sonnet-4-5` is dropped; and reverse-maps through `modelOverrides`. The retired list
+  changes with each release, so the mod reads the shape (`resumeDropsModel`, `tag.ts`): it refuses
+  to resume an agent on a clodex route whose key holds `claude` in any case, or that `claude-` in
+  front makes a stock Claude id, saying to start a new agent. A new agent on such a route still
+  routes, with a toast saying it cannot be resumed. A model Claude Code keeps goes through the
+  resolver again, so every rule above applies to a resume of an agent on a clodex route: the force
+  switch and the settings exactly as for a tag, and the Workflow model whenever it is set, because a
+  resume event does not say whether the agent was started inside a Workflow run (stricter than
+  2.1.335 needs: its resume never applies the Workflow model). A refused resume says which setting
+  refused it and that the agent was not resumed. The version-proof alternative, not built: the
+  gateway remembers the route each `x-claude-code-agent-id` was first served on and refuses that agent
+  on any other. A tag in the resumed agent's message is read through `deliveredMessage`
+  (`tag.ts`): another agent's SendMessage reaches the hook as `<agent-message from="…">`.
+- **Names Claude Code reads as its own** (`resolverMeaning`, `tag.ts`). Set as an agent's model,
+  `inherit` runs it on its parent's model, `sonnet`, `opus`, `haiku`, `fable`, `best` and `opusplan`
+  (with `[1m]`) on a Claude model, and four retired Opus 4 ids on the current Opus (`hQn()`/`LH()`,
+  the same lists in 2.1.323 – 2.1.335). The standalone endpoint serves a custom provider's model ids
+  verbatim, so it can serve a key by such a name. The mod refuses a tag for one, naming another key
+  of the same route (the canonical `clodex:<provider>:<model>` id, which that catalog also
+  serves), never advertises or suggests one, and `tool.call` never turns one into a tag. The catalog
+  keeps serving them: non-Claude-Code clients send the bare id as it is.
+- **The window seed.** `CLAUDE_CODE_MAX_CONTEXT_TOKENS` is clodex's only while `CLODEX_MOD_SEED`
+  equals it; the launcher claims the variable only while it is unset, in any spelling on Windows
+  (as `claimGatewayHintHeaders`), or when the launch itself wrote it for its launch model
+  (`buildChildEnv`), and the mod's `session.start`/`PostModelSwitch` hooks move both to the main
+  model's window. A caller's own value, even one equal to the seed, is never marked, so neither the
+  mod nor a nested launch's scrub touches it. Subagents compact at the
+  session's value.
+- **Launch-time patch check** (`runLaunchPatchCheck`): silent when the mod is loaded (actually
+  materialised: a launch whose mod folder could not be written keeps the old prompt); when the
+  binary is patched, silent if current and one notice if made for an older configuration;
+  otherwise as before, except that an AOT build is never offered a patch.
+- **Wrapper notices.** A server that answers but published no bridge file (it predates the mod)
+  gets one stderr line on a chat launch. The VS Code fallback notice, which says to re-run
+  `clodex patch`, is not shown when the mod is loaded, again only once it is materialised.
+- **Known limit.** A plain `claude` started from the Bash tool inherits the session's mod variables
+  and window; only clodex launchers scrub them.
 
 ## Server discovery and the `clodex-claude` wrapper
 

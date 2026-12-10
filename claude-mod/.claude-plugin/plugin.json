@@ -1,0 +1,7 @@
+{
+  "name": "clodex-__CLODEX_MOD_ID__",
+  "version": "1.0.0",
+  "author": { "name": "clodex" },
+  "license": "MIT",
+  "description": "clodex: run Claude Code agents on the models a clodex gateway serves"
+}

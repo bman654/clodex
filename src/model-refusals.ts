@@ -3,6 +3,7 @@
 // from the mod's tag module, so the gateway and the mod refuse the same things the same way.
 import {
   AGENT_NOT_STARTED,
+  deliveredMessage,
   followUpTagText,
   malformedFollowUpText,
   malformedTagText,
@@ -110,43 +111,6 @@ function agentDirective(messages: Message[]): string | undefined {
   return textsOf(first).find(text => !text.startsWith(SYSTEM_REMINDER_PREFIX));
 }
 
-/** A fixed text Claude Code puts around a message it delivers to an agent that already exists. */
-interface DeliveryFrame { opening: string; ending: string }
-
-/**
- * The delivery frames the follow-up rule unwraps, copied from Claude Code 2.1.337 and present
- * unchanged in 2.1.340. Claude Code picks one by the message's origin (`ice()`), and has an exact
- * inverse for each (`Fjd`, `M_d`). A frame unknown here is not unwrapped, so a tag inside one is
- * not read: this list must grow when Claude Code adds a frame.
- */
-const DELIVERY_FRAMES: readonly DeliveryFrame[] = [
-  // `ous()`: a SendMessage from the main session, to a running, stopped or evicted agent.
-  {
-    opening: 'The coordinator sent a message while you were working:\n',
-    ending: '\n\nAddress this before completing your current task.',
-  },
-  // `trr()`: the user typing to an agent directly, running or stopped (a resume says it too).
-  {
-    opening: 'The user sent a new message while you were working:\n',
-    ending: '\n\nThis is how Claude Code surfaces messages the user sends mid-turn \u2014 within the running '
-      + 'turn, often alongside the next tool result, rather than as a separate conversation turn. Address the '
-      + 'message above as you continue this turn.',
-  },
-];
-
-/**
- * The message a framed text carries, or `undefined` when `text` is not exactly one known frame.
- * Both the opening and the ending must be present, so a pasted opening alone is not a frame.
- */
-function unframe(text: string): string | undefined {
-  for (const { opening, ending } of DELIVERY_FRAMES) {
-    if (text.length >= opening.length + ending.length && text.startsWith(opening) && text.endsWith(ending)) {
-      return text.slice(opening.length, text.length - ending.length);
-    }
-  }
-  return undefined;
-}
-
 const REMINDER_WITH_ID = /^<system-reminder id="([0-9a-f]{16,32})">\n/;
 const REMINDER_OPEN = '<system-reminder>\n';
 const REMINDER_CLOSE = '\n</system-reminder>';
@@ -170,9 +134,10 @@ function unwrapReminder(text: string): string | undefined {
 /**
  * Later messages to an existing agent (a SendMessage, a resume, the user typing to it): every text
  * block of the latest user message, when that is not the agent's first message. Tool results are
- * never read. A text that is exactly a known delivery frame, bare or inside one of Claude Code's
- * reminder wrappers, gives the message it carries; any other reminder is skipped; plain text is read
- * as it is, since a resume with no origin delivers the message unframed.
+ * never read. A text that is exactly a known delivery frame or agent-message wrapper
+ * (`deliveredMessage`, the reading the mod applies to a resumed agent's message), bare or inside one
+ * of Claude Code's reminder wrappers, gives the message it carries; any other reminder is skipped;
+ * plain text is read as it is, since a resume with no origin delivers the message unframed.
  */
 function followUpDirectives(messages: Message[]): string[] {
   let index = messages.length - 1;
@@ -182,12 +147,12 @@ function followUpDirectives(messages: Message[]): string[] {
   for (const text of textsOf(messages[index]!)) {
     const wrapped = unwrapReminder(text);
     if (wrapped !== undefined) {
-      const message = unframe(wrapped);
+      const message = deliveredMessage(wrapped);
       if (message !== undefined) directives.push(message);
       continue;
     }
     if (text.startsWith(SYSTEM_REMINDER_PREFIX)) continue;
-    directives.push(unframe(text) ?? text);
+    directives.push(deliveredMessage(text) ?? text);
   }
   return directives;
 }
@@ -233,7 +198,7 @@ function sameModel(tagged: string, running: string, identify: RouteIdentity): bo
  * Out of its reach: a tagged workflow agent with no mod in the session (it would have to unwrap the
  * workflow frame, which is what made an earlier text-searching rule reject routed agents); a
  * queued message Claude Code folds into a tool result's content, which is never read; and any
- * delivery frame not in `DELIVERY_FRAMES`.
+ * delivery frame `deliveredMessage` does not know.
  */
 export function tagBackstopRefusal(
   body: { model?: unknown; messages?: unknown },

@@ -112,6 +112,17 @@ export interface UserPreferences {
    * hand-edited value is parsed, and anything else means `off`.
    */
   contextGuard?: unknown;
+  /**
+   * `"off"` (or `false`, `"0"`, `"no"`, any case) stops every launcher from loading clodex's Claude
+   * Code mod; `CLODEX_CLAUDE_MOD` with the same values does it for one process and wins over this.
+   * The rollback that needs no downgrade. Read by `readModSwitch`.
+   */
+  claudeMod?: string | boolean;
+  /**
+   * The context window a session gets when its main model is not a clodex model, and so the window
+   * clodex subagents compact at. Defaults to the largest window the gateway serves.
+   */
+  baseWindow?: number;
   server?: {
     savedPassword?: string;
     /** Provider ids exposed by `clodex server`. */

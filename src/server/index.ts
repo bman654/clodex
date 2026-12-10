@@ -43,6 +43,8 @@ import {
 } from './prompts.js';
 import { createGatewayModelCatalog } from './models.js';
 import { startServer } from './router.js';
+import { materialiseShippedClaudeMod } from '../claude-mod-package.js';
+import { publishGatewayBridge, standaloneBridgeRoutes } from '../gateway-bridge.js';
 import {
   filterServerModelsByFavorites,
   filterServerModelsByProviders,
@@ -533,12 +535,13 @@ export async function runServerCommand(options: ServerCommandOptions = {}): Prom
   const webSocketDiagnosticsLogPath = options.wsDiagnostics
     ? getSessionLogPath('server-websocket-diagnostics', 'jsonl')
     : undefined;
+  const catalog = createGatewayModelCatalog(models, gateway, modelAliases, openAiModelAliases);
   const server = await startServer({
     host,
     port: options.port ?? DEFAULT_SERVER_PORT,
     apiKey,
     serverPassword,
-    catalog: createGatewayModelCatalog(models, gateway, modelAliases, openAiModelAliases),
+    catalog,
     gateway,
     aliasNames: new Set(modelAliases.map(alias => alias.name)),
     openAiAliasNames: new Set(openAiModelAliases.map(alias => alias.name)),
@@ -594,7 +597,12 @@ export async function runServerCommand(options: ServerCommandOptions = {}): Prom
     });
   }
 
+  // Agents in Claude Code sessions bridged to this server choose its models through clodex's mod.
+  materialiseShippedClaudeMod();
+  const bridge = publishGatewayBridge('endpoint', server.port, 'exact', standaloneBridgeRoutes(catalog, modelAliases));
+
   await waitForShutdown();
+  bridge?.remove();
   if (!noDiscovery) unregisterServerRuntimeState();
   await server.close();
   return 0;

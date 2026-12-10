@@ -20,6 +20,7 @@ import {
   type RouteIdentity,
 } from '../model-refusals.js';
 import { passesWithoutRoute } from '../../claude-mod/hooks/tag.js';
+import { publishGatewayBridge, withBridgeRefusals } from '../gateway-bridge.js';
 import { emitParentNotice } from '../parent-notice.js';
 import {
   outageRetryDelayMs,
@@ -1216,6 +1217,7 @@ export async function startHttpProxy(options: HttpProxyOptions): Promise<HttpPro
       options.debugLogPath,
       options.webSocketDiagnosticsLogPath,
       options.modelAliases,
+      { publishBridge: false },
     );
   }
   const adapterAgent = adapter ? new http.Agent({ keepAlive: true }) : undefined;
@@ -1664,6 +1666,13 @@ export async function startHttpProxy(options: HttpProxyOptions): Promise<HttpPro
   // Without this the passthrough falls back to https.globalAgent, whose pool is
   // shared with every other https client in the process and outlives close().
   anthropicAgent ??= createPassthroughAgent();
+  // The routes are the adapter's: it is what serves or refuses every id the MITM routes to it. A
+  // saved name the MITM refuses itself, before the adapter (an alias whose target is not a
+  // favourite, a saved spelling), is listed as refused.
+  const bridge = publishGatewayBridge('proxy', address.port, 'route-id', withBridgeRefusals(
+    adapter?.bridgeRoutes ?? new Map(),
+    new Map([...reservedModelIds].filter(id => !routesById.has(id)).map(id => [id, undefined] as const)),
+  ));
 
   return {
     host: options.host ?? '127.0.0.1',
@@ -1684,6 +1693,7 @@ export async function startHttpProxy(options: HttpProxyOptions): Promise<HttpPro
       connectTunnelAgents.clear();
       anthropicAgent?.destroy();
       adapter?.close();
+      bridge?.remove();
     },
   };
 }
