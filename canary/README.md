@@ -57,16 +57,19 @@ an `aot-unpatchable` release with no mod verdict is tested once for its mod. `--
 `--retriage` re-test a release whatever it holds, but never one older than 2.1.324.
 
 The run tests the first candidate that is owed a verdict **and** has a build for this Mac. When this
-Mac's build of a release is not published yet, nothing is recorded and nothing is posted: the release
-is not a verdict, and nobody can update this Mac to it either. The run moves on to the other
+Mac's build of a release is not published yet — the registry does not list it, or lists it but its
+tarball still answers 404 — nothing is recorded and nothing is posted: the release is not a verdict,
+and nobody can update this Mac to it either. Any other download failure (the registry unreachable, an
+integrity mismatch, a tarball without the binary) fails the run as before. The run moves on to the other
 candidate, and the next hourly run looks again. There is no grace period and no timeout: a release
 whose build for this Mac never appears stops being a candidate when the dist-tags move on.
 
 ## The mod leg
 
-`scripts/packed-gate.sh --from-commit <the commit the canary built> --claude <this Mac's build of the
-release>`, run from the canary's clone after it is synced to `origin/main` and built. The packed gate
-packs that commit, installs the tarball into a scratch prefix, and launches the real Claude Code only
+`scripts/packed-gate.sh --from-commit <the commit the canary synced to> --claude <this Mac's build
+of the release>`, run from the canary's clone after it is synced to `origin/main`. The canary does
+not build the clone: the gate exports that commit, installs and builds it, packs it, installs the
+tarball into a scratch prefix, and launches the real Claude Code only
 against a local stub upstream, with scratch homes and its keychain/browser shim first on PATH.
 
 The result is recorded as `.versions[<version>].mod` (and mirrored in `.versions[<version>].status`):
@@ -78,31 +81,49 @@ they outlive the sandbox.
 | --- | --- | --- |
 | exit 0 with a passing `summary.json` | `pass` | one line in Slack |
 | exit 1 with a failing `mod-*` leg and a passing structural leg in `summary.json` | `fail` | Slack alert, and an investigation (below) |
-| exit 1 whose summary fails only outside the `mod-*` legs (the install during an npm outage, say), exit 2 (setup error), a timeout, anything else | `error` | one `:warning:` line the first time; retried after `CANARY_ERROR_RETRY_HOURS` |
+| exit 1 whose summary fails only outside the `mod-*` legs (the install during an npm outage, say), exit 2 (setup error, including a commit that does not build), a timeout, anything else | `error` | one `:warning:` line the first time; retried after `CANARY_ERROR_RETRY_HOURS` |
 
 Only a failing `mod-*` leg is evidence about the mod. A gate that never got that far says nothing
 about it, so it is never a page. A `fail` always pages: nothing asks npm whether clodex has shipped
 the mod any more.
 
-The gate's ceiling, `CANARY_MOD_TIMEOUT` (1800 s), is added to the 60 minutes the rest of a run is
-allowed before its lock counts as stuck, so `CANARY_LOCK_STALE_MIN` defaults to 91.
+`CANARY_LOCK_STALE_MIN` is how long a run normally takes at most: 60 minutes for the sync and the
+download with its retries, plus the gate's ceiling, `CANARY_MOD_TIMEOUT` (1800 s), so 91 by default.
+A lock whose owner has died is taken over only once it is that old. A lock held by a live canary run
+is never taken over; past that age the canary only says how long the run has held it, which is not
+proof that it hung.
 
 ## What it posts
 
-Exactly one message per tested release. None of them mentions patching or platform builds.
+One message per verdict, plus at most one first-error warning before it: a release whose gate could
+not run gets that warning once, and then the message of the verdict it eventually gets. None of them
+mentions patching or platform builds.
 
 - **pass:** `:white_check_mark: clodex canary: Claude Code *2.1.346* works with clodex's mod on this
   Mac (darwin-arm64), tested against clodex main `abcd1234`.`
-- **fail:** leads with what to do — *you are already on it* (clodex launches may be broken) or *do
-  not update to it yet* — then the failed checks, what the investigation is doing (or why there is
-  none), and the run log, gate records and gate log paths.
+- **fail:** leads with what to do — *you are already on it* (your clodex launches may be affected) or
+  *do not update to it yet* — then the failed checks, what the investigation is doing (or why there
+  is none), that the failure was found testing clodex main `<sha>` rather than your installed clodex
+  release, and the run log, gate records and gate log paths. Which Claude Code you are on comes from
+  `~/.local/bin/claude`'s link target, and only when that is an x.y.z version; otherwise the alert
+  says it is unknown.
 - **error:** one `:warning:` line saying the mod could not be tested, what the gate reported, when it
   retries, and the gate log. It is sent for the **first** error a release gets only. A retry that
   errors again has nothing new to say, and a gate that stays broken still surfaces once with every
   new release, roughly daily. A retry that passes posts the pass line.
 
-Messages about the canary itself (it broke, it is stuck, the network is down, a newer release is
-held off behind a running investigation) still go out on their own cadence (`warn_persisting`).
+**No message is lost.** A verdict's message is composed first and saved with the verdict, in the
+same write, as `.notices[<version>]` in `state.json`: `text`, `delivered: false`. It is then sent,
+and marked delivered only once Slack has taken it. Every run starts by sending any message still
+owed, before it can exit early or hold off behind an investigation, and without running the gate
+again. `--no-slack` is not delivery: the message stays owed to the next run that may post. A run
+that dies after Slack took a message but before marking it sends it again: at least once. A release
+recorded before the outbox existed has no entry and counts as delivered, so upgrading replays
+nothing; the retired AOT outbox, `.aotNotices`, is not read.
+
+Messages about the canary itself (it broke, a run has held its lock unusually long, the network is
+down, a newer release is held off behind a running investigation) go out directly, on their own
+cadence (`warn_persisting`).
 
 ## The investigation thread
 

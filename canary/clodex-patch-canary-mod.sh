@@ -4,8 +4,8 @@
 #
 # Sourced by clodex-patch-canary.sh (and, through it, by the self-test). From Claude Code 2.1.324 on,
 # clodex's launchers load a Claude Code mod (`claude-mod/`) with `--plugin-dir`, and that mod is the
-# only thing the canary tests: scripts/packed-gate.sh, from the clodex commit the canary built,
-# against that release's build for this Mac. The packed gate installs the packed tarball into a
+# only thing the canary tests: scripts/packed-gate.sh, which builds and packs the clodex commit the
+# canary synced to, against that release's build for this Mac. The gate installs the tarball into a
 # scratch prefix and launches the real Claude Code against a local stub upstream only, with scratch
 # homes and its keychain/browser shim first on PATH, so nothing signs in and nothing real is touched.
 #
@@ -25,7 +25,7 @@ CANARY_MOD_MIN_CC="${CANARY_MOD_MIN_CC:-2.1.324}"
 # that each carry their own 180 s limit.
 CANARY_MOD_TIMEOUT="${CANARY_MOD_TIMEOUT:-1800}"
 # How long a release whose mod leg could not run waits before the canary tries it again. Long enough
-# that an npm outage or a broken gate does not cost a build and a 200 MB download every hour.
+# that an npm outage or a broken gate does not cost a gate run and a 200 MB download every hour.
 CANARY_ERROR_RETRY_HOURS="${CANARY_ERROR_RETRY_HOURS:-6}"
 
 # version_ge <a> <b>: a >= b for x.y.z versions. A prerelease sorts below its release. Anything that
@@ -162,8 +162,20 @@ mod_failed_checks() { printf '%s' "${MOD_FAILED:-[]}" | jq -r 'if length == 0 th
 
 # ------------------------------------------------------------------ the messages
 #
-# One message per tested release, composed here and posted by announce_verdict. Each is about the
-# mod on this Mac and nothing else.
+# One message per verdict (plus, at most, one warning the first time a release's gate could not run),
+# composed here, saved with the verdict and sent by deliver_notice. Each is about the mod on this Mac
+# and nothing else.
+
+# The Claude Code version this Mac runs: the basename of what ~/.local/bin/claude links to, when that
+# is an x.y.z version (the native installer links it to .../versions/<version>). Anything else —
+# no link, a link named something else — is `unknown`, never a guess.
+installed_claude_version() {
+  local target
+  target="$(readlink "$HOME/.local/bin/claude" 2>/dev/null || true)"
+  target="${target%/}"
+  target="${target##*/}"
+  if printf '%s' "$target" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+'; then printf '%s' "$target"; else printf unknown; fi
+}
 
 # Reads VERSION, MAIN_SHA.
 pass_notification_text() {
@@ -172,22 +184,24 @@ pass_notification_text() {
 }
 
 # Reads VERSION, INSTALLED_VERSION, MOD_FAILED, MOD_DIR, NEXT_STEP, MAIN_SHA, MAIN_SUBJECT, RUN_LOG.
-# What to do comes first: whether you are already on the release, or should not update to it.
+# What to do comes first: whether you are already on the release, or should not update to it. What
+# failed is clodex main's mod, which is what the gate built; the release you have installed was not
+# tested, and the message says so.
 fail_notification_text() {
-  local platform head failed
+  local platform head failed sha="${MAIN_SHA:0:8}"
   platform="$(host_platform)" || return 1
   failed="$(mod_failed_checks)" || return 1
   if [ "$INSTALLED_VERSION" = "$VERSION" ]; then
-    head=":rotating_light: clodex canary: *you are already on Claude Code $VERSION, and clodex's mod fails with it* on this Mac ($platform). clodex loads the mod whenever it launches Claude Code, so clodex launches may be broken for you until this is fixed."
+    head=":rotating_light: clodex canary: *you are already on Claude Code $VERSION, and clodex's mod fails with it* on this Mac ($platform), as built from clodex main \`$sha\`. clodex loads the mod whenever it launches Claude Code, so your clodex launches may be affected too."
   elif [ "$INSTALLED_VERSION" = unknown ] || [ -z "$INSTALLED_VERSION" ]; then
-    head=":rotating_light: clodex canary: *do not update Claude Code to $VERSION yet* — clodex's mod fails with it on this Mac ($platform)."
+    head=":rotating_light: clodex canary: *do not update Claude Code to $VERSION yet* — clodex's mod, as built from clodex main \`$sha\`, fails with it on this Mac ($platform). Which Claude Code you are on is unknown."
   else
-    head=":rotating_light: clodex canary: *do not update Claude Code to $VERSION yet* — clodex's mod fails with it on this Mac ($platform). You are on $INSTALLED_VERSION."
+    head=":rotating_light: clodex canary: *do not update Claude Code to $VERSION yet* — clodex's mod, as built from clodex main \`$sha\`, fails with it on this Mac ($platform). You are on $INSTALLED_VERSION."
   fi
   printf '%s\n' "$head
 Failed checks: $failed
 $NEXT_STEP
-Tested against clodex main \`${MAIN_SHA:0:8}\` — $MAIN_SUBJECT. Log: \`$RUN_LOG\` · gate records: \`$MOD_DIR/records\` · gate log: \`$MOD_DIR/packed-gate.log\`"
+Found testing clodex main \`$sha\` ($MAIN_SUBJECT), not your installed clodex release. Log: \`$RUN_LOG\` · gate records: \`$MOD_DIR/records\` · gate log: \`$MOD_DIR/packed-gate.log\`"
 }
 
 # Reads VERSION, MOD_EXIT, MOD_FAILED, MOD_DIR. Sent for the first error a release gets, never for

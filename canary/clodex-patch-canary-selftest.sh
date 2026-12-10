@@ -165,6 +165,39 @@ prompt_lacks "the prompt has no platform matrix" "MATRIX"
 prompt_lacks "the prompt sends nobody to patch anchors" "anchor"
 prompt_lacks "the prompt does not mention clodex patch" "clodex patch"
 
+# ------------------------------------------------- this Mac's download, and its installed version
+
+# A build the registry lists but whose tarball still answers 404 is "not published yet" (3), like
+# one the registry does not list; any other download failure is still fatal.
+fetch_case() { # fetch_case <label> <want rc=…> <listed yes|no> <http-code> <curl-exit>
+  # Names of their own: the stand-ins run inside fetch_platform_binary, whose locals would shadow
+  # common ones like `code`.
+  local fc_listed="$3" fc_code="$4" fc_rc="$5" got
+  got="$( ( WORK="$TMP/fetch-$RANDOM"; mkdir -p "$WORK"
+            registry_doc() { if [ "$fc_listed" = yes ]; then printf '{"versions":{"9.9.9":{"dist":{"tarball":"https://x/t.tgz"}}}}'
+                             else printf '{"versions":{}}'; fi; }
+            curl() { printf '%s' "$fc_code"; return "$fc_rc"; }
+            if fetch_platform_binary darwin-arm64 9.9.9 "$WORK/d" >/dev/null 2>&1; then echo rc=0; else echo "rc=$?"; fi
+          ) 2>/dev/null || echo rc=died )"
+  check "$1" "$2" "$got"
+}
+fetch_case "a build the registry does not list is not published yet" rc=3 no 000 0
+fetch_case "a listed build whose tarball answers 404 is not published yet" rc=3 yes 404 22
+fetch_case "a listed build whose download fails otherwise stops the run" rc=died yes 500 22
+fetch_case "a download that never got an answer stops the run" rc=died yes 000 6
+
+inst_case() { # inst_case <label> <link-target|NONE> <want>
+  local h="$TMP/inst-$RANDOM" got
+  mkdir -p "$h/.local/bin"
+  [ "$2" = NONE ] || ln -s "$2" "$h/.local/bin/claude"
+  got="$(HOME="$h" installed_claude_version)"
+  check "$1" "$3" "$got"
+}
+inst_case "an installed version is the x.y.z the link points at" /x/versions/2.1.341 2.1.341
+inst_case "a link to a folder path with a trailing slash still names its version" /x/versions/2.1.341/ 2.1.341
+inst_case "a link named anything else is an unknown version" /x/claude-current unknown
+inst_case "no link is an unknown version" NONE unknown
+
 # ------------------------------------------------------------ investigation thread liveness
 #
 # The thread-liveness rule the whole deferral depends on, driven through the real inflight_status()
@@ -537,7 +570,7 @@ held "the sandbox sweep keeps the in-flight and the unconfirmed investigation's 
 # The helpers above are tested one by one, which cannot show that a real run ever reaches them.
 # These cases run the script's own option parsing and main flow in a child shell, with every
 # external effect replaced by a stand-in that records what reached it: the registry (REGISTRY
-# <package>), this Mac's download (FETCH <platform> <version>), the clone and build (SYNC, BUILD),
+# <package>), this Mac's download (FETCH <platform> <version>), the clone (SYNC; the gate builds it),
 # the packed gate (GATE <version> <commit>), GitHub (CURL), Slack (slack.log, one `SLACK ` line
 # starting each message), and T3 Code (t3calls.log; the prompt a thread was started with is in
 # prompt.txt). `docker`, a probe script and the clone's dist/cli.js are booby-trapped: anything that
@@ -593,7 +626,8 @@ run_packed_gate() {
 real_state_fingerprint() { printf stable; }
 sync_repo() { printf 'SYNC\n' >> "$ROOT/calls.log"; MAIN_SHA=0123456789abcdef0123456789abcdef01234567; MAIN_SUBJECT=fixture; }
 resolve_node_bin_dir() { dirname "$(command -v node)"; }
-build_repo() { printf 'BUILD\n' >> "$ROOT/calls.log"; }
+# MF_NOW, when set, is the clock in epoch seconds.
+now_epoch() { if [ -n "${MF_NOW:-}" ]; then printf '%s\n' "$MF_NOW"; else date +%s; fi; }
 fetch_tested_commit() { :; }
 curl() { printf 'CURL\n' >> "$ROOT/calls.log"; printf '%s\n' "${MF_PRS:-[]}"; }
 cat > "$T3_BIN" <<'FAKE'
@@ -657,7 +691,7 @@ EMPTY_STATE='{"versions":{},"inflight":null,"deferred":{}}'
 MF_VERSION=2.1.346 mf_run new "$EMPTY_STATE" '[]'
 [ "$MF_RC" -eq 0 ] && [ "$(mf_calls '^FETCH ')" -eq 1 ] && grep -qx "FETCH $HOST_P 2.1.346" "$MF_ROOT/calls.log" &&
   [ "$(mf_calls '^GATE ')" -eq 1 ] && grep -q "^GATE 2.1.346 $SHA .*/mod/$HOST_P/claude$" "$MF_ROOT/calls.log" &&
-  grep -qx SYNC "$MF_ROOT/calls.log" && grep -qx BUILD "$MF_ROOT/calls.log" && r=0 || r=1
+  grep -qx SYNC "$MF_ROOT/calls.log" && r=0 || r=1
 mf_check "(a) a new release fetches this Mac's build once and runs the gate on it" "$r"
 [ "$(mf_calls '^DOCKER')" -eq 0 ] && [ "$(mf_calls '^PROBE')" -eq 0 ] && [ "$(mf_calls '^CLODEX')" -eq 0 ] &&
   [ "$(grep '^REGISTRY ' "$MF_ROOT/calls.log" | sort -u)" = "REGISTRY @anthropic-ai/claude-code" ] && r=0 || r=1
@@ -697,7 +731,7 @@ FAIL_MSG="$(sed 's/^SLACK //' "$MF_ROOT/slack.log")"
   [ -f "$(mf_state '.versions["2.1.346"].sandbox')/mod/$HOST_P/claude" ] && r=0 || r=1
 mf_check "(c) a mod failure pages, starts an investigation and keeps the binary it failed on" "$r"
 case "$FAIL_MSG" in
-  ":rotating_light: clodex canary: *do not update Claude Code to 2.1.346 yet* — clodex's mod fails with it on this Mac ($HOST_P). You are on 2.1.341."*"Failed checks: mod-1-ab12: routed tag"*"A T3 Code thread is now investigating"*"gate records: \`$MF_ROOT/state/mod/2.1.346-"*) r=0 ;;
+  ":rotating_light: clodex canary: *do not update Claude Code to 2.1.346 yet* — clodex's mod, as built from clodex main \`01234567\`, fails with it on this Mac ($HOST_P). You are on 2.1.341."*"Failed checks: mod-1-ab12: routed tag"*"A T3 Code thread is now investigating"*"Found testing clodex main \`01234567\` (fixture), not your installed clodex release."*"gate records: \`$MF_ROOT/state/mod/2.1.346-"*) r=0 ;;
   *) r=1 ;;
 esac
 mf_check "(c) the alert leads with what to do, then the failed checks and the investigation" "$r"
@@ -833,13 +867,13 @@ FAILED_STATE="$(jq -n -c --arg sha "$TESTED_SHA" '{versions: {"2.1.346": {status
   inflight: null, deferred: {}}')"
 MF_VERSION=2.1.346 MF_PRS="[$(pr 7 fix/patch-cc-2.1.346 2026-10-30T12:00:00Z "$UNFETCHED_SHA")]" \
   mf_run reopen "$FAILED_STATE" '[]'
-[ "$MF_RC" -eq 0 ] && grep -qx BUILD "$MF_ROOT/calls.log" && [ "$(mf_slacks)" -eq 1 ] &&
+[ "$MF_RC" -eq 0 ] && grep -qx SYNC "$MF_ROOT/calls.log" && [ "$(mf_slacks)" -eq 1 ] &&
   [ "$(mf_state '.versions["2.1.346"].status')" = pass ] && r=0 || r=1
 mf_check "an hourly run re-tests the failing newest release once a canary fix has merged" "$r"
 
 MF_VERSION=2.1.346 MF_PRS="[$(pr 7 fix/patch-cc-2.1.346 2026-10-31T12:00:00Z "$OLD_FIX_SHA")]" \
   mf_run stale-fix "$FAILED_STATE" '[]'
-[ "$MF_RC" -eq 0 ] && grep -qx CURL "$MF_ROOT/calls.log" && ! grep -qx BUILD "$MF_ROOT/calls.log" &&
+[ "$MF_RC" -eq 0 ] && grep -qx CURL "$MF_ROOT/calls.log" && ! grep -qx SYNC "$MF_ROOT/calls.log" &&
   [ "$(mf_state '.versions["2.1.346"].status')" = fail ] && r=0 || r=1
 mf_check "an hourly run leaves the release failing when no fix merged since" "$r"
 
@@ -919,11 +953,11 @@ MARKED_STATE="$(jq -n -c --arg sha "$TESTED_SHA" '{versions: {"2.1.346": {status
   uncertainLaunch: {version: "2.1.345", threadTitle: "clodex canary 2.1.345 202610300000"},
   inflight: null, deferred: {}}')"
 MF_VERSION=2.1.346 MF_MOD_RC=1 MF_LIST_FAIL=1 mf_run marked "$MARKED_STATE" '[]'
-[ "$MF_RC" -eq 0 ] && ! grep -qx BUILD "$MF_ROOT/calls.log" && ! grep -qx start "$MF_ROOT/t3calls.log" &&
+[ "$MF_RC" -eq 0 ] && ! grep -qx SYNC "$MF_ROOT/calls.log" && ! grep -qx start "$MF_ROOT/t3calls.log" &&
   [ "$(mf_state '.uncertainLaunch.version')" = 2.1.345 ] && r=0 || r=1
 mf_check "a release held back by an unconfirmed launch is not re-tested while T3 Code is unreachable" "$r"
 MF_VERSION=2.1.346 MF_MOD_RC=1 mf_run marked KEEP KEEP
-[ "$MF_RC" -eq 0 ] && grep -qx BUILD "$MF_ROOT/calls.log" && grep -qx start "$MF_ROOT/t3calls.log" &&
+[ "$MF_RC" -eq 0 ] && grep -qx SYNC "$MF_ROOT/calls.log" && grep -qx start "$MF_ROOT/t3calls.log" &&
   [ "$(mf_state '.uncertainLaunch')" = null ] && [ "$(mf_state '.inflight.version')" = 2.1.346 ] && r=0 || r=1
 mf_check "once T3 Code answers and the launch never happened, the held release gets its own" "$r"
 MF_VERSION=2.1.346 MF_MOD_RC=1 MF_LIST_FAIL=1 mf_run marked-new \
@@ -973,6 +1007,76 @@ MF_NEXT=2.1.347 MF_VERSION=2.1.346 mf_run error-next "$ERROR_NEXT_STATE" '[]'
 [ "$MF_RC" -eq 0 ] && [ "$(mf_state '.versions["2.1.346"].status')" = pass ] &&
   [ "$(mf_state '.versions["2.1.347"].status')" = error ] && r=0 || r=1
 mf_check "a next release waiting on an error retry lets latest be tested" "$r"
+
+# ---------------------------------------------------- the error retry boundary, on a fixed clock
+E0=1796000000
+ERR_STATE="$(jq -n -c --argjson e "$E0" '{versions: {"2.1.346": {status: "error", atEpoch: $e,
+  mod: {status: "error", atEpoch: $e, paged: false}}}, inflight: null, deferred: {}}')"
+MF_NOW=$((E0 + 6 * 3600 - 1)) MF_VERSION=2.1.346 mf_run boundary "$ERR_STATE" '[]'
+[ "$MF_RC" -eq 0 ] && [ "$(mf_calls '^GATE ')" -eq 0 ] && [ "$(mf_calls '^FETCH ')" -eq 0 ] &&
+  grep -q "2.1.346's mod leg could not run 5h ago — retrying in 1h" "$MF_ROOT/out.log" && r=0 || r=1
+mf_check "an error is not retried one second before its cadence is up" "$r"
+MF_NOW=$((E0 + 6 * 3600)) MF_VERSION=2.1.346 mf_run boundary KEEP KEEP
+[ "$MF_RC" -eq 0 ] && [ "$(mf_calls '^GATE ')" -eq 1 ] && [ "$(mf_state '.versions["2.1.346"].mod.status')" = pass ] && r=0 || r=1
+mf_check "an error is retried exactly when its cadence is up" "$r"
+
+# ------------------------------------------------------------- the outbox: no message is lost
+# Slack down when a failure is found: the alert is saved with the verdict, owed, and sent by the next
+# run — while the investigation it started is still working — without a second gate or thread.
+MF_VERSION=2.1.346 MF_MOD_RC=1 MF_SLACK_FAIL=1 mf_run outbox-fail "$EMPTY_STATE" '[]'
+OWED_TEXT="$(mf_state '.notices["2.1.346"].text')"
+[ "$MF_RC" -eq 0 ] && [ ! -s "$MF_ROOT/slack.log" ] && [ "$(mf_calls '^GATE ')" -eq 1 ] &&
+  grep -qx start "$MF_ROOT/t3calls.log" && [ "$(mf_state '.notices["2.1.346"].delivered')" = false ] &&
+  case "$OWED_TEXT" in ":rotating_light: clodex canary: *do not update Claude Code to 2.1.346 yet*"*) true ;; *) false ;; esac &&
+  r=0 || r=1
+mf_check "a failure alert Slack did not take is saved, owed, with the verdict" "$r"
+MF_VERSION=2.1.346 MF_MOD_RC=1 mf_run outbox-fail KEEP KEEP
+[ "$MF_RC" -eq 0 ] && [ "$(mf_calls '^GATE ')" -eq 0 ] && ! grep -qx start "$MF_ROOT/t3calls.log" &&
+  [ "$(mf_slacks)" -eq 1 ] && [ "$(sed 's/^SLACK //' "$MF_ROOT/slack.log")" = "$OWED_TEXT" ] &&
+  [ "$(mf_state '.notices["2.1.346"].delivered')" = true ] && [ "$(mf_state '.inflight.version')" = 2.1.346 ] && r=0 || r=1
+mf_check "the next run sends the owed alert, without a second gate or investigation" "$r"
+MF_VERSION=2.1.346 MF_MOD_RC=1 mf_run outbox-fail KEEP KEEP
+[ "$MF_RC" -eq 0 ] && [ ! -s "$MF_ROOT/slack.log" ] && r=0 || r=1
+mf_check "a delivered alert is not sent again" "$r"
+
+MF_VERSION=2.1.346 MF_SLACK_FAIL=1 mf_run outbox-pass "$EMPTY_STATE" '[]'
+[ "$MF_RC" -eq 0 ] && [ "$(mf_state '.notices["2.1.346"].delivered')" = false ] && r=0 || r=1
+mf_check "a pass message Slack did not take is owed" "$r"
+MF_VERSION=2.1.346 MF_SLACK_FAIL=1 mf_run outbox-pass KEEP KEEP
+[ "$MF_RC" -eq 0 ] && [ "$(mf_state '.notices["2.1.346"].delivered')" = false ] && [ "$(mf_calls '^GATE ')" -eq 0 ] && r=0 || r=1
+mf_check "it stays owed while Slack is still down, without a re-test" "$r"
+MF_VERSION=2.1.346 mf_run outbox-pass KEEP KEEP
+[ "$MF_RC" -eq 0 ] && [ "$(mf_calls '^GATE ')" -eq 0 ] && [ "$(mf_slacks)" -eq 1 ] &&
+  grep -q '^SLACK :white_check_mark: clodex canary: Claude Code \*2.1.346\* works' "$MF_ROOT/slack.log" &&
+  [ "$(mf_state '.notices["2.1.346"].delivered')" = true ] && r=0 || r=1
+mf_check "a later run sends the owed pass message once, without a re-test" "$r"
+
+# --no-slack is not delivery.
+MF_VERSION=2.1.346 MF_ARGS=--no-slack mf_run outbox-noslack "$EMPTY_STATE" '[]'
+[ "$MF_RC" -eq 0 ] && [ ! -s "$MF_ROOT/slack.log" ] && [ "$(mf_state '.notices["2.1.346"].delivered')" = false ] &&
+  grep -q 'slack (suppressed, stays owed): :white_check_mark:' "$MF_ROOT/out.log" && r=0 || r=1
+mf_check "--no-slack leaves the message owed" "$r"
+MF_VERSION=2.1.346 MF_ARGS=--no-slack mf_run outbox-noslack KEEP KEEP
+[ "$MF_RC" -eq 0 ] && [ ! -s "$MF_ROOT/slack.log" ] && [ "$(mf_state '.notices["2.1.346"].delivered')" = false ] && r=0 || r=1
+mf_check "a --no-slack run does not deliver an owed message either" "$r"
+MF_VERSION=2.1.346 mf_run outbox-noslack KEEP KEEP
+[ "$MF_RC" -eq 0 ] && [ "$(mf_slacks)" -eq 1 ] && [ "$(mf_state '.notices["2.1.346"].delivered')" = true ] && r=0 || r=1
+mf_check "the next run that may post sends it" "$r"
+
+# A release recorded before the outbox existed has nothing owed: upgrading replays nothing, and an
+# undelivered notice in the retired AOT outbox stays ignored.
+LEGACY_STATE="$(printf '%s' "$REAL_345_STATE" | jq -c '.aotNotices["2.1.345"] = {text: "old AOT notice", delivered: false}
+  | .versions["2.1.344"] = {status: "fail", atEpoch: 1, mod: {status: "fail", paged: true}}')"
+MF_NEXT=2.1.345 MF_VERSION=2.1.341 mf_run outbox-legacy "$LEGACY_STATE" '[]'
+[ "$MF_RC" -eq 0 ] && [ ! -s "$MF_ROOT/slack.log" ] && [ "$(mf_calls '^GATE ')" -eq 0 ] &&
+  [ "$(mf_state '.' | jq -cS .)" = "$(printf '%s' "$LEGACY_STATE" | jq -cS .)" ] && r=0 || r=1
+mf_check "a legacy record with no outbox entry is never replayed, nor an old AOT notice" "$r"
+
+# An unversioned install link is reported as unknown, not as a version.
+MF_VERSION=2.1.346 MF_MOD_RC=1 MF_INSTALLED=claude-current mf_run fail-unknown "$EMPTY_STATE" '[]'
+grep -q 'Which Claude Code you are on is unknown' "$MF_ROOT/slack.log" && ! grep -q 'claude-current' "$MF_ROOT/slack.log" &&
+  r=0 || r=1
+mf_check "an install link that names no version is reported as unknown" "$r"
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

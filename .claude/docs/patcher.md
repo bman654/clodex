@@ -277,9 +277,9 @@ ones. Refusing beats guessing for that reason, not the other one.
   That asymmetry is why the failure was ELF-only, and why the probe must be run per format.
 
 `tests/bun-compiled-pointer.test.ts` covers the rules on hand-built ELF64 files. Only
-`scripts/probe-patch-mechanism.mjs`, run by hand against each format, covers a real 300 MB build, and
-nothing starts the result. (The release canary's container leg used to; the canary now tests only
-clodex's Claude Code mod, not `clodex patch`.)
+`scripts/probe-patch-mechanism.mjs`, run by hand against each format, covers a real 300 MB build,
+and nothing starts the result. (The release canary's container leg used to; the canary now tests
+only clodex's Claude Code mod, not `clodex patch`.)
 
 ## Module names and the read-only table parser (`bun-module-table.ts`)
 
@@ -330,15 +330,15 @@ relocates the Bun section and strands its old copy; that is independent of the r
   checks that the exact Claude Code compaction markers used by the runtime text-only guard still
   occur in that platform's extracted JavaScript. Both consumers import the same marker module. The
   hourly release canary used to run this probe against every platform build; it now tests only
-  clodex's Claude Code mod, so run the probe by hand, once per format. The probe fails on a missing marker or any `FAIL`, `SKIP`, missing or
-  duplicated patch site, and publishes **what the transforms produced** rather than the pristine
-  bytes — so the byte-for-byte readback also proves clodex's own emitted patch survives the
-  PE/ELF/Mach-O round trip. Read that precisely: since the write stopped rebuilding the blob, the
-  patched bytes never enter tweakcc's repack, so what the readback proves is that the container
-  RESIZE works on this format and that clodex's own publish round-trips. The
-  `blob-sized-as-planned` check pins the sizing arithmetic against the real repack. Anchors were
-  assumed platform-independent until Claude Code 2.1.238, where `PATCH 5: model picker options`
-  matched five builds and missed `linux-arm64`, `linux-arm64-musl` and `win32-arm64`.
+  clodex's Claude Code mod, so run the probe by hand, once per format. The probe fails on a missing
+  marker or any `FAIL`, `SKIP`, missing or duplicated patch site, and publishes **what the
+  transforms produced** rather than the pristine bytes — so the byte-for-byte readback also proves
+  clodex's own emitted patch survives the PE/ELF/Mach-O round trip. Read that precisely: since the
+  write stopped rebuilding the blob, the patched bytes never enter tweakcc's repack, so what the
+  readback proves is that the container RESIZE works on this format and that clodex's own publish
+  round-trips. The `blob-sized-as-planned` check pins the sizing arithmetic against the real repack.
+  Anchors were assumed platform-independent until Claude Code 2.1.238, where `PATCH 5: model picker
+  options` matched five builds and missed `linux-arm64`, `linux-arm64-musl` and `win32-arm64`.
 
   Two things it still cannot tell you: **that the patched binary runs**, and **that an anchor bound
   to the function it was aimed at** rather than a lookalike that also emits valid JavaScript. Only a

@@ -10,11 +10,12 @@
 #      still being investigated by a T3 Code thread. Releases older than 2.1.324 are not tested.
 #   3. downloads this Mac's build of the first release still owed a verdict. A build that has not
 #      been published yet is not a verdict: nothing is recorded and the next hourly run looks again.
-#   4. syncs a private clone of clodex to a freshly fetched origin/main, builds it, and runs the mod
-#      leg: scripts/packed-gate.sh against that build (clodex-patch-canary-mod.sh)
-#   5. posts one short Slack message with the verdict. A failure also starts ONE T3 Code thread, in
-#      a worktree of its own, to fix it and open a PR; a later run re-tests it once the fix merges
-#      (README)
+#   4. syncs a private clone of clodex to a freshly fetched origin/main and runs the mod leg:
+#      scripts/packed-gate.sh, which builds and packs that commit itself, against that build
+#      (clodex-patch-canary-mod.sh)
+#   5. saves one short Slack message with the verdict, then sends it; a message Slack did not take
+#      is sent by a later run. A failure also starts ONE T3 Code thread, in a worktree of its own,
+#      to fix it and open a PR; a later run re-tests it once the fix merges (README)
 #
 # It never installs Claude Code and never starts it itself: only the packed gate does, with scratch
 # homes and against a local stub upstream. It never writes to ~/.clodex or ~/.claude.
@@ -73,9 +74,6 @@ REAL_CLODEX_HOME="${CLODEX_HOME:-$HOME/.clodex}"
 
 # An investigation older than this is treated as abandoned so the canary can resume.
 CANARY_MAX_INFLIGHT_HOURS="${CANARY_MAX_INFLIGHT_HOURS:-24}"
-# Ceiling on each build step. A wedged run would otherwise hold the lock and silently stop every
-# later run from ever testing a release.
-CANARY_BUILD_TIMEOUT="${CANARY_BUILD_TIMEOUT:-900}"
 # CANARY_LOCK_STALE_MIN, when a held lock counts as stuck, is set once the mod leg's ceiling is
 # known: see below the libraries.
 CANARY_KEEP_LOGS="${CANARY_KEEP_LOGS:-200}"
@@ -94,6 +92,13 @@ CANARY_KEEP_SANDBOXES="${CANARY_KEEP_SANDBOXES:-2}"
 # `fail` carries the investigation and the sandbox it reads. Any other verdict, written while this
 # release's own investigation still runs (a forced re-test), keeps the sandbox pointer it had:
 # housekeeping finds a live sandbox through it.
+#
+# The message the verdict owes is saved in the same write, in `.notices[v]` (the outbox): a run that
+# records a verdict and then loses its Slack message, to an outage or a crash, would otherwise leave a
+# settled release nobody was ever told about. deliver_notice marks it delivered once Slack takes it;
+# until then every run starts by sending it again (retry_notices). A verdict that owes no message (a
+# repeated error) leaves the outbox alone. A release recorded before the outbox has no entry, which
+# counts as delivered, so nothing old is replayed.
 CANARY_VERDICT_FILTER='((.inflight.version // "") == $v and (.versions[$v].sandbox | type) == "string") as $live
   | .versions[$v].sandbox as $sandbox
   | .versions[$v] = ({status: $st, at: $t, atEpoch: $te, clodexSha: $sha, log: $l,
@@ -104,7 +109,8 @@ CANARY_VERDICT_FILTER='((.inflight.version // "") == $v and (.versions[$v].sandb
                         elif $live then {sandbox: $sandbox} else {} end))
   | .deferred = ((.deferred // {}) | del(.[$v]))
   | .pending = ((.pending // {}) | del(.[$v]))
-  | (if $inv == "started" then .realStateAtInvestigation = $fp else . end)'
+  | (if $inv == "started" then .realStateAtInvestigation = $fp else . end)
+  | (if $notice != "" then .notices[$v] = {text: $notice, delivered: false, at: $t} else . end)'
 
 opt_status=0 opt_force=0 opt_launch=1 opt_slack=1 opt_keep=0 opt_version="" opt_retriage=""
 
@@ -123,12 +129,13 @@ fi
 # shellcheck source=clodex-patch-canary-mod.sh
 . "$CANARY_MOD_LIB"
 
-# A lock held longer than this belongs to a run that died or hung. A healthy run must never reach
-# it, or a slow one is reported as stuck: 60 minutes covers sync, the two build steps at their
-# ceilings and one download, plus the mod leg's own ceiling and timeout(1)'s 30 s kill grace. With
-# the default 1800 s ceiling that is 91. CANARY_MOD_TIMEOUT goes to timeout(1), which also takes a
-# unit; the arithmetic needs seconds. A value neither understands stops every run at once with a
-# reason, rather than at the lock.
+# How long a run normally takes at most. It decides two things: a lock whose owner is DEAD is only
+# taken over once it is this old, and a lock whose owner is a LIVE canary run is never taken over,
+# only reported once it is this old — as a run taking longer than usual, which is not proof of a
+# hang. 60 minutes covers the sync and one download with its retries, plus the mod leg's own ceiling
+# and timeout(1)'s 30 s kill grace. With the default 1800 s ceiling that is 91. CANARY_MOD_TIMEOUT
+# goes to timeout(1), which also takes a unit; the arithmetic needs seconds. A value neither
+# understands stops every run at once with a reason, rather than at the lock.
 case "$CANARY_MOD_TIMEOUT" in
   *[!0-9smh]*|''|[smh]*|*[smh]?*)
     printf 'clodex-patch-canary: CANARY_MOD_TIMEOUT must be whole seconds, or a whole number followed by s, m or h: %s\n' \
@@ -326,13 +333,13 @@ acquire_lock() {
   pid="$(cat "$LOCK_DIR/pid" 2>/dev/null || echo "")"
 
   if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && lock_holder_is_canary "$pid"; then
-    # A live holder is normally a run that just started. A live holder older than the staleness
-    # window is a hung run — and every later run would quietly yield to it forever, which looks
-    # exactly like "no new releases". Never kill it (it may be mid-repack), but say so.
+    # A live holder is normally a run that just started. One older than the usual run time may be
+    # slow or may be hung, and every later run quietly yields to it, which looks exactly like "no new
+    # releases". Never kill it, but say how long it has held the lock.
     if [ "$age_min" -ge "$CANARY_LOCK_STALE_MIN" ]; then
       warn_persisting stuck-lock \
-":warning: clodex canary looks stuck: a run (pid $pid) has held its lock for ${age_min} minutes, so no Claude Code release is being tested. Check \`ps -p $pid\`; if it is wedged, kill it and \`rm -rf $LOCK_DIR\`." \
-":rotating_light: *clodex canary is still stuck, {hours}h on* — a wedged run (now pid $pid, holding its lock ${age_min} minutes) has blocked every hourly run since {since}, so *no Claude Code release has been tested in {hours}h*. This will not fix itself: kill the process and \`rm -rf $LOCK_DIR\`. Until then, treat any Claude Code update as untested."
+":warning: clodex canary: a run (pid $pid) has held its lock for ${age_min} minutes, longer than a run usually takes (${CANARY_LOCK_STALE_MIN} minutes), and no other run can test a release until it lets go. It may just be slow. Check \`ps -p $pid\` and its log; if it is wedged, kill it and \`rm -rf $LOCK_DIR\`." \
+":rotating_light: *clodex canary: one run has held its lock for {hours}h* — pid $pid, ${age_min} minutes on its lock, since {since}. No other hourly run has tested a Claude Code release in that time. A run that long is almost certainly wedged: kill the process and \`rm -rf $LOCK_DIR\`. Until then, treat any Claude Code update as untested."
     fi
     log "another canary run (pid $pid) holds the lock (${age_min}m) — exiting"
     exit 0
@@ -371,7 +378,7 @@ TRANSIENT_STEP=""
 cleanup() {
   local rc=$?
   if [ "$rc" -ne 0 ]; then
-    # The canary itself broke (network, build, bad state). Nobody is watching a launchd job's
+    # The canary itself broke (network, clone, bad state). Nobody is watching a launchd job's
     # exit code, so say so out loud — but never let the notifier change the exit status.
     log "canary run failed with exit $rc${TRANSIENT_STEP:+ (network step: $TRANSIENT_STEP)}"
     # stdout goes through an asynchronous `tee`, so the line just logged is not necessarily in the
@@ -466,7 +473,7 @@ preflight() {
   done
   [ -z "$missing" ] || die "missing required tools:$missing"
   TIMEOUT_BIN="$(command -v timeout || command -v gtimeout || echo "")"
-  [ -n "$TIMEOUT_BIN" ] || log "WARN: no timeout(1) — a hung build or packed gate will not be cut short"
+  [ -n "$TIMEOUT_BIN" ] || log "WARN: no timeout(1) — a hung packed gate will not be cut short"
   # host_platform dies on an arch it does not know, but every later caller reads it through a
   # `$(...)` or an `if`, both of which swallow that exit — so it is resolved once, here, in the
   # parent shell, where the failure can actually stop the run.
@@ -494,7 +501,7 @@ registry_doc() {
     -H 'Accept: application/vnd.npm.install-v1+json' "$CANARY_REGISTRY/$encoded"
 }
 
-# --------------------------------------------------------------- repo + build
+# --------------------------------------------------------------------- the repo
 
 sync_repo() {
   if [ ! -d "$REPO_DIR/.git" ]; then
@@ -516,29 +523,6 @@ sync_repo() {
   log "origin/$CANARY_BRANCH is $MAIN_SHA — $MAIN_SUBJECT"
 }
 
-build_repo() {
-  local built_marker="$CACHE_DIR/built.sha"
-  if [ -f "$built_marker" ] && [ -f "$REPO_DIR/dist/cli.js" ] &&
-     [ "$(cat "$built_marker")" = "$MAIN_SHA" ]; then
-    log "build cache hit for $MAIN_SHA"
-    return 0
-  fi
-  # corepack honours the repo's pinned packageManager; a bare pnpm is the fallback.
-  local pm
-  if command -v corepack >/dev/null 2>&1; then pm="corepack pnpm"
-  elif command -v pnpm >/dev/null 2>&1; then pm="pnpm"
-  else die "neither corepack nor pnpm is available to build clodex"; fi
-  log "installing dependencies ($pm install --frozen-lockfile)"
-  ( cd "$REPO_DIR" && COREPACK_ENABLE_DOWNLOAD_PROMPT=0 \
-      with_timeout "$CANARY_BUILD_TIMEOUT" $pm install --frozen-lockfile ) \
-    || die "pnpm install failed on origin/$CANARY_BRANCH ($MAIN_SHA) — exit $?"
-  log "building ($pm build)"
-  ( cd "$REPO_DIR" && COREPACK_ENABLE_DOWNLOAD_PROMPT=0 \
-      with_timeout "$CANARY_BUILD_TIMEOUT" $pm build ) \
-    || die "pnpm build failed on origin/$CANARY_BRANCH ($MAIN_SHA) — exit $?"
-  [ -f "$REPO_DIR/dist/cli.js" ] || die "build produced no dist/cli.js"
-  echo "$MAIN_SHA" > "$built_marker"
-}
 
 # ------------------------------------------------------------------ investigate
 
@@ -928,15 +912,16 @@ reopen_failed_release() { # reopen_failed_release <version>
 
 # ------------------------------------------------------------------ the verdict
 
-# Write this run's verdict for VERSION through CANARY_VERDICT_FILTER. Reads MOD_*, MAIN_SHA,
-# RUN_LOG, WORK, FINGERPRINT_AFTER and, for a failure, the launch's outcome.
+# Write this run's verdict for VERSION through CANARY_VERDICT_FILTER, with the message it owes
+# (NOTICE, empty for none). Reads MOD_*, MAIN_SHA, RUN_LOG, WORK, FINGERPRINT_AFTER and, for a
+# failure, the launch's outcome.
 record_verdict() {
   state_update "$CANARY_VERDICT_FILTER" \
     --arg v "$VERSION" --arg st "$MOD_STATUS" --arg t "$(now_iso)" --argjson te "$(now_epoch)" \
     --arg sha "$MAIN_SHA" --arg l "$RUN_LOG" --arg p "$(host_platform)" --arg x "$MOD_EXIT" \
     --arg sum "$MOD_DIR/records/summary.json" --arg d "$MOD_DIR" --argjson failed "$MOD_FAILED" \
     --arg w "$WORK" --arg inv "${INVESTIGATION_STATUS:-}" --arg tid "${THREAD_ID:-}" \
-    --arg held "${LAUNCH_HELD_BY:-}" --arg fp "${FINGERPRINT_AFTER:-}"
+    --arg held "${LAUNCH_HELD_BY:-}" --arg fp "${FINGERPRINT_AFTER:-}" --arg notice "${NOTICE:-}"
 }
 
 # What happens about a failure next, for the alert: what the investigation is doing, or why there
@@ -960,20 +945,51 @@ next_step_text() {
   fi
 }
 
-# Compose this run's one message for VERSION and post it.
-announce_verdict() {
-  local text
-  # Composed first, posted second, and NOT in one expression. `slack ... || true` must keep a Slack
-  # outage from taking the canary down, but with the rendering inside that same expression the
-  # `|| true` would also swallow a fault in the renderer, and a half-rendered message would go out.
-  # Composition failing is a broken canary and has to be fatal; only the transport may fail quietly.
+# This run's message for VERSION, composed from its verdict. Composition failing is a broken canary
+# and has to be fatal: a half-rendered message must never be saved, let alone sent. Each composer's
+# own command substitutions carry `|| return 1` for that reason, because `set -e` does not fire for
+# a failing assignment inside a function running in a command substitution.
+compose_verdict_text() {
   case "$MOD_STATUS" in
-    pass)  text="$(pass_notification_text)" ;;
-    fail)  text="$(fail_notification_text)" ;;
-    error) text="$(error_notification_text)" ;;
+    pass)  NOTICE="$(pass_notification_text)" ;;
+    fail)  NOTICE="$(fail_notification_text)" ;;
+    error) NOTICE="$(error_notification_text)" ;;
     *) die "no verdict to announce for $VERSION ($MOD_STATUS)" ;;
-  esac || die "could not compose the $VERSION message — refusing to post a partial one"
-  slack "$text" || true
+  esac || die "could not compose the $VERSION message — refusing to save or post a partial one"
+}
+
+# Send <version>'s saved message unless Slack already took it, and mark it delivered only once Slack
+# has. --no-slack is not delivery: the message stays owed to the next run that may post. A run that
+# dies after Slack took the message but before marking it sends it again next hour: at least once,
+# which is the cheaper failure than never.
+deliver_notice() { # deliver_notice <version>
+  local text
+  # Owed only when an entry says so: `false // true` is true in jq, so no `//` here. No entry at all
+  # (a release recorded before the outbox existed) is delivered.
+  [ "$(state_read | jq -r --arg v "$1" 'if .notices[$v].delivered == false then "owed" else "done" end')" = owed ] ||
+    return 0
+  text="$(state_read | jq -r --arg v "$1" '.notices[$v].text')"
+  if [ "$opt_slack" -ne 1 ]; then
+    log "slack (suppressed, stays owed): $text"
+    return 0
+  fi
+  if slack "$text"; then
+    state_update '.notices[$v] += {delivered: true, deliveredAt: $t}' --arg v "$1" --arg t "$(now_iso)"
+  else
+    log "the message for $1 was not delivered — the next run sends it again"
+  fi
+}
+
+# Every run, before anything can exit early or defer: send the messages earlier runs saved but Slack
+# did not take. Only the outbox is read; no gate runs again.
+retry_notices() {
+  local v
+  [ "$opt_slack" -eq 1 ] || return 0
+  for v in $(state_read | jq -r '(.notices // {}) | to_entries[] | select(.value.delivered == false) | .key'); do
+    log "sending the undelivered message for $v"
+    deliver_notice "$v"
+  done
+  return 0
 }
 
 # ------------------------------------------------------------------------ main
@@ -1029,6 +1045,7 @@ acquire_lock
 validate_state
 clear_warning stuck-lock
 housekeeping
+retry_notices
 
 # ---- 1. is a previous failure still being worked? --------------------------------------------
 # Checked before --retriage does anything: forgetting a verdict and then exiting through the
@@ -1190,10 +1207,11 @@ if [ "$PREV" = "retriage" ]; then log "$VERSION was re-opened — testing it"; f
 
 # ---- 4. clodex from a freshly fetched origin/main, and the mod leg ----------------------------
 sync_repo
-NODE_BIN_DIR="$(resolve_node_bin_dir)" || die "cannot find a node to build with"
+NODE_BIN_DIR="$(resolve_node_bin_dir)" || die "cannot find a node for the packed gate"
 export PATH="$NODE_BIN_DIR:$PATH"
 log "node $("$NODE_BIN_DIR/node" -v) from $NODE_BIN_DIR"
-build_repo
+# No build here: the gate exports the commit and installs, builds and packs it itself, so a commit
+# that does not build is the gate's exit 2 — this release's `error`, retried on its cadence.
 
 PREV_MOD_STATUS="$(state_read | jq -r --arg v "$VERSION" '.versions[$v].mod.status // "none"')"
 FINGERPRINT_BEFORE="$(real_state_fingerprint)"
@@ -1205,25 +1223,23 @@ if [ "$FINGERPRINT_BEFORE" != "$FINGERPRINT_AFTER" ]; then
 fi
 
 # ---- 5. record and tell ------------------------------------------------------------------------
-INSTALLED_VERSION="$(basename "$(readlink "$HOME/.local/bin/claude" 2>/dev/null || echo unknown)")"
-INVESTIGATION_STATUS="" THREAD_ID="" LAUNCH_HELD_BY=""
+INSTALLED_VERSION="$(installed_claude_version)"
+INVESTIGATION_STATUS="" THREAD_ID="" LAUNCH_HELD_BY="" NOTICE=""
 
 case "$MOD_STATUS" in
   pass)
     log "PASS: clodex's Claude Code mod works with Claude Code $VERSION on $HOST_PLATFORM (clodex main $MAIN_SHA)"
     KEEP_WORK="$opt_keep"
-    record_verdict
-    announce_verdict ;;
+    compose_verdict_text ;;
   error)
     log "ERROR: the mod leg could not run for Claude Code $VERSION — nothing learned, retried in ${CANARY_ERROR_RETRY_HOURS}h"
     KEEP_WORK="$opt_keep"
-    record_verdict
     # Said once per release: a retry that errors again has nothing new to say, and a gate that stays
     # broken still surfaces with every new release.
     if [ "$PREV_MOD_STATUS" = error ]; then
-      log "its mod leg errored on the previous attempt too, which was already reported — not posting again"
+      log "its mod leg errored on the previous attempt too, which was already reported — no new message"
     else
-      announce_verdict
+      compose_verdict_text
     fi ;;
   fail)
     log "FAIL: clodex's Claude Code mod fails with Claude Code $VERSION: $(mod_failed_checks)"
@@ -1234,9 +1250,11 @@ case "$MOD_STATUS" in
     # than filing it as "handled" with nobody working on it.
     launch_investigation "$VERSION" "$(mod_failed_checks)" "$RUN_LOG" || true
     INVESTIGATION_STATUS="$LAUNCH_OUTCOME"
-    record_verdict
     NEXT_STEP="$(next_step_text)"
-    announce_verdict ;;
+    compose_verdict_text ;;
 esac
+# The verdict and its message in one write, then the message: a lost send is retried next run.
+record_verdict
+[ -z "$NOTICE" ] || deliver_notice "$VERSION"
 
 log "done"
