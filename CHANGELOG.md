@@ -1,5 +1,25 @@
 # Changelog
 
+## [2.23.0](https://github.com/bman654/clodex/compare/v2.22.1...v2.23.0) (2026-12-10)
+
+
+### Features
+
+* **context:** make agents on ChatGPT and other OpenAI models compact near their own window ([#370](https://github.com/bman654/clodex/issues/370)) ([dd6424c](https://github.com/bman654/clodex/commit/dd6424cdf2cad9bfc62161d3518d75414842902d))
+* **context:** optionally make Claude Code compact at a non-Anthropic model's own window ([#362](https://github.com/bman654/clodex/issues/362)) ([0540636](https://github.com/bman654/clodex/commit/0540636658583d044d05bbb35cf015cb2a6c4a8e))
+* **launch:** keep commands Claude Code runs off clodex's proxy on unpatchable versions ([#364](https://github.com/bman654/clodex/issues/364)) ([888b0de](https://github.com/bman654/clodex/commit/888b0de381c51c6ba838b9e2689311fada14a515))
+* **models:** let subagents use clodex models on new Claude Code versions without patching ([#363](https://github.com/bman654/clodex/issues/363)) ([c3e11af](https://github.com/bman654/clodex/commit/c3e11af09a4aed3782389b43b4ee8e1c82ed12d6))
+
+
+### Bug Fixes
+
+* **compaction:** stop compaction failing on ChatGPT and other translated models in proxy mode ([#359](https://github.com/bman654/clodex/issues/359)) ([1e70f5d](https://github.com/bman654/clodex/commit/1e70f5d2461cb1803de814184f5b7f2aed51de7f))
+* **launch:** keep Windows launch arguments intact by starting claude.exe without cmd.exe ([#358](https://github.com/bman654/clodex/issues/358)) ([f02448e](https://github.com/bman654/clodex/commit/f02448e0a02bf262e642ebc187400b72ce0c9ea9))
+* **models:** let Windows sessions use clodex models instead of refusing every tagged agent ([#368](https://github.com/bman654/clodex/issues/368)) ([981c209](https://github.com/bman654/clodex/commit/981c209780a3a1959e403774e732e2bb895b4f03))
+* **models:** refuse removed aliases instead of silently answering them with another model ([#361](https://github.com/bman654/clodex/issues/361)) ([dce1198](https://github.com/bman654/clodex/commit/dce1198be29c0757073e5053cf15265df14a9b8e))
+* **models:** tell tmux-pane teammates to use in-process mode, not to end background sessions ([#369](https://github.com/bman654/clodex/issues/369)) ([a654f63](https://github.com/bman654/clodex/commit/a654f6355265244ddfe769bef97f044194af88f3))
+* **patch:** explain that new Claude Code versions need no patch instead of failing ([#365](https://github.com/bman654/clodex/issues/365)) ([ee25703](https://github.com/bman654/clodex/commit/ee2570379da68452dcfa845b0f59657c0aec8e9c))
+
 ## [2.22.1](https://github.com/bman654/clodex/compare/v2.22.0...v2.22.1) (2026-12-03)
 
 
