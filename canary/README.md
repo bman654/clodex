@@ -3,7 +3,8 @@
 Scripts that automate monitoring `clodex patch` against new Claude Code releases: every hour they
 download the newest release for **every** published platform into a throwaway sandbox, run
 `clodex patch` against it, and raise a Slack alert plus a T3 Code investigation thread when a
-release does not patch cleanly.
+release does not patch cleanly. From Claude Code 2.1.324 on they also test clodex's Claude Code
+mod, which replaces the patch there (see [The mod leg](#the-mod-leg)).
 
 They live here so they are versioned like everything else. They run from `~/.local/bin`, which
 symlinks to this folder.
@@ -12,6 +13,7 @@ symlinks to this folder.
 | --- | --- |
 | `clodex-patch-canary.sh` | the canary itself; `--help` documents every flag |
 | `clodex-patch-canary-platforms.sh` | the platform matrix — sourced by the canary, not run directly |
+| `clodex-patch-canary-mod.sh` | which release to test, and the mod leg — sourced by the canary |
 | `clodex-patch-canary-cron.sh` | launchd entry point (forces `HOME`/`PATH`) |
 | `clodex-patch-canary-selftest.sh` | assertions over report parsing, verdict logic and launch argv; no downloads |
 | `com.experoinc.brandon.clodex-patch-canary.plist` | the hourly launchd schedule |
@@ -19,6 +21,54 @@ symlinks to this folder.
 State lives outside the repo: `~/.local/state/clodex-patch-canary/` (triage record `state.json` and
 one log per run) and `~/.cache/clodex-patch-canary/` (a private clone hard-reset to `origin/main`
 each run, plus sandboxes — removed on success, kept on failure for the investigation).
+
+## Which releases are tested
+
+Each run reads two dist-tags of `@anthropic-ai/claude-code`. `next` is the trigger: a release lands
+there first, so it is tested there first. `latest` is the backstop, for a release that went straight
+to `latest` without passing through `next`. A `next` tag older than `latest` is stale and ignored.
+The run tests the first of the two that is owed anything; the other waits for the next hour. A `next`
+release waiting out a `partial` retry does not hold up an untested `latest`. Set `CANARY_CHANNEL` to
+poll exactly one tag instead (`CANARY_CHANNEL=latest` restores the old behaviour). `state.json` is
+keyed by version, as before, so the channel a version was seen on is not recorded.
+
+## The mod leg
+
+Since Claude Code 2.1.324, clodex's launchers load a Claude Code mod (`claude-mod/`,
+`--plugin-dir`) instead of relying on `clodex patch`. The patch matrix says nothing about that mod,
+so every tested release from 2.1.324 on also gets a **mod leg**, whatever the patch verdict:
+`scripts/packed-gate.sh --from-commit <the commit the canary built> --claude <this Mac's build of the
+release>`, run from the canary's clone. The packed gate packs that commit, installs the tarball into
+a scratch prefix, and launches the real Claude Code only against a local stub upstream, with scratch
+homes and its keychain/browser shim first on PATH. It downloads its own pristine copy of the build.
+There is no Linux-container mod leg yet.
+
+The result is recorded as `.versions[<version>].mod` beside the patch verdict: `status`, `summary`
+(the gate's `summary.json`), `failedChecks`, the gate's `exit`, and `dir`, a folder under
+`~/.local/state/clodex-patch-canary/mod/` holding the gate's records and log so they outlive the
+sandbox.
+
+| Packed gate | Mod verdict | What happens |
+| --- | --- | --- |
+| exit 0 | `pass` | said in the notice |
+| exit 1 with a failing `summary.json` | `fail` | see below |
+| exit 2 (setup error), a timeout, anything else | `error` | a coverage hole, disclosed in the notice; the leg alone is retried after `CANARY_PARTIAL_RETRY_HOURS` |
+
+**Paging waits for the mod to ship.** The first clodex release that ships the mod is 2.23.0
+(`CANARY_MOD_SHIPS_IN`). While the newest published `@bman654/clodex` is older, a failing mod leg is
+recorded and named in the run's informational notice, and nothing pages. Once 2.23.0 or later is
+published, a failing mod leg is a failure exactly like a patch failure: an investigation thread is
+started (its prompt gets the gate's evidence and how to reproduce it), and the re-test after a
+`fix/patch-cc-` PR merges covers it. A registry lookup that fails counts as "not shipped".
+
+A release triaged before the mod leg existed (an `aot-unpatchable` release, say) gets its mod leg
+once: the next run that sees the release on `next` or `latest` runs only the mod leg and sends one
+message about it. If that leg fails after the mod has shipped, the whole release is re-tested so the
+investigation gets the full matrix as evidence.
+
+The pass notification's update advice follows the same line: below 2.1.324 it says to re-run
+`clodex patch` after updating; from 2.1.324 it says no patch is needed, because clodex loads its mod
+at launch.
 
 ## The investigation thread
 
@@ -185,6 +235,7 @@ statement about the release rather than about one hand-picked build.
 ```bash
 ln -sfn "$PWD/canary/clodex-patch-canary.sh"           ~/.local/bin/clodex-patch-canary.sh
 ln -sfn "$PWD/canary/clodex-patch-canary-platforms.sh" ~/.local/bin/clodex-patch-canary-platforms.sh
+ln -sfn "$PWD/canary/clodex-patch-canary-mod.sh"       ~/.local/bin/clodex-patch-canary-mod.sh
 ln -sfn "$PWD/canary/clodex-patch-canary-selftest.sh"  ~/.local/bin/clodex-patch-canary-selftest.sh
 ln -sfn "$PWD/canary/clodex-patch-canary-cron.sh"      ~/.local/bin/clodex-patch-canary-cron.sh
 
@@ -194,7 +245,9 @@ launchctl start com.experoinc.brandon.clodex-patch-canary   # run once now
 ```
 
 The canary resolves its sibling scripts through `${BASH_SOURCE[0]}`, which does **not** follow the
-symlink — so all four must be symlinked together, not just the entry point.
+symlink — so all five must be symlinked together, not just the entry point. The one exception is
+`clodex-patch-canary-mod.sh`, which came later: if it is not linked, the canary looks for it next to
+the file its own symlink points at.
 
 Uninstall: `launchctl unload ~/Library/LaunchAgents/com.experoinc.brandon.clodex-patch-canary.plist`.
 Pause without unloading: uncomment the `exit 0` near the top of `clodex-patch-canary-cron.sh`.

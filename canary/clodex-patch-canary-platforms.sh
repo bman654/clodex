@@ -170,14 +170,14 @@ platform_mode() { # platform_mode <name>
 
 # ------------------------------------------------------------------ downloading
 
-# Fetch one platform's binary into $WORK/<platform>/claude[.exe].
+# Fetch one platform's binary into <dir> (default $WORK/<platform>), as claude[.exe].
 #   0  ready; PLATFORM_TARBALL_URL is set
 #   3  the registry has no such version for this platform yet
 #   anything else is fatal (die)
-fetch_platform_binary() { # fetch_platform_binary <platform> <version>
+fetch_platform_binary() { # fetch_platform_binary <platform> <version> [dir]
   local platform="$1" version="$2" pkg dir member doc url integrity tarball actual
   pkg="$(platform_pkg "$platform")"
-  dir="$WORK/$platform"
+  dir="${3:-$WORK/$platform}"
   member="$(platform_member "$platform")"
   mkdir -p "$dir"
 

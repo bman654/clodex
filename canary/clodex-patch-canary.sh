@@ -3,16 +3,21 @@
 # clodex-patch-canary.sh — early warning for "the next Claude Code release breaks clodex patch".
 #
 # Each run:
-#   1. asks the npm registry for the newest Claude Code release on a dist-tag (default: latest)
-#   2. stops immediately if that version was already triaged, or if a previous failure is still
-#      being investigated by a T3 Code thread
+#   1. asks the npm registry for the Claude Code releases on the `next` dist-tag (the trigger) and
+#      `latest` (the backstop, for a release that skipped `next`); CANARY_CHANNEL names one instead
+#   2. stops immediately if those versions were already triaged, or if a previous failure is still
+#      being investigated by a T3 Code thread. A triaged release from 2.1.324 on that has no mod
+#      verdict yet gets only its mod leg.
 #   3. syncs a private clone of clodex to a freshly fetched origin/main and builds it
 #   4. downloads that release for EVERY published platform into a throwaway sandbox and tests each
 #      one — the real `clodex patch` on this Mac, the real `clodex patch` in a Linux container for
 #      arm64 glibc and musl, and a bundle-patch + binary-handling probe for the rest. See
 #      clodex-patch-canary-platforms.sh for why, and for what each leg proves.
-#   5. if any platform's patch mechanism is broken, starts ONE T3 Code thread, in a worktree of its
-#      own, to fix all of them and open a PR; a later run re-tests it once the fix merges (README)
+#  4b. from Claude Code 2.1.324 on, runs the mod leg: scripts/packed-gate.sh against this Mac's build
+#      of the release, with its own verdict (clodex-patch-canary-mod.sh)
+#   5. if any platform's patch mechanism is broken, or the mod leg fails once a clodex release that
+#      ships the mod is published, starts ONE T3 Code thread, in a worktree of its own, to fix it
+#      and open a PR; a later run re-tests it once the fix merges (README)
 #
 # It never installs Claude Code, never patches the installed Claude Code, and never writes to
 # ~/.clodex or ~/.tweakcc: the patch run is redirected with CLODEX_HOME, TWEAKCC_CONFIG_DIR and
@@ -20,7 +25,7 @@
 #
 # Usage: clodex-patch-canary.sh [options]
 #   --status            print triage state and exit
-#   --version VER       test this Claude Code version instead of the dist-tag's
+#   --version VER       test this Claude Code version instead of the dist-tags'
 #   --retriage VER      forget VER's recorded verdict, then run
 #   --force             ignore the already-triaged record and the in-flight deferral
 #   --platforms LIST    comma-separated platforms to test instead of all of them
@@ -44,7 +49,8 @@ LOCK_DIR="$STATE_DIR/lock"
 
 CANARY_REPO_URL="${CANARY_REPO_URL:-https://github.com/bman654/clodex.git}"
 CANARY_BRANCH="${CANARY_BRANCH:-main}"
-CANARY_CHANNEL="${CANARY_CHANNEL:-latest}"
+# Empty: poll `next` and `latest` (release_candidates). Set: poll only that dist-tag.
+CANARY_CHANNEL="${CANARY_CHANNEL:-}"
 CANARY_PKG="${CANARY_PKG:-@anthropic-ai/claude-code}"
 CANARY_REGISTRY="${CANARY_REGISTRY:-https://registry.npmjs.org}"
 
@@ -194,6 +200,16 @@ opt_platforms="" opt_container=1
 CANARY_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=clodex-patch-canary-platforms.sh
 . "$CANARY_LIB_DIR/$CANARY_NAME-platforms.sh"
+# The mod leg's library came after the install instructions, so an install that symlinks only the
+# older files must still find it: next to the script as run, else next to the file it links to.
+# Failing to source it would stop the launchd job before it could log or Slack anything.
+CANARY_MOD_LIB="$CANARY_LIB_DIR/$CANARY_NAME-mod.sh"
+if [ ! -f "$CANARY_MOD_LIB" ] && [ -L "${BASH_SOURCE[0]}" ]; then
+  CANARY_MOD_LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")" &&
+                    cd "$(dirname "$(readlink "${BASH_SOURCE[0]}")")" && pwd)/$CANARY_NAME-mod.sh"
+fi
+# shellcheck source=clodex-patch-canary-mod.sh
+. "$CANARY_MOD_LIB"
 
 # ---------------------------------------------------------------------- helpers
 
@@ -202,7 +218,7 @@ now_epoch() { date +%s; }
 log()  { printf '[%s] %s\n' "$(now_iso)" "$*"; }
 die()  { log "ERROR: $*"; exit 1; }
 
-usage() { sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,/^set -Eeuo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; }
 
 # Post to Slack. Never fatal: a broken notifier must not take the canary down. Returns non-zero
 # when the message did NOT go out, so a caller that records "already told them" can tell the
@@ -333,6 +349,22 @@ $(state_read | jq -r '[(.versions | to_entries[]? | .value.log), .inflight.log, 
 $old
 "*) continue ;; esac
     rm -f "$old"
+  done
+
+  # The mod leg's records, one small folder per run: kept as long as logs are, and never one a
+  # version's mod verdict still points at.
+  keep="
+$(state_read | jq -r '[.versions | to_entries[]? | .value.mod.dir] | map(select(type == "string")) | .[]' \
+    2>/dev/null || true)
+"
+  { ls -1dt "$STATE_DIR/mod"/*/ 2>/dev/null || true; } | tail -n +"$((CANARY_KEEP_LOGS + 1))" |
+  while read -r old; do
+    old="${old%/}"
+    [ -d "$old" ] || continue
+    case "$keep" in *"
+$old
+"*) continue ;; esac
+    rm -rf "$old"
   done
 
   # An investigation that is, or may be, running reads its sandbox — those are never swept. An
@@ -888,7 +920,7 @@ $reasons
 
 THE PLATFORM MATRIX
 $(jq -s -r 'map("  \(.platform)\t[\(.mode)]\t\(.status)")[]' "$MATRIX")
-$aot_section
+$aot_section$(mod_investigation_section)
 Every matrix row whose mode is not \`none\` first ran scripts/probe-patch-mechanism.mjs. It checks
 exact compaction-prompt markers, applies every clodex patch site to that build's extracted bundle,
 and runs the read/repack/publish/sign cycle without executing the result. A \`none\` row downloaded
@@ -1017,7 +1049,7 @@ EOF
 }
 
 only_compact_prompt_drift_failed() {
-  [ -z "${EXTRA_REASONS:-}" ] && matrix_failures_are_compact_prompt_drift_only
+  [ -z "${EXTRA_REASONS:-}" ] && [ -z "${MOD_REASONS:-}" ] && matrix_failures_are_compact_prompt_drift_only
 }
 
 compact_prompt_drift_headline() { # compact_prompt_drift_headline <version> <failed> <total>
@@ -1332,9 +1364,15 @@ pass_notification_text() {
     UPDATE_LINE="Because this Mac's leg did not complete, whether $VERSION patches *here* is unknown — hold off until a run covers it."
   elif [ "$INSTALLED_VERSION" = "$VERSION" ]; then
     UPDATE_LINE="You are already on $VERSION — nothing to do."
+  elif release_has_mod "$VERSION"; then
+    UPDATE_LINE="You are on $INSTALLED_VERSION, so the update is yours to take whenever you like. No \`clodex patch\` is needed on $VERSION: clodex loads its Claude Code mod when it launches Claude Code."
   else
     UPDATE_LINE="You are on $INSTALLED_VERSION, so the update is yours to take whenever you like. Re-run \`clodex patch\` afterwards to re-apply your aliases."
   fi
+  # A mod leg that passed is said here; one that did not is a note, among the run's other notes.
+  MOD_LINE=""
+  [ "${MOD_STATUS:-}" != pass ] || MOD_LINE="
+$(mod_result_line "$VERSION")."
   # What was actually established, in the words of what was actually run. The probe applies every
   # patch transform to extracted JavaScript but never runs the real `clodex patch` command or starts
   # its result, so "clodex patch applies cleanly" is still true only of host and container legs.
@@ -1389,7 +1427,7 @@ $GAP_ACTION"
 $PROBE_COUNT got the bundle-level check only: every clodex patch site applied to their own bundle and the repack round-tripped, but no patched binary was started there."
   printf '%s\n' "$PASS_HEAD$ACTION_LINE
 The real \`clodex patch\` ran on $FULL_COUNT of $TOTAL_COUNT builds ($FULL_LEGS): $HOST_LINE.$PROBE_LINE$UNTESTED_LINE
-Tested against clodex origin/main \`${MAIN_SHA:0:8}\` (not the published $(node -p "require('$REPO_DIR/package.json').version" 2>/dev/null || echo release)), so this is a verdict on main.
+Tested against clodex origin/main \`${MAIN_SHA:0:8}\` (not the published $(node -p "require('$REPO_DIR/package.json').version" 2>/dev/null || echo release)), so this is a verdict on main.$MOD_LINE
 $UPDATE_LINE$( [ -n "$DISPLAY_NOTES" ] && printf '\n\n:information_source: Worth knowing:\n%s' "$DISPLAY_NOTES" )$( [ "$COVERAGE_COMPLETE" -eq 1 ] || printf '\n\n%s' "$COVERAGE" )"
 }
 
@@ -1416,6 +1454,14 @@ Last release that came out clean on every build: *$LAST_COMPLETE*."
   if [ "$COMPACT_PROMPT_DRIFT_ONLY" -eq 1 ]; then
     HEADLINE="$(compact_prompt_drift_headline "$VERSION" "$(matrix_count fail)" "$TOTAL_COUNT")" || return 1
     IMPACT="$(compact_prompt_drift_impact)$LAST_GOOD"
+  elif [ -n "${MOD_REASONS:-}" ] && [ -z "$FAILED_PLATFORMS" ] && [ -z "${EXTRA_REASONS:-}" ]; then
+    # The patch matrix is clean (or AOT); only the mod failed. Every branch below is about patching.
+    HEADLINE=":rotating_light: *clodex patch canary: clodex's Claude Code mod fails with Claude Code $VERSION* on this Mac"
+    if [ "$INSTALLED_VERSION" = "$VERSION" ]; then
+      IMPACT="*You are already ON $VERSION* — clodex loads this mod at launch to route its models, so clodex launches may be broken for you until this is fixed."
+    else
+      IMPACT="*Do not update Claude Code yet* — you are on $INSTALLED_VERSION. clodex needs no patch on $VERSION but loads a mod at launch instead, and that mod fails with it on this Mac."
+    fi
   elif [ "$HOST_STATUS" = "fail" ] && [ "$INSTALLED_VERSION" = "$VERSION" ]; then
     IMPACT="*You are already ON $VERSION and it cannot be patched* — your aliases and effort settings are off until this is fixed. Roll back, or wait for the fix.$LAST_GOOD"
   elif [ "$HOST_STATUS" = "fail" ]; then
@@ -1489,6 +1535,12 @@ aot_notification_text() {
   fi
   printf '%s' ":information_source: clodex patch canary: Claude Code *$VERSION* is an AOT-compiled release. $scope An AOT-compiled build carries no JavaScript, so \`clodex patch\` is not expected to work on it (issue #356: ${CANARY_REPO_URL%.git}/issues/356).
 No investigation was started and nothing is needed from you. This is the only message about *$VERSION*."
+  case "${MOD_STATUS:-}" in
+    pass) printf '\n%s. No `clodex patch` is needed on it: clodex loads its mod when it launches Claude Code.' \
+            "$(mod_result_line "$VERSION")" ;;
+    fail) printf '\n%s. %s' "$(mod_result_line "$VERSION")" "$(mod_not_paging_line)" ;;
+    error) printf '\n%s.' "$(mod_result_line "$VERSION")" ;;
+  esac
   [ -z "$subset" ] || printf '\n%s' "$subset"
 }
 
@@ -1567,7 +1619,10 @@ if [ "$opt_status" -eq 1 ]; then
                  platforms: ($base | with_entries(.value |= (.version // "?")))},
       pending,
       versions: (.versions | to_entries | sort_by(.key)
-                 | map(.value |= {status, at, platforms}) | from_entries)}'
+                 | map(.value |= ({status, at, platforms}
+                                  + (if .mod then {mod: (.mod | {status, failedChecks, summary})}
+                                     else {} end)))
+                 | from_entries)}'
   exit 0
 fi
 
@@ -1575,7 +1630,7 @@ fi
 # problems land in the run log too, not only on launchd's stdout.
 RUN_LOG="$LOG_DIR/$(date +%Y%m%d-%H%M%S).log"
 exec > >(tee -a "$RUN_LOG") 2>&1
-log "$CANARY_NAME starting (pid $$, channel $CANARY_CHANNEL)"
+log "$CANARY_NAME starting (pid $$, channel ${CANARY_CHANNEL:-next, backstop latest})"
 
 trap cleanup EXIT
 preflight
@@ -1611,11 +1666,15 @@ if [ "$INFLIGHT" != "null" ] && [ "$opt_force" -ne 1 ]; then
   if [ "$IF_STATE" = "working" ] || [ "$IF_STATE" = "unknown" ]; then IF_BUSY=1; fi
 
   if [ "$IF_BUSY" -eq 1 ] && [ "$IF_AGE_H" -lt "$CANARY_MAX_INFLIGHT_HOURS" ]; then
-    NEXT="$( { registry_doc "$CANARY_PKG" || true; } | jq -r --arg c "$CANARY_CHANNEL" '."dist-tags"[$c] // empty' 2>/dev/null || true)"
-    if [ -n "$NEXT" ] && [ "$NEXT" != "$IF_VER" ] &&
-       case "$(state_read | jq -r --arg v "$NEXT" '.versions[$v].status // "none"')" in
-         none|retriage|partial) true ;; *) false ;;
-       esac; then
+    # The first release this run would otherwise have tested, if any.
+    NEXT=""
+    for _cand in $( { registry_doc "$CANARY_PKG" || true; } | release_candidates 2>/dev/null || true); do
+      [ "$_cand" != "$IF_VER" ] || continue
+      case "$(state_read | jq -r --arg v "$_cand" '.versions[$v].status // "none"')" in
+        none|retriage|partial) NEXT="$_cand"; break ;;
+      esac
+    done
+    if [ -n "$NEXT" ]; then
       if [ "$(state_read | jq -r --arg v "$NEXT" '.deferred[$v] // "no"')" != "notified" ]; then
         # "whatever is newest then", not "$NEXT": if further releases land while the investigation
         # runs, only the newest is tested — that is the one the answer "is it safe to update?"
@@ -1682,37 +1741,69 @@ if [ -n "$opt_retriage" ]; then
   [ -n "$opt_version" ] || opt_version="$opt_retriage"
 fi
 
-# ---- 2. what is the newest release? ----------------------------------------------------------
+# ---- 2. which release does this run test? ----------------------------------------------------
+# The first candidate that is owed something: the whole release, or only its mod leg. `next` comes
+# first; `latest` is reached when `next` is settled (or waiting out a partial retry).
 if [ -n "$opt_version" ]; then
-  VERSION="$opt_version"
-  log "testing explicitly requested version $VERSION"
+  CANDIDATES="$opt_version"
+  log "testing explicitly requested version $opt_version"
 else
   TRANSIENT_STEP="asking the npm registry which Claude Code release is newest"
-  VERSION="$(registry_doc "$CANARY_PKG" | jq -r --arg c "$CANARY_CHANNEL" '."dist-tags"[$c] // empty')"
+  REGISTRY_DOC="$(registry_doc "$CANARY_PKG")"
   TRANSIENT_STEP=""
+  CANDIDATES="$(printf '%s' "$REGISTRY_DOC" | release_candidates | tr '\n' ' ')"
   # An empty dist-tag is the registry answering with something wrong, not failing to answer — that
   # is worth the loud alert, so it is reported after the transient marker is cleared.
-  [ -n "$VERSION" ] || die "registry returned no '$CANARY_CHANNEL' dist-tag for $CANARY_PKG"
-  log "$CANARY_PKG@$CANARY_CHANNEL is $VERSION"
+  [ -n "${CANDIDATES// /}" ] ||
+    die "registry returned no '${CANARY_CHANNEL:-next/latest}' dist-tag for $CANARY_PKG"
+  log "$CANARY_PKG: $(printf '%s' "$REGISTRY_DOC" | jq -r --arg c "${CANARY_CHANNEL:-}" \
+    '."dist-tags" | to_entries | map(select(if $c != "" then .key == $c else (.key == "next" or .key == "latest") end)
+                                      | "\(.key) \(.value)") | join(", ")')"
 fi
 
-PREV="$(state_read | jq -r --arg v "$VERSION" '.versions[$v].status // "none"')"
-[ "$opt_force" -eq 1 ] || reopen_failed_release "$VERSION"
+VERSION="" RUN_KIND=""
+for CANDIDATE in $CANDIDATES; do
+  PREV="$(state_read | jq -r --arg v "$CANDIDATE" '.versions[$v].status // "none"')"
+  [ "$opt_force" -eq 1 ] || reopen_failed_release "$CANDIDATE"
+  ACTION="$(release_action "$CANDIDATE" "$PREV")"
+  case "$ACTION" in
+    test|mod) VERSION="$CANDIDATE"; RUN_KIND="$ACTION"; break ;;
+    *) log "${ACTION#skip }" ;;
+  esac
+done
+[ -n "$VERSION" ] || exit 0
 if [ "$PREV" = "retriage" ]; then
-  log "$VERSION was re-opened with --retriage — testing it"
+  log "$VERSION was re-opened — testing it"
 elif [ "$PREV" = "partial" ] && [ "$opt_force" -ne 1 ]; then
-  # A partial run established nothing about the platforms it could not reach, so it is not a
-  # verdict and must not close the version off — but neither may it re-download 700 MB every hour
-  # while Docker stays quit, so it settles onto a slower cadence until it can finish.
-  PREV_AGE_H=$(( ( $(now_epoch) - $(state_read | jq -r --arg v "$VERSION" '.versions[$v].atEpoch // 0') ) / 3600 ))
-  if [ "$PREV_AGE_H" -lt "$CANARY_PARTIAL_RETRY_HOURS" ]; then
-    log "$VERSION was triaged with incomplete coverage ${PREV_AGE_H}h ago — retrying in $(( CANARY_PARTIAL_RETRY_HOURS - PREV_AGE_H ))h"
+  log "$VERSION was only partly covered — trying again for full coverage"
+fi
+
+# ---- 2b. a settled release that still owes its mod verdict ----------------------------------
+# Only the mod leg runs; the patch verdict and its announcement stand. A failure that pages needs
+# the full evidence an investigation is given, so it re-opens the release for a whole re-test.
+if [ "$RUN_KIND" = mod ]; then
+  log "$VERSION is triaged ($PREV) but has no mod verdict yet — running only its mod leg"
+  sync_repo
+  NODE_BIN_DIR="$(resolve_node_bin_dir)" || die "cannot find a node to run the packed gate with"
+  export PATH="$NODE_BIN_DIR:$PATH"
+  WORK="$(mktemp -d "$CACHE_DIR/work.XXXXXX")"
+  WORK="$(cd "$WORK" && pwd -P)"
+  run_mod_leg "$VERSION"
+  record_mod_result "$VERSION"
+  if [ "$MOD_PAGES" -eq 1 ]; then
+    log "the mod leg failed and clodex $MOD_PUBLISHED ships the mod — re-testing all of $VERSION so the failure is investigated"
+    state_update '.versions[$v] = (.versions[$v] + {status: "retriage", previousStatus: .versions[$v].status,
+                                                    retriageReason: $why})' \
+      --arg v "$VERSION" --arg why "its mod leg failed after the mod shipped"
+    PREV=retriage RUN_KIND=test
+    # The whole re-test runs the mod leg again, in its own sandbox, beside the matrix.
+    rm -rf "$WORK"; WORK=""
+  else
+    slack "$(mod_notification_text "$VERSION")" || true
+    KEEP_WORK="$opt_keep"
+    log "done"
     exit 0
   fi
-  log "$VERSION was only partly covered ${PREV_AGE_H}h ago — trying again for full coverage"
-elif [ "$PREV" != "none" ] && [ "$opt_force" -ne 1 ]; then
-  log "$VERSION already triaged ($PREV) — nothing to do"
-  exit 0
 fi
 
 # ---- 3. clodex from a freshly fetched origin/main ---------------------------------------------
@@ -1744,6 +1835,15 @@ if [ "$PLATFORMS_PENDING" -eq 1 ]; then
   # Nothing is recorded, so the next hourly run tests the whole matrix from scratch.
   log "not every platform has published $VERSION yet — nothing recorded, retrying next run"
   exit 0
+fi
+
+# The mod leg, whatever the patch matrix found: an AOT release has nothing to patch, and that is
+# exactly where the mod is all clodex has. A --platforms run gets it only if it covers this Mac.
+MOD_STATUS=""
+# grep without -q reads all of its input: with -q it can exit first, and under pipefail the writer's
+# SIGPIPE would silently skip the leg.
+if release_has_mod "$VERSION" && platform_names | grep -x "$(host_platform)" >/dev/null; then
+  run_mod_leg "$VERSION"
 fi
 
 printf '%s\n' "--- platform matrix ---"
@@ -1837,6 +1937,7 @@ fi
 # Two assignments, not one interpolation: with both substitutions in a single assignment only the
 # last one's failure is visible to errexit, so a jq fault in the first would silently drop the very
 # notes that disclose reduced coverage.
+apply_mod_result "$VERSION"
 collect_soft_notes
 
 if [ "$FINGERPRINT_BEFORE" != "$FINGERPRINT_AFTER" ]; then
@@ -1851,7 +1952,7 @@ fi
 # triaged (not re-tested hourly, never `fail`, no baseline) with one informational message. Any
 # real failure skips this and takes the failure path below with the AOT rows out of scope; an
 # untested row skips it too, and the release stays incomplete until a later run settles it.
-if [ -z "$EXTRA_REASONS" ] && matrix_is_aot_release; then
+if [ -z "$EXTRA_REASONS" ] && [ -z "$MOD_REASONS" ] && matrix_is_aot_release; then
   log "AOT: $(matrix_count aot) of $(matrix_total) builds of Claude Code $VERSION are AOT-compiled ($(matrix_platforms aot)), the rest are clean — clodex patch cannot apply to them (#356)"
   AOT_TEXT="$(aot_notification_text)" || die "could not compose the $VERSION AOT notification"
   if [ -n "$opt_platforms" ]; then
@@ -1878,6 +1979,7 @@ if [ -z "$EXTRA_REASONS" ] && matrix_is_aot_release; then
       --arg l "$RUN_LOG" --arg x "$AOT_TEXT" \
       --argjson aot "$(jq -s -c 'map(select(.status == "aot") | .platform)' "$MATRIX")" \
       --argjson pstatus "$(jq -s -c 'map({key: .platform, value: .status}) | from_entries' "$MATRIX")"
+    record_mod_result "$VERSION"
     deliver_aot_notice "$VERSION" "$AOT_TEXT"
   fi
   KEEP_WORK="$opt_keep"
@@ -1900,10 +2002,10 @@ BASELINE_JSON="$(jq -s -c --arg v "$VERSION" --arg fp "$CONFIG_FP" 'map(select(.
                              | from_entries' "$MATRIX")"
 PLATFORM_STATUS_JSON="$(jq -s -c 'map({key: .platform, value: .status}) | from_entries' "$MATRIX")"
 
-REASONS="$EXTRA_REASONS$(matrix_reason_groups)"
+REASONS="$EXTRA_REASONS$MOD_REASONS$(matrix_reason_groups)"
 [ -n "$(matrix_reason_groups)" ] && REASONS="$REASONS
 "
-[ -n "$FAILED_PLATFORMS" ] || [ -n "$EXTRA_REASONS" ] || REASONS=""
+[ -n "$FAILED_PLATFORMS" ] || [ -n "$EXTRA_REASONS" ] || [ -n "$MOD_REASONS" ] || REASONS=""
 COMPACT_PROMPT_DRIFT_ONLY=0
 only_compact_prompt_drift_failed && COMPACT_PROMPT_DRIFT_ONLY=1
 
@@ -1934,6 +2036,7 @@ if [ -z "$REASONS" ]; then
       --arg l "$RUN_LOG" --arg fp "$CONFIG_FP" --arg n "$SOFT_NOTES" \
       --arg st "$( [ "$COVERAGE_COMPLETE" -eq 1 ] && echo pass || echo partial )" \
       --argjson base "$BASELINE_JSON" --argjson pstatus "$PLATFORM_STATUS_JSON"
+    record_mod_result "$VERSION"
   fi
   KEEP_WORK="$opt_keep"
 
@@ -1941,6 +2044,8 @@ if [ -z "$REASONS" ]; then
 else
   if [ "$COMPACT_PROMPT_DRIFT_ONLY" -eq 1 ]; then
     log "FAIL: Claude Code $VERSION changed the compaction prompt clodex recognizes:"
+  elif [ -n "$MOD_REASONS" ] && [ -z "$FAILED_PLATFORMS" ] && [ -z "$EXTRA_REASONS" ]; then
+    log "FAIL: clodex's Claude Code mod fails with Claude Code $VERSION:"
   else
     log "FAIL: Claude Code $VERSION did not patch cleanly:"
   fi
@@ -1977,6 +2082,7 @@ else
     --arg st "$( [ -n "$opt_platforms" ] && echo partial || echo fail )" \
     --arg inv "$INVESTIGATION_STATUS" --arg tid "${THREAD_ID:-}" --arg held "${LAUNCH_HELD_BY:-}" \
     --argjson pstatus "$PLATFORM_STATUS_JSON"
+  record_mod_result "$VERSION"
 
   if [ "$INVESTIGATION_STATUS" = "started" ]; then
     NEXT_STEP=":mag: *A T3 Code thread is now investigating* — \`$SESSION_NAME\` in the clodex project, working in a new worktree on branch \`$INVESTIGATION_BRANCH\`.

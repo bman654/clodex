@@ -1502,6 +1502,107 @@ case "$(subset_note)" in *"limited to"*) pass=$((pass + 1)); printf 'ok   %s\n' 
 opt_platforms=""
 SUBSET_NOTE=""
 
+# Below 2.1.324 an update still needs `clodex patch` re-run; from 2.1.324 clodex loads its mod at
+# launch, and telling the reader to patch would send them to a command that refuses the version.
+msg_setup pass false ""
+VERSION=2.1.323; MSG="$(pass_notification_text)"
+msg_has "below 2.1.324 the update line says to re-run clodex patch" 'Re-run `clodex patch` afterwards'
+msg_lacks "below 2.1.324 the update line does not mention the mod" 'loads its Claude Code mod'
+VERSION=2.1.324; MSG="$(pass_notification_text)"
+msg_has "at 2.1.324 the update line says no patch is needed" 'No `clodex patch` is needed on 2.1.324: clodex loads its Claude Code mod when it launches Claude Code'
+msg_lacks "at 2.1.324 the update line does not say to re-run clodex patch" 'Re-run `clodex patch`'
+VERSION=2.1.340; MSG="$(pass_notification_text)"
+msg_has "above 2.1.324 the update line says no patch is needed" 'No `clodex patch` is needed on 2.1.340'
+MOD_STATUS=pass MOD_DIR=/x; MSG="$(pass_notification_text)"
+msg_has "a passing mod leg is named in the pass notification" "clodex's Claude Code mod works with 2.1.340 on this Mac"
+unset MOD_STATUS MOD_DIR
+
+# ---------------------------------------------------------------- the mod leg's helpers
+
+vcheck() { # vcheck <name> <a> <b> <want yes|no>
+  local got=no
+  version_ge "$2" "$3" && got=yes
+  matrix_check "$1" "$4" "$got"
+}
+vcheck "2.1.324 >= 2.1.324" 2.1.324 2.1.324 yes
+vcheck "2.1.323 < 2.1.324" 2.1.323 2.1.324 no
+vcheck "2.1.1000 > 2.1.324 numerically, not as text" 2.1.1000 2.1.324 yes
+vcheck "2.23.0-rc.1 is not 2.23.0" 2.23.0-rc.1 2.23.0 no
+vcheck "a garbled version is never >=" garbage 2.23.0 no
+
+cands() { # cands <dist-tags-json> — the candidates on one line
+  printf '{"dist-tags":%s}' "$1" | release_candidates | tr '\n' ' ' | sed 's/ $//'
+}
+matrix_check "a version only on latest is the one candidate" "2.1.337" "$(cands '{"latest":"2.1.337"}')"
+matrix_check "next ahead of latest: next first, latest as backstop" "2.1.341 2.1.337" \
+  "$(cands '{"stable":"2.1.332","latest":"2.1.337","next":"2.1.341"}')"
+matrix_check "next equal to latest is one candidate" "2.1.341" "$(cands '{"latest":"2.1.341","next":"2.1.341"}')"
+matrix_check "a stale next behind latest is skipped" "2.1.341" "$(cands '{"latest":"2.1.341","next":"2.1.330"}')"
+matrix_check "CANARY_CHANNEL names the one tag to poll" "2.1.337" \
+  "$(CANARY_CHANNEL=latest cands '{"latest":"2.1.337","next":"2.1.341"}')"
+matrix_check "CANARY_CHANNEL can name any tag" "2.1.332" \
+  "$(CANARY_CHANNEL=stable cands '{"stable":"2.1.332","latest":"2.1.337","next":"2.1.341"}')"
+
+classify_case() { # classify_case <name> <exit> <summary-json|NONE> <want-status> <want-failed-json>
+  local dir="$TMP/classify-$RANDOM"
+  mkdir -p "$dir"
+  [ "$3" = NONE ] || printf '%s\n' "$3" > "$dir/summary.json"
+  classify_mod_result "$2" "$dir"
+  matrix_check "$1" "$4 $5" "$MOD_STATUS $(printf '%s' "$MOD_FAILED" | jq -c .)"
+}
+FAIL_SUMMARY='{"status":"fail","legs":[{"leg":"structural","status":"pass","failed":[]},{"leg":"mod-1-ab12","status":"fail","failed":["routed tag","rollback"]}]}'
+classify_case "packed gate exit 0 is a pass" 0 '{"status":"pass","legs":[]}' pass '[]'
+classify_case "exit 1 with a failing summary is a fail naming its checks" 1 "$FAIL_SUMMARY" fail \
+  '["mod-1-ab12: routed tag","mod-1-ab12: rollback"]'
+classify_case "exit 1 with no summary is an error, not a fail" 1 NONE error '[]'
+classify_case "packed gate exit 2 is an error, not a fail" 2 NONE error '[]'
+classify_case "exit 2 is an error even beside a failing summary" 2 "$FAIL_SUMMARY" error '[]'
+classify_case "a timeout is an error" 124 NONE error '[]'
+
+shipped_case() { # shipped_case <name> <published|FAIL> <want yes|no>
+  local got=no published="$2"
+  ( registry_doc() { [ "$published" != FAIL ] || return 1; printf '{"dist-tags":{"latest":"%s"}}' "$published"; }
+    mod_shipped ) && got=yes
+  matrix_check "$1" "$3" "$got"
+}
+shipped_case "clodex 2.22.1 has not shipped the mod" 2.22.1 no
+shipped_case "clodex 2.23.0 ships the mod" 2.23.0 yes
+shipped_case "clodex 2.24.0 ships the mod" 2.24.0 yes
+shipped_case "a 2.23.0 prerelease has not shipped it" 2.23.0-rc.1 no
+shipped_case "a registry lookup error fails safe to not shipped" FAIL no
+shipped_case "a registry document with no latest fails safe to not shipped" "" no
+
+# A failure that is the mod alone: the alert and the investigation must be about the mod, not about
+# a `clodex patch` that broke on "0 of 8 builds".
+msg_setup pass false ""
+VERSION=2.1.340 MOD_STATUS=fail MOD_PAGES=1 MOD_PUBLISHED=2.23.0 MOD_DIR="$TMP/moddir" MOD_EXIT=1
+MOD_FAILED='["mod-1-ab12: routed tag"]'
+FAILED_PLATFORMS="" EXTRA_REASONS="" COMPACT_PROMPT_DRIFT_ONLY=0 BASE_VERSION=2.1.339
+MOD_REASONS="- $(mod_result_line "$VERSION")
+"
+REASONS="$MOD_REASONS" NEXT_STEP=next MAIN_SUBJECT=fixture RUN_LOG=/x WORK="$TMP/modwork"
+MSG="$( state_read() { printf '{}\n'; }; fail_notification_text )"
+msg_has "a mod-only failure is headlined as the mod failing" "clodex's Claude Code mod fails with Claude Code 2.1.340"
+msg_lacks "a mod-only failure does not claim clodex patch broke" 'breaks `clodex patch`'
+msg_has "a mod-only failure names the failed checks" "mod-1-ab12: routed tag"
+# The real prompt: earlier cases replaced investigation_prompt with a stand-in, so it is rendered
+# from a fresh source of the canary.
+real_prompt() {
+  ( CANARY_SOURCE_ONLY=1 . "$CANARY"
+    MATRIX="$TMP/msgmatrix.jsonl" MAIN_SHA=665c9a0b5d4c MAIN_SUBJECT=fixture WORK="$TMP/modwork"
+    REPO_DIR="$TMP/triage-repo" BASE_VERSION=2.1.339 MOD_DIR="$TMP/moddir" MOD_FAILED='["mod-1-ab12: routed tag"]'
+    MOD_REASONS="$1"
+    investigation_prompt 2.1.340 "- reason" /x fix/patch-cc-2.1.340 </dev/null 2>/dev/null )
+}
+mf_check_unit() { if [ "$2" -eq 0 ]; then pass=$((pass + 1)); printf 'ok   %s\n' "$1"; else fail=$((fail + 1)); printf 'FAIL %s\n' "$1"; fi; }
+case "$(real_prompt "- the mod failed")" in
+  *"THE CLAUDE CODE MOD LEG FAILED"*"failed: mod-1-ab12: routed tag"*"--from-commit HEAD --claude $TMP/modwork/mod/"*)
+    r=0 ;; *) r=1 ;; esac
+mf_check_unit "a paging mod failure gives the investigation the gate's evidence and repro" "$r"
+case "$(real_prompt "")" in *"MOD LEG"*) r=1 ;; "") r=1 ;; *) r=0 ;; esac
+mf_check_unit "a patch-only failure's investigation has no mod section" "$r"
+unset MOD_STATUS MOD_PAGES MOD_PUBLISHED MOD_DIR MOD_EXIT MOD_FAILED MOD_REASONS FAILED_PLATFORMS EXTRA_REASONS
+
 # ---------------------------------------------------------------- wiring
 #
 # The seams between the helpers and the run, which is where the previous round of cases stopped. A
@@ -1754,7 +1855,30 @@ acquire_lock() { :; }
 housekeeping() { :; }
 cleanup() { :; }
 slack() { [ "${MF_SLACK_FAIL:-0}" != 1 ] || return 1; printf 'SLACK %s\n' "$*" >> "$ROOT/slack.log"; }
-registry_doc() { printf '{"dist-tags":{"latest":"%s"}}\n' "$MF_VERSION"; }
+# Claude Code's dist-tags: MF_VERSION on latest, MF_NEXT (if set) on next. clodex's: MF_CLODEX.
+registry_doc() {
+  case "$1" in
+    "$CANARY_CLODEX_PKG")
+      printf 'CLODEX-LOOKUP\n' >> "$ROOT/calls.log"
+      [ "${MF_CLODEX_FAIL:-0}" != 1 ] || return 1
+      printf '{"dist-tags":{"latest":"%s"}}\n' "${MF_CLODEX:-2.22.1}" ;;
+    *) jq -nc --arg l "$MF_VERSION" --arg n "${MF_NEXT:-}" \
+         '{"dist-tags": ({latest: $l} + (if $n != "" then {next: $n} else {} end))}' ;;
+  esac
+}
+# The mod leg's two external effects: the host download and the packed gate. Everything between
+# them (classification, paging policy, the record, the notices) is the real code.
+fetch_platform_binary() { mkdir -p "$3"; : > "$3/claude"; PLATFORM_BINARY="$3/claude"; }
+run_packed_gate() {
+  printf 'GATE %s %s\n' "$VERSION" "$MAIN_SHA" >> "$ROOT/calls.log"
+  case "${MF_MOD_RC:-0}" in
+    0) printf '{"status":"pass","legs":[]}\n' > "$1/summary.json" ;;
+    1) printf '{"status":"fail","legs":[{"leg":"mod-1-ab12","status":"fail","failed":["routed tag"]}]}\n' \
+         > "$1/summary.json" ;;
+  esac
+  printf 'packed-gate: fixture\n' > "$3"
+  return "${MF_MOD_RC:-0}"
+}
 real_state_fingerprint() { printf stable; }
 sync_repo() { MAIN_SHA=0123456789abcdef0123456789abcdef01234567; MAIN_SUBJECT=fixture; }
 resolve_node_bin_dir() { dirname "$(command -v node)"; }
@@ -2092,6 +2216,150 @@ MF_VERSION=9.9.9 MF_VERDICT=fail mf_run plain-fail "$EMPTY_STATE" '[]'
   [ "$(mf_state '.versions["9.9.9"].investigation')" = started ] && grep -qx ANNOUNCE "$MF_ROOT/calls.log" &&
   ! grep -q 'AOT' "$MF_ROOT/slack.log" && [ "$(mf_state '.versions["9.9.9"].reasons')" = "- patch anchor missing [win32-arm64]" ] && r=0 || r=1
 mf_check "a non-AOT failure takes the failure path exactly as before" "$r"
+
+# ------------------------------------------------- which release: `next` first, `latest` backstop
+
+MF_VERSION=9.9.9 MF_VERDICT=pass mf_run only-latest "$EMPTY_STATE" '[]'
+[ "$MF_RC" -eq 0 ] && [ "$(mf_state '.versions["9.9.9"].status')" = pass ] && r=0 || r=1
+mf_check "a version only on latest is tested" "$r"
+
+MF_NEXT=9.9.10 MF_VERSION=9.9.9 MF_VERDICT=pass mf_run next-ahead "$EMPTY_STATE" '[]'
+[ "$MF_RC" -eq 0 ] && [ "$(mf_state '.versions["9.9.10"].status')" = pass ] &&
+  [ "$(mf_state '.versions["9.9.9"] // "untested"')" = untested ] && r=0 || r=1
+mf_check "next ahead of latest: the next release is tested first" "$r"
+MF_NEXT=9.9.10 MF_VERSION=9.9.9 MF_VERDICT=pass mf_run next-ahead KEEP KEEP
+[ "$MF_RC" -eq 0 ] && [ "$(mf_state '.versions["9.9.9"].status')" = pass ] && grep -qx BUILD "$MF_ROOT/calls.log" &&
+  r=0 || r=1
+mf_check "a latest release that skipped next is tested once next is settled" "$r"
+MF_NEXT=9.9.10 MF_VERSION=9.9.9 MF_VERDICT=pass mf_run next-ahead KEEP KEEP
+[ "$MF_RC" -eq 0 ] && [ ! -s "$MF_ROOT/calls.log" ] && [ ! -s "$MF_ROOT/slack.log" ] && r=0 || r=1
+mf_check "with both settled, nothing is tested" "$r"
+
+MF_NEXT=9.9.10 MF_VERSION=9.9.9 MF_VERDICT=pass CANARY_CHANNEL=latest mf_run channel-override "$EMPTY_STATE" '[]'
+[ "$MF_RC" -eq 0 ] && [ "$(mf_state '.versions["9.9.9"].status')" = pass ] &&
+  [ "$(mf_state '.versions["9.9.10"] // "untested"')" = untested ] && r=0 || r=1
+mf_check "CANARY_CHANNEL=latest ignores next" "$r"
+
+# A partial `next` waiting out its retry does not block a `latest` that was never tested.
+PARTIAL_NEXT_STATE="$(jq -n -c --argjson e "$NOW_EPOCH" '{versions: {"9.9.10": {status: "partial", atEpoch: $e,
+  mod: {status: "pass", atEpoch: $e}}}, baseline: null, inflight: null, deferred: {}, pending: {}}')"
+MF_NEXT=9.9.10 MF_VERSION=9.9.9 MF_VERDICT=pass mf_run partial-next "$PARTIAL_NEXT_STATE" '[]'
+[ "$MF_RC" -eq 0 ] && [ "$(mf_state '.versions["9.9.9"].status')" = pass ] &&
+  [ "$(mf_state '.versions["9.9.10"].status')" = partial ] && r=0 || r=1
+mf_check "a next release waiting on a partial retry lets latest be tested" "$r"
+
+# ------------------------------------------------------------------------------ the mod leg
+
+MF_VERSION=9.9.9 MF_VERDICT=pass mf_run mod-pass "$EMPTY_STATE" '[]'
+[ "$MF_RC" -eq 0 ] && grep -qx 'GATE 9.9.9 0123456789abcdef0123456789abcdef01234567' "$MF_ROOT/calls.log" &&
+  [ "$(mf_state '.versions["9.9.9"].mod.status')" = pass ] &&
+  [ "$(mf_state '.versions["9.9.9"].mod.clodexSha')" = 0123456789abcdef0123456789abcdef01234567 ] &&
+  [ -f "$(mf_state '.versions["9.9.9"].mod.summary')" ] &&
+  [ "$(mf_state '.versions["9.9.9"].mod.failedChecks | length')" = 0 ] &&
+  [ "$(mf_state '.versions["9.9.9"].status')" = pass ] && r=0 || r=1
+mf_check "a release from 2.1.324 gets a mod leg on the built commit, recorded beside its verdict" "$r"
+
+MF_VERSION=2.1.323 MF_VERDICT=pass mf_run mod-old "$EMPTY_STATE" '[]'
+[ "$MF_RC" -eq 0 ] && ! grep -q '^GATE' "$MF_ROOT/calls.log" &&
+  [ "$(mf_state '.versions["2.1.323"].status')" = pass ] &&
+  [ "$(mf_state '.versions["2.1.323"].mod // "none"')" = none ] && r=0 || r=1
+mf_check "a release below 2.1.324 gets no mod leg" "$r"
+MF_VERSION=2.1.324 MF_VERDICT=pass mf_run mod-min "$EMPTY_STATE" '[]'
+[ "$MF_RC" -eq 0 ] && grep -q '^GATE 2.1.324' "$MF_ROOT/calls.log" && r=0 || r=1
+mf_check "2.1.324 itself gets a mod leg" "$r"
+
+# A release recorded aot-unpatchable before the mod leg existed gets it once, and only it.
+AOT_SETTLED_STATE="$(jq -n -c '{versions: {"9.9.9": {status: "aot-unpatchable", at: "2026-12-01T10:00:00Z",
+  atEpoch: 1, aotPlatforms: ["darwin-arm64"], announced: true}},
+  aotNotices: {"9.9.9": {text: "old notice", delivered: true}},
+  baseline: null, inflight: null, deferred: {}, pending: {}}')"
+MF_VERSION=9.9.9 MF_VERDICT=pass MF_AOT=all mf_run aot-mod "$AOT_SETTLED_STATE" '[]'
+[ "$MF_RC" -eq 0 ] && grep -q '^GATE 9.9.9' "$MF_ROOT/calls.log" && ! grep -qx BUILD "$MF_ROOT/calls.log" &&
+  [ "$(mf_state '.versions["9.9.9"].status')" = aot-unpatchable ] &&
+  [ "$(mf_state '.versions["9.9.9"].mod.status')" = pass ] &&
+  [ "$(mf_state '.versions["9.9.9"].aotPlatforms | length')" = 1 ] &&
+  [ "$(grep -c '^SLACK ' "$MF_ROOT/slack.log")" -eq 1 ] &&
+  grep -q "clodex's Claude Code mod works with 9.9.9" "$MF_ROOT/slack.log" &&
+  grep -q 'No `clodex patch` is needed on 9.9.9' "$MF_ROOT/slack.log" &&
+  ! grep -qx start "$MF_ROOT/t3calls.log" && r=0 || r=1
+mf_check "a settled aot-unpatchable release gets only its mod leg, and says so once" "$r"
+MF_VERSION=9.9.9 MF_VERDICT=pass MF_AOT=all mf_run aot-mod KEEP KEEP
+[ "$MF_RC" -eq 0 ] && [ ! -s "$MF_ROOT/calls.log" ] && [ ! -s "$MF_ROOT/slack.log" ] && r=0 || r=1
+mf_check "an aot-unpatchable release does not get its mod leg twice" "$r"
+
+# A fresh AOT release: the mod leg runs and its result rides on the one AOT notice.
+MF_VERSION=9.9.9 MF_VERDICT=pass MF_AOT=all mf_run aot-fresh-mod "$EMPTY_STATE" '[]'
+[ "$MF_RC" -eq 0 ] && [ "$(mf_state '.versions["9.9.9"].status')" = aot-unpatchable ] &&
+  [ "$(mf_state '.versions["9.9.9"].mod.status')" = pass ] && [ "$(grep -c '^SLACK ' "$MF_ROOT/slack.log")" -eq 1 ] &&
+  grep -q 'AOT-compiled release' "$MF_ROOT/slack.log" && grep -q "mod works with 9.9.9" "$MF_ROOT/slack.log" &&
+  r=0 || r=1
+mf_check "a new AOT release's single notice carries its mod verdict" "$r"
+
+# Packed gate exit 2: an error — a disclosed hole, never a failure, retried on the partial cadence.
+MF_VERSION=9.9.9 MF_VERDICT=pass MF_MOD_RC=2 mf_run mod-error "$EMPTY_STATE" '[]'
+[ "$MF_RC" -eq 0 ] && [ "$(mf_state '.versions["9.9.9"].mod.status')" = error ] &&
+  [ "$(mf_state '.versions["9.9.9"].mod.exit')" = 2 ] &&
+  [ "$(mf_state '.versions["9.9.9"].status')" = pass ] && ! grep -qx start "$MF_ROOT/t3calls.log" &&
+  ! grep -q CLODEX-LOOKUP "$MF_ROOT/calls.log" &&
+  mf_state '.versions["9.9.9"].notes' | grep -q 'mod leg could not run for 9.9.9' && r=0 || r=1
+mf_check "a packed-gate exit 2 is an error: disclosed, recorded, not a failure" "$r"
+MF_VERSION=9.9.9 MF_VERDICT=pass MF_MOD_RC=0 mf_run mod-error KEEP KEEP
+[ "$MF_RC" -eq 0 ] && [ ! -s "$MF_ROOT/calls.log" ] && r=0 || r=1
+mf_check "an errored mod leg is not retried before the partial cadence" "$r"
+jq --argjson e "$((NOW_EPOCH - 7 * 3600))" '.versions["9.9.9"].mod.atEpoch = $e' "$MF_ROOT/state/state.json" \
+  > "$MF_ROOT/state/s.tmp" && mv "$MF_ROOT/state/s.tmp" "$MF_ROOT/state/state.json"
+MF_VERSION=9.9.9 MF_VERDICT=pass MF_MOD_RC=0 mf_run mod-error KEEP KEEP
+[ "$MF_RC" -eq 0 ] && grep -q '^GATE 9.9.9' "$MF_ROOT/calls.log" && ! grep -qx BUILD "$MF_ROOT/calls.log" &&
+  [ "$(mf_state '.versions["9.9.9"].mod.status')" = pass ] && r=0 || r=1
+mf_check "an errored mod leg is retried, alone, after the partial cadence" "$r"
+
+# ----------------------------------------------------- paging policy until the mod ships
+
+MF_VERSION=9.9.9 MF_VERDICT=pass MF_MOD_RC=1 MF_CLODEX=2.22.1 mf_run mod-fail-unshipped "$EMPTY_STATE" '[]'
+[ "$MF_RC" -eq 0 ] && [ "$(mf_state '.versions["9.9.9"].status')" = pass ] &&
+  [ "$(mf_state '.versions["9.9.9"].mod.status')" = fail ] &&
+  [ "$(mf_state '.versions["9.9.9"].mod.paged')" = false ] &&
+  [ "$(mf_state '.versions["9.9.9"].mod.clodexPublished')" = 2.22.1 ] &&
+  [ "$(mf_state '.versions["9.9.9"].mod.failedChecks | join(",")')" = "mod-1-ab12: routed tag" ] &&
+  ! grep -qx start "$MF_ROOT/t3calls.log" && [ "$(mf_state '.inflight')" = null ] &&
+  mf_state '.versions["9.9.9"].notes' | grep -q 'Not paging: the newest published clodex is 2.22.1' && r=0 || r=1
+mf_check "before 2.23.0 is published a failing mod leg is recorded and disclosed, not investigated" "$r"
+
+MF_VERSION=9.9.9 MF_VERDICT=pass MF_MOD_RC=1 MF_CLODEX=2.23.0 mf_run mod-fail-shipped "$EMPTY_STATE" '[]'
+[ "$MF_RC" -eq 0 ] && [ "$(mf_state '.versions["9.9.9"].status')" = fail ] &&
+  [ "$(mf_state '.versions["9.9.9"].investigation')" = started ] && grep -qx start "$MF_ROOT/t3calls.log" &&
+  [ "$(mf_state '.versions["9.9.9"].mod.paged')" = true ] &&
+  mf_state '.versions["9.9.9"].reasons' | grep -q "mod FAILED with 9.9.9 on this Mac" &&
+  grep -qx ANNOUNCE "$MF_ROOT/calls.log" && r=0 || r=1
+mf_check "once 2.23.0 is published a failing mod leg is investigated like a patch failure" "$r"
+
+MF_VERSION=9.9.9 MF_VERDICT=pass MF_MOD_RC=1 MF_CLODEX_FAIL=1 mf_run mod-fail-lookup "$EMPTY_STATE" '[]'
+[ "$MF_RC" -eq 0 ] && [ "$(mf_state '.versions["9.9.9"].status')" = pass ] &&
+  [ "$(mf_state '.versions["9.9.9"].mod.paged')" = false ] && ! grep -qx start "$MF_ROOT/t3calls.log" &&
+  r=0 || r=1
+mf_check "a failed clodex registry lookup fails safe: a mod failure does not page" "$r"
+
+MF_VERSION=9.9.9 MF_VERDICT=pass MF_AOT=all MF_MOD_RC=1 MF_CLODEX=2.23.0 mf_run aot-mod-shipped "$EMPTY_STATE" '[]'
+[ "$MF_RC" -eq 0 ] && [ "$(mf_state '.versions["9.9.9"].status')" = fail ] && grep -qx start "$MF_ROOT/t3calls.log" &&
+  ! grep -q 'AOT-compiled release' "$MF_ROOT/slack.log" && r=0 || r=1
+mf_check "an AOT release whose mod fails after it shipped is investigated, not filed as AOT" "$r"
+MF_VERSION=9.9.9 MF_VERDICT=pass MF_AOT=all MF_MOD_RC=1 MF_CLODEX=2.22.1 mf_run aot-mod-unshipped "$EMPTY_STATE" '[]'
+[ "$MF_RC" -eq 0 ] && [ "$(mf_state '.versions["9.9.9"].status')" = aot-unpatchable ] &&
+  ! grep -qx start "$MF_ROOT/t3calls.log" && grep -q 'mod FAILED with 9.9.9' "$MF_ROOT/slack.log" &&
+  grep -q 'Not paging' "$MF_ROOT/slack.log" && r=0 || r=1
+mf_check "an AOT release whose mod fails before it shipped says so in its one notice" "$r"
+
+# A settled release's mod-only run that fails after the mod shipped re-tests the whole release.
+MF_VERSION=9.9.9 MF_VERDICT=pass MF_AOT=all MF_MOD_RC=1 MF_CLODEX=2.23.0 mf_run aot-settled-shipped "$AOT_SETTLED_STATE" '[]'
+[ "$MF_RC" -eq 0 ] && grep -qx BUILD "$MF_ROOT/calls.log" && [ "$(grep -c '^GATE' "$MF_ROOT/calls.log")" -eq 2 ] &&
+  [ "$(mf_state '.versions["9.9.9"].status')" = fail ] && grep -qx start "$MF_ROOT/t3calls.log" &&
+  [ "$(mf_state '.versions["9.9.9"].mod.status')" = fail ] && r=0 || r=1
+mf_check "a mod-only run that fails after the mod shipped re-tests and investigates the release" "$r"
+MF_VERSION=9.9.9 MF_VERDICT=pass MF_AOT=all MF_MOD_RC=1 MF_CLODEX=2.22.1 mf_run aot-settled-unshipped "$AOT_SETTLED_STATE" '[]'
+[ "$MF_RC" -eq 0 ] && ! grep -qx BUILD "$MF_ROOT/calls.log" && ! grep -qx start "$MF_ROOT/t3calls.log" &&
+  [ "$(mf_state '.versions["9.9.9"].status')" = aot-unpatchable ] &&
+  [ "$(grep -c '^SLACK ' "$MF_ROOT/slack.log")" -eq 1 ] && grep -q 'Not paging' "$MF_ROOT/slack.log" && r=0 || r=1
+mf_check "a mod-only run that fails before the mod shipped only informs" "$r"
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
