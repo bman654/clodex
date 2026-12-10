@@ -11,7 +11,7 @@ This page explains how to bridge **every** Claude Code process on your machine �
   - endpoint-mode server: `ANTHROPIC_BASE_URL` pointing at the gateway;
   - **no live server: env untouched** — `claude` always launches normally, a stopped server never breaks anything.
 - Setting **`CLAUDE_CODE_PROCESS_WRAPPER`** to `clodex-claude` makes Claude Code invoke it as `clodex-claude <claude-binary-path> <args...>` for every process it spawns — agents view sessions and background agents are bridged automatically.
-- That ordinary process-wrapper route keeps the handed-in binary. A separate VS Code-only path (`CLAUDE_CODE_ENTRYPOINT=claude-vscode`, explicit bundled executable, live proxy server; on Windows reached through the launcher from `clodex install-vscode-launcher`) may run the clodex-patched install instead, but only when the patch manifest proves by full SHA-256 that it is the patched output of those exact pristine bytes. Missing or mismatched proof keeps the bundled binary. When the manifest identifies the other install, a refused chat spawn emits one stderr line; refused helper commands stay silent, and the inspected extension source sends chat stderr to VS Code's **Claude VSCode** output channel. Tool, hook, and agent children carry child-session markers, while background pty wrappers lose the `claude-vscode` entrypoint; neither shape substitutes. Endpoint, no-server, and direct launches do not substitute either.
+- That ordinary process-wrapper route keeps the handed-in binary. When VS Code's own Claude Code is 2.1.324 or later, the proxy server is from a clodex with the Claude Code mod, and the session can take the Bash env file below (not on Windows, and `CLAUDE_CODE_USE_POWERSHELL_TOOL` not turned on in its environment), VS Code runs its own binary with the mod and nothing below applies. Otherwise a separate VS Code-only path (`CLAUDE_CODE_ENTRYPOINT=claude-vscode`, explicit bundled executable, live proxy server; on Windows reached through the launcher from `clodex install-vscode-launcher`) may run the clodex-patched install instead, but only when the patch manifest proves by full SHA-256 that it is the patched output of those exact pristine bytes. Missing or mismatched proof keeps the bundled binary. When the manifest identifies the other install, a refused chat spawn emits one stderr line; refused helper commands stay silent, and the inspected extension source sends chat stderr to VS Code's **Claude VSCode** output channel. Tool, hook, and agent children carry child-session markers, while background pty wrappers lose the `claude-vscode` entrypoint; neither shape substitutes. Endpoint, no-server, and direct launches do not substitute either.
 - For your own terminal sessions, run **`clodex-claude`** instead of `claude` — same auto-discovery, no port or CA path to hardcode anywhere.
 - Set **`CLODEX_REQUIRE_SERVER=1`** in an isolated routed profile when bypassing Clodex must be impossible. `clodex-claude` then exits with an error if no advertised server passes its process and TCP checks. The default remains fail-open for ordinary installations.
 - A live standalone server has already snapshotted its credentials and account selection. If a wrapper launch sets `CLODEX_OAUTH_ACCOUNT` or a nonblank `CLODEX_KEY_*`, `clodex-claude` warns that the variable is ignored and still launches through that server. Restart the server with the selector, or save the provider credential and refresh its models, before launching without the process-only variable. With no live server these variables pass through unchanged.
@@ -23,6 +23,11 @@ This page explains how to bridge **every** Claude Code process on your machine �
 - Proxy-mode wrapper launches remove Anthropic entries from the union of `NO_PROXY` and `no_proxy`, while preserving unrelated bypasses. The manual server output prints the same adjusted values for users who export the proxy settings themselves.
 
 ## VS Code model picker
+
+From Claude Code 2.1.324, with clodex's mod on, `clodex-claude` runs the extension's own Claude
+Code with the mod instead of a patched copy: agents can use clodex models and `/model <alias>`
+works, but the picker shows no clodex rows (a mod cannot add them). The steps below give picker rows
+only where the extension's Claude Code is below 2.1.324, or the mod is switched off.
 
 After installing clodex, patch a compatible local Claude Code install and keep
 `clodex server --proxy` running. On macOS and Linux, find the absolute, extensionless wrapper path:
@@ -127,7 +132,31 @@ change.
 
 Port and CA discovery are automatic via `~/.clodex/server-runtime.json` — do not hardcode `HTTPS_PROXY`, ports, or certificate paths in your profile.
 
-After `clodex patch`, standard Bash-tool commands, MCP/LSP servers, hooks, and
+On Claude Code 2.1.324 and later, a proxy-mode launch through `clodex-claude` or
+`clodex claude --proxy` gives Claude Code a `CLAUDE_ENV_FILE`. Commands the Bash
+tool runs get your own proxy, bypass and CA settings back, and none of clodex's
+own variables, so `curl`, `npm` or a nested plain `claude` behave as outside
+clodex. Values a settings file changed are kept. If you set `CLAUDE_ENV_FILE` in
+your environment, clodex's file puts your settings back and then sources yours.
+If you set `CLAUDE_ENV_FILE` in a Claude Code settings file's `env`, Claude Code
+applies it after launch: yours replaces clodex's, and your Bash commands keep
+clodex's proxy and CA, from either launcher, as hooks and MCP servers do. To fix
+it, remove that setting, or set `CLAUDE_ENV_FILE` in your environment instead so
+clodex's file chains to yours. Turning on `CLAUDE_CODE_USE_POWERSHELL_TOOL` in a
+settings file is different: Bash commands still get your settings back, but
+Claude Code's PowerShell tool cannot read clodex's file and then ignores the
+variables your hooks export for it. The file is part of clodex's Claude Code mod and holds no values of
+yours. Hooks, MCP and LSP servers and the status line are not covered: they
+still see clodex's proxy settings. Neither are Windows sessions, nor sessions
+with `CLAUDE_CODE_USE_POWERSHELL_TOOL` turned on: Claude Code's PowerShell tool
+would drop the variables your hooks set if clodex gave it the file, so there
+commands keep clodex's proxy settings. Commands Claude Code runs for a remote
+session with credential variables removed skip the file too. With shell tracing
+(`set -x`) on, clodex's file keeps its proxy values out of the trace, but the
+shell still prints the path of your own env file as it sources it, and your file
+runs with your tracing back on.
+
+On a binary patched by `clodex patch`, standard Bash-tool commands, MCP/LSP servers, hooks, and
 other paths that use Claude Code's shared child environment receive the
 external proxy and CA settings rather than Clodex's local bridge settings.
 Settings-level overrides are preserved. The separate `claude --bg --exec`

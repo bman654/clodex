@@ -35,8 +35,12 @@ export async function createPatchedWrapperFixture(options: {
   testRoot: string;
   clodexHome: string;
   sentinel: string;
+  /** The version both copies report; the patch is made for it. */
+  version?: string;
+  /** Variables the launched copy also reports, as `env` (`null` when unset). */
+  recordEnv?: readonly string[];
 }): Promise<PatchedWrapperFixture> {
-  const { testRoot, clodexHome, sentinel } = options;
+  const { testRoot, clodexHome, sentinel, version = '2.1.273', recordEnv } = options;
   const patchedPath = join(testRoot, 'installed-claude');
   const handedInPath = join(testRoot, 'extension-claude');
   const markerPath = join(testRoot, 'vscode-claude-launched.json');
@@ -54,6 +58,9 @@ export async function createPatchedWrapperFixture(options: {
       '  httpProxy: process.env.HTTP_PROXY ?? null,',
       '  httpsProxy: process.env.HTTPS_PROXY ?? null,',
       '  caPath: process.env.NODE_EXTRA_CA_CERTS ?? null,',
+      ...(recordEnv === undefined ? [] : [
+        `  env: Object.fromEntries(${JSON.stringify(recordEnv)}.map(name => [name, process.env[name] ?? null])),`,
+      ]),
       '};',
       `writeFileSync(${JSON.stringify(markerPath)}, JSON.stringify(result));`,
       "process.stdout.write(JSON.stringify(result) + '\\n');",
@@ -66,7 +73,7 @@ export async function createPatchedWrapperFixture(options: {
       path,
       [
         '#!/bin/sh',
-        'if [ "$1" = "--version" ]; then echo "2.1.273 (Claude Code)"; exit 0; fi',
+        `if [ "$1" = "--version" ]; then echo "${version} (Claude Code)"; exit 0; fi`,
         'if grep -q \'/[*]ccpatch:\' "$0"; then identity=patched-install; else identity=extension-bundle; fi',
         `exec ${JSON.stringify(process.execPath)} ${JSON.stringify(resultHelper)} "$identity" "$@"`,
         '',

@@ -15,6 +15,7 @@ import { fileURLToPath } from 'node:url';
 /** Every file the mod ships, relative to its folder. Nothing else is copied. */
 export const CLAUDE_MOD_FILES = [
   '.claude-plugin/plugin.json',
+  'env.sh',
   'hooks/hooks.json',
   'hooks/register.ts',
   'hooks/tag.ts',

@@ -59,7 +59,9 @@ import {
   MOD_SETUP_FAILED_NOTICE,
   SERVER_PREDATES_MOD_NOTICE,
   wrapperClaudeModLaunch,
+  type WrapperLaunch,
 } from './wrapper-claude-mod.js';
+import { modReplacesPatchedCopy } from './wrapper-substitution-gate.js';
 import { exitAfterDrain } from './process-exit.js';
 
 const isWindows = process.platform === 'win32';
@@ -217,25 +219,34 @@ async function main(): Promise<void> {
   // explicit path authoritative; discovery must never pick a different binary.
   // On Windows this runs under the native launcher and reaches the spawn
   // fallback below, which starts a `.exe` directly — the selector accepts
-  // nothing else there.
-  let substitution: WrapperTargetDecision | undefined;
-  if (
-    handedInClaudePath
-    && wrapperSubstitutionEligible(process.env, state)
-  ) {
-    substitution = finalizeWrapperTarget(prepareWrapperTarget(handedInClaudePath));
-    claudePath = substitution.path;
-  }
-
+  // nothing else there. Where clodex's Claude Code mod and the Bash env file
+  // cover the extension's own binary, that binary runs with them instead
+  // (`modReplacesPatchedCopy`).
+  //
   // clodex's Claude Code mod, from this package, on Claude Code 2.1.324 and later.
-  const launch = await wrapperClaudeModLaunch({
-    claudePath: claudePath!,
+  const prepareLaunch = (path: string, substitution: WrapperTargetDecision | undefined) => wrapperClaudeModLaunch({
+    claudePath: path,
     args: claudeArgs,
     env,
     inherited: process.env,
     state,
     substitution: substitution?.reason,
   });
+  let substitution: WrapperTargetDecision | undefined;
+  let launch: WrapperLaunch | undefined;
+  if (
+    handedInClaudePath
+    && wrapperSubstitutionEligible(process.env, state)
+  ) {
+    const own = await prepareLaunch(handedInClaudePath, undefined);
+    if (modReplacesPatchedCopy(own, state)) {
+      launch = own;
+    } else {
+      substitution = finalizeWrapperTarget(prepareWrapperTarget(handedInClaudePath));
+      claudePath = substitution.path;
+    }
+  }
+  launch ??= await prepareLaunch(claudePath!, substitution);
   const chat = wrapperInvocationIsChat(claudeArgs) || process.stderr.isTTY === true;
   // The fallback notice tells the user to re-run `clodex patch`, which is wrong advice where the
   // mod is loaded instead — only once it is actually in place: a mod that could not be written

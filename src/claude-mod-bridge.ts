@@ -10,7 +10,14 @@
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { BRIDGE_CONTRACT, judgeBridge, routeLookupKey, type RouteLookup } from '../claude-mod/hooks/tag.js';
+import {
+  BRIDGE_CONTRACT,
+  judgeBridge,
+  parseBridgeText,
+  routeLookupKey,
+  type BridgeRead,
+  type RouteLookup,
+} from '../claude-mod/hooks/tag.js';
 import { getClaudeModHome } from './claude-mod-package.js';
 import { VERSION } from './constants.js';
 import { removeFileIfSame, type RemovalSeam } from './publish-folder.js';
@@ -165,4 +172,20 @@ export function readBridgeSeed(path: string, env: NodeJS.ProcessEnv, mainModel?:
   const { bridge } = read;
   const route = mainModel === undefined ? undefined : bridge.routes.get(routeLookupKey(mainModel, bridge.lookup));
   return route !== undefined && !('unavailable' in route) ? route.window : bridge.baseWindow;
+}
+
+/**
+ * The bridge file at `path` as the mod reads it (`parseBridgeText`), or `undefined` when the mod
+ * would not route by it: unreadable, another contract's, or from a gateway too old to write
+ * `lookup` and each route's `identity`.
+ */
+export function readBridgeFile(path: string): BridgeRead | undefined {
+  let text: string;
+  try {
+    text = readFileSync(path, 'utf8');
+  } catch {
+    return undefined;
+  }
+  const read = parseBridgeText(text);
+  return read.kind === 'bridge' ? read.bridge : undefined;
 }

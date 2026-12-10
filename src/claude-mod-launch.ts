@@ -1,5 +1,6 @@
 // src/claude-mod-launch.ts — clodex's Claude Code mod for `clodex claude` launches.
 
+import { releaseInheritedBashEnv, withBashEnvFile } from './bash-env-file.js';
 import { readBridgeSeed } from './claude-mod-bridge.js';
 import {
   claudeModSetupFailed,
@@ -77,7 +78,7 @@ export function mainModelArgument(args: readonly string[]): string | undefined {
  * model) cannot be told from an inherited one it happens to equal.
  */
 export function claudeModLaunchBase(inherited: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  return scrubInheritedModEnv(inherited);
+  return releaseInheritedBashEnv(scrubInheritedModEnv(inherited), inherited);
 }
 
 /**
@@ -88,20 +89,25 @@ export function claudeModLaunchBase(inherited: NodeJS.ProcessEnv = process.env):
  *   window to seed (the launch model's, which endpoint launches already set — `launchSetWindow`,
  *   claimed when it is still the value the launch wrote — or one read from the bridge file, seeded
  *   only where no caller set a window)
+ * @param proxy a proxy-mode launch: one that carries the mod also gets the Bash env file
+ *   (`bash-env-file.ts`), so the commands its Bash tool runs do not go through clodex's proxy. It
+ *   replaces the patch's own, so a launch without the mod gets none.
  */
 export function claudeModLaunchEnv(
   childEnv: NodeJS.ProcessEnv,
   mod: MaterialisedClaudeMod | null,
   bridge: { path?: string; seed: number | undefined; launchSetWindow?: boolean },
+  proxy = false,
 ): NodeJS.ProcessEnv {
   if (!mod) return childEnv;
-  return withClaudeModEnv(childEnv, {
+  const withMod = withClaudeModEnv(childEnv, {
     folder: mod.folder,
     id: mod.id,
     ...(bridge.path === undefined ? {} : { bridgePath: bridge.path }),
     ...(bridge.seed === undefined ? {} : { seed: bridge.seed }),
     ...(bridge.launchSetWindow === true ? { launchSetWindow: true } : {}),
   });
+  return proxy ? withBashEnvFile(withMod, childEnv, mod.folder) : withMod;
 }
 
 /**
