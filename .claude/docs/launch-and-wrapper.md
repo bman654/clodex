@@ -117,10 +117,37 @@ the mod cannot route it refuses with a reason; it never lets a tagged agent run 
   absent" from "not seen yet". Every build adds `<id>@<version>` to `CLODEX_MOD_LOADED` (process
   env, shared by every plugin) on entry to every hook; a build the environment does not name never
   routes: until the named build shows up there it refuses tags with the restart command
-  (`claude daemon stop --any`), and after that it stays inert. One build routes, or none does and
+  (`claude daemon stop --any`), and after that it stays inert. When the environment names no build
+  at all, the refusal also names a pane teammate (below) and the `in-process` setting, since the
+  restart does nothing for one. One build routes, or none does and
   tags are refused, in any interleaving. `CLODEX_CLAUDE_MOD` set to `0`/`false`/`no`/`off` (any
   case) in the session's environment makes every build inert. Launchers scrub an inherited roll
   call with the other mod variables.
+- **Pane teammates.** With `teammateMode` `tmux`, Claude Code starts each agent-team teammate as a
+  new `claude` process in a split pane: tmux's environment, plus what Claude Code forwards from the
+  lead. Observed on 2.1.341 (darwin-arm64), 2026-12-10:
+  - **What the process gets:** `--plugin-dir`, `--model <name>` and `--settings` from the lead, plus
+    the proxy variables, `NODE_EXTRA_CA_CERTS`, `CLAUDE_CONFIG_DIR` and `ANTHROPIC_BASE_URL`.
+  - **What it lacks:** every `CLODEX_*` variable, `CLAUDE_CODE_MAX_CONTEXT_TOKENS`,
+    `CLAUDE_ENV_FILE` and `ANTHROPIC_API_KEY`.
+  - **What works:** the lead's mod routes the teammate's own spawn, so the teammate runs on its
+    clodex model (proxy mode, and a `--listen local` endpoint gateway).
+  - **What doesn't:**
+    - Its own Agent calls that name a clodex model (a tag, or `model`) are refused: with no
+      `CLODEX_MOD_ID` the mod there is unnamed (see the roll call above). Its Agent description
+      gains no clodex text either, and once a luna teammate told to use `sol` sent
+      `model: "sonnet"` instead, so nothing refused it.
+    - Read from the code, not measured: an untagged bare alias (a Workflow `{ model }`, an agent
+      definition's `model`) is not refused there and can reach the gateway, which serves it only if
+      that alias's target route exists.
+    - Claude Code assumes a 1M window for a clodex model it doesn't recognise, so auto-compaction
+      may come too late for a smaller window (the window was observed; compaction was not).
+  - **Endpoint launches:** the teammate had no `ANTHROPIC_API_KEY`, and its header showed the
+    claude.ai plan. A `--listen local` gateway served it; one that needs its password is unverified.
+  - **Not measured:** `iterm2` and `auto`.
+  - **In-process teammates** (`teammateMode` `in-process`, set in the lead's settings, then restart
+    the lead; per the 2.1.337 bundle a `--teammate-mode` launch flag overrides the setting) share
+    the lead's process and environment. A luna in-process teammate's own `sol` agent was routed.
 - **Materialised, never loaded from npm.** Claude Code writes type definitions into the plugin
   folder it loads, so every launcher (and `clodex server`) publishes its build to
   `$CLODEX_HOME/claude-mod/<id>/` by fresh sibling + rename, never rewriting a populated folder. A

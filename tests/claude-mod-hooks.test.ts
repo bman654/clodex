@@ -800,6 +800,31 @@ describe('clodex mod hooks', () => {
       }
     });
 
+    it('names a pane teammate as a cause only when the environment names no build at all', async () => {
+      // A teammate Claude Code opens in its own tmux pane carries the mod but no CLODEX_MOD_ID: it is
+      // told what works (in-process teammates), not only the background-session restart.
+      for (const id of [null, '']) {
+        const teammate = m.world({ id, data: 'unset', env: { HTTPS_PROXY: 'http://127.0.0.1:17645' } });
+        await startChain(teammate, m);
+        const unnamed = [
+          await expectDeny(teammate, spawnEvent('[model: sol]\ngo'), NOT_STARTED),
+          denyOf((await m.agent(teammate, { prompt: 'go', model: 'sol' })).spawn?.result),
+          await expectDeny(teammate, spawnEvent('go', { model: 'clodex:chatgpt:gpt-6.2-sol' })),
+        ];
+        for (const text of unnamed) {
+          expect(text).toContain('missing the settings of the clodex launch');
+          expect(text).toContain('`teammateMode` to `in-process`');
+          expect(text).toContain('claude daemon stop --any');
+        }
+      }
+      // An environment naming another build keeps the background-restart text alone.
+      const stale = m.world({ id: 'aaaaaaaaaaaa' });
+      await startChain(stale, m);
+      const text = await expectDeny(stale, spawnEvent('[model: sol]\ngo'), 'claude daemon stop --any');
+      expect(text).toContain('did not come from the clodex launch that loaded this mod');
+      expect(text).not.toContain('teammate');
+    });
+
     it('refuses a tag with the restart command when the environment names no gateway', async () => {
       for (const id of ['aaaaaaaaaaaa', null]) {
         const world = m.world({ id, data: 'unset' });
