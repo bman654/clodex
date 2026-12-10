@@ -129,9 +129,9 @@ the mod cannot route it refuses with a reason; it never lets a tagged agent run 
   Builds before the id stopped hashing the clodex version (2.23.0) skip a roll-call entry without an
   `@`, so every build keeps writing one.
 - **Managed mods only.** With `allowManagedModsOnly` in the options of Claude Code's built-in
-  `cc-plugin-sec-default` plugin, from managed (policy) settings only, Claude Code keeps the hooks
-  module of every mod that managed settings do not enable, ours from `--plugin-dir` included, and
-  logs why only to its debug log (2.1.337 bundle; the strings are in 2.1.341). Managed settings
+  `cc-plugin-sec-default` plugin, read from the policy source only, Claude Code leaves out the
+  hooks module of every mod that managed settings do not enable, ours from `--plugin-dir` included,
+  and logs why only to its debug log (2.1.337 bundle; the strings are in 2.1.341). Managed settings
   enable a plugin by `name@marketplace: true`, exactly, with no wildcard; a `--plugin-dir` copy whose
   name a managed entry names is locked out ("blocked by managed settings"). So an administrator
   copies `dist/claude-mod/` and enables `clodex-<id>@clodex`; Claude Code then runs that copy and
@@ -139,13 +139,20 @@ the mod cannot route it refuses with a reason; it never lets a tagged agent run 
   - `src/managed-mod-policy.ts` reads the managed folder (`managed-settings.json`, then the
     `managed-settings.d/*.json` drop-ins by name), the macOS managed-preferences files (through
     `plutil`, only when one exists) and the server-managed cache (`remote-settings.json` in Claude
-    Code's config folder), and combines them. Approximate on purpose, since it only decides a
-    warning: Claude Code takes the highest source unless told to merge, and distrusts a managed file
-    this account can write; the Windows registry is not read.
-  - Both launchers warn at launch when the policy is on and no managed entry enables this build
-    (`managedModNotice`), naming the folder to copy and the entry to enable; `clodex-claude` only
-    for chat launches, like its other notices. The gateways' refusal of an unread tag adds the same
-    sentence (`managedPolicyCause` in `src/model-refusals.ts`), read only when it refuses.
+    Code's config folder). Like Claude Code (`xU`, `en`) it uses only the highest of those that has
+    settings, unless the first one at or above it to set `managedSourcesBehavior` says `"merge"`.
+    It reads `allowManagedModsOnly` only under the full plugin name, as Claude Code's check (`ict`)
+    does. Approximate on purpose, since it only decides a warning: it does not check that a source
+    is trusted (a managed file this account can write, an unconfirmed server-managed cache) and does
+    not read the Windows registry.
+  - Both launchers warn at launch when the policy is on and the settings in use do not enable this
+    build (`managedModNotice`), naming the folder to copy and the entry to enable, and saying so when
+    the entry sits in a lower source that has no effect; `clodex-claude` only for chat launches, like
+    its other notices.
+  - The gateways' refusal of an unread tag adds the same sentence as "the likely cause"
+    (`managedPolicyCause` in `src/model-refusals.ts`), read only when it refuses. It describes the
+    gateway's machine and package, not the session's, so `clodex server --listen network`, whose
+    clients may be elsewhere, leaves it out.
   - A managed copy of another build, in a session whose launcher names a newer one, refuses tags
     with "ask your administrator" rather than the restart, which would not help: it reads the
     policy with `$.settings.read({ source: 'policy' })`, and under it a build whose hooks run is a

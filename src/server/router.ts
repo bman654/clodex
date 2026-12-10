@@ -295,6 +295,14 @@ async function routeRequest(
   }
 }
 
+/**
+ * Whether every client is on this machine, so this machine's managed settings can explain a
+ * refusal (`managedPolicyCause`). A network server's clients may be elsewhere.
+ */
+export function servesOnlyThisMachine(host: string): boolean {
+  return host === '127.0.0.1' || host === '::1' || host === 'localhost';
+}
+
 async function handleAnthropicMessages(
   req: IncomingMessage,
   res: ServerResponse,
@@ -316,7 +324,7 @@ async function handleAnthropicMessages(
     // The catalog's own lookup: a Daybreak alias resolves to a copy carrying its program.
     const model = options.catalog.get(id);
     return model && routeIdentityKey(`${gatewayProviderId(model)}:${model.id}`, model.accessPrograms);
-  });
+  }, servesOnlyThisMachine(options.host) ? undefined : () => null);
   if (backstop) {
     plog(`tagged agent request refused: model=${body.model}`);
     sendJson(res, 400, { type: 'error', error: { type: 'invalid_request_error', message: backstop } });

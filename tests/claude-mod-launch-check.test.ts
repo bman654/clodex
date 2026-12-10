@@ -261,10 +261,17 @@ describe('launch decision and patch check, by version and switch', () => {
   });
 
   describe('managed settings that let Claude Code run only managed mods', () => {
+    // Server-managed settings, in Claude Code's config folder: the one managed source a test can write.
     const remote = (settings: unknown): void => {
-      mkdirSync(join(home, '.claude'), { recursive: true });
-      writeFileSync(join(home, '.claude', 'remote-settings.json'), JSON.stringify(settings));
+      mkdirSync(process.env.CLAUDE_CONFIG_DIR!, { recursive: true });
+      writeFileSync(join(process.env.CLAUDE_CONFIG_DIR!, 'remote-settings.json'), JSON.stringify(settings));
     };
+    const inherited = process.env.CLAUDE_CONFIG_DIR;
+    beforeEach(() => { process.env.CLAUDE_CONFIG_DIR = join(home, 'claude-config'); });
+    afterEach(() => {
+      if (inherited === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = inherited;
+    });
     const limit = { pluginConfigs: { 'cc-plugin-sec-default@builtin': { options: { allowManagedModsOnly: true } } } };
 
     it('reports, with the folder to install and the entry to enable, a mod they do not enable', async () => {
@@ -272,7 +279,7 @@ describe('launch decision and patch check, by version and switch', () => {
       const result = await launchCheck(installClaude('2.1.340'), false);
       expect(result.mod).not.toBeNull();
       expect(result.reported).toHaveLength(1);
-      expect(result.reported[0]).toMatch(/^clodex: Claude Code here runs only mods .*\(allowManagedModsOnly\)/);
+      expect(result.reported[0]).toMatch(/^clodex: On this machine Claude Code runs only the mods .*\(allowManagedModsOnly\)/);
       expect(result.reported[0]).toContain(`install it from ${hoisted.shippedDir} (README.md there)`);
       expect(result.reported[0]).toContain(`"clodex-${modId}@clodex": true`);
       expect(result.said).toBe('');

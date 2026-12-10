@@ -6,29 +6,38 @@
 // debug log, so agents fail to use clodex models with no visible reason. This reads the managed
 // settings clodex can read cheaply, so a launch can say why and what to install.
 //
-// Approximate by design; it only ever decides whether to print a warning. Claude Code (2.1.337) uses
-// the highest managed source that has settings (server-managed, then MDM, then the managed folder)
-// unless `managedSourcesBehavior` merges them, and ignores a managed file this account could change.
-// clodex reads every source below and combines them, so a lower source can make it warn about a
-// setting a higher one overrides. It never starts a process unless a macOS managed-preferences file
-// exists, and it reads no Windows registry source, which would cost a process on every launch.
+// Approximate by design; it only ever decides whether to print a warning. Like Claude Code (2.1.337,
+// `xU` and `en`), it uses the highest managed source that has settings (server-managed, then MDM,
+// then the managed folder), or all of them when that source sets `managedSourcesBehavior` to
+// `"merge"`. Unlike Claude Code it does not check that a source is trusted (a managed file this
+// account could change, an unconfirmed server-managed cache), and it reads no Windows registry
+// source, which would cost a process on every launch. It starts a process only when a macOS
+// managed-preferences file exists.
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { join } from 'node:path';
 import { allowManagedModsOnlyOf, limitsModsToManaged } from '../claude-mod/hooks/tag.js';
 import { getClaudeConfigDir } from './paths.js';
 
 /** A clodex mod build in an `enabledPlugins` key: `clodex-<id>@<marketplace>`. */
-const CLODEX_PLUGIN_KEY = /^clodex-([0-9a-f]{12})@(.+)$/;
+const CLODEX_PLUGIN_KEY = /^clodex-([0-9a-f]{12})@.+$/;
 const PLIST_DOMAIN = 'com.anthropic.claudecode';
+/** Claude Code reads at most this much of a managed settings file or a plist's conversion. */
+const MAX_SETTINGS_BYTES = 2 * 1024 * 1024;
+/** The marketplace `dist/claude-mod/` declares (`scripts/build-claude-mod.mjs`). */
+const SHIPPED_MARKETPLACE = 'clodex';
+/** At most this many other enabled builds are named in a notice. */
+const NAMED_BUILDS = 3;
 
 export interface ManagedModPolicy {
-  /** Managed settings turn on `allowManagedModsOnly`. */
+  /** The managed settings Claude Code uses turn on `allowManagedModsOnly`. */
   modsLimited: boolean;
-  /** The clodex builds managed `enabledPlugins` turns on, each with the marketplace it names. */
-  enabled: ReadonlyArray<{ id: string; marketplace: string }>;
+  /** The ids of the clodex builds those settings turn on. */
+  enabled: readonly string[];
+  /** Ids turned on only in a managed source Claude Code does not use here (a lower one). */
+  enabledUnused: readonly string[];
 }
 
 export interface ManagedSettingsSources {
@@ -38,6 +47,17 @@ export interface ManagedSettingsSources {
   remoteFile: string;
   /** macOS managed-preferences files, most specific first. */
   plists: readonly string[];
+}
+
+/**
+ * The managed settings documents of each source, highest precedence first. A source holds one
+ * document, except the managed folder: its file, then its drop-ins by name, a later one's value for
+ * a key replacing an earlier one's.
+ */
+export interface ManagedSettingsTiers {
+  remote: readonly unknown[];
+  mdm: readonly unknown[];
+  file: readonly unknown[];
 }
 
 /** Where Claude Code looks for managed settings on this platform (2.1.337; the paths are fixed). */
@@ -72,9 +92,19 @@ function currentUser(): string | undefined {
   }
 }
 
+/** JSON text as Claude Code decodes it: UTF-8, or UTF-16 LE behind its byte-order mark. */
+function decodeJson(bytes: Buffer): unknown {
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) return JSON.parse(bytes.subarray(2).toString('utf16le'));
+  const text = bytes.toString('utf8');
+  return JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
+}
+
+/** A regular file of settings JSON within Claude Code's size limit; `undefined` for anything else. */
 function readJson(path: string): unknown {
   try {
-    return JSON.parse(readFileSync(path, 'utf8'));
+    const stat = statSync(path);
+    if (!stat.isFile() || stat.size > MAX_SETTINGS_BYTES) return undefined;
+    return decodeJson(readFileSync(path));
   } catch {
     return undefined;
   }
@@ -87,6 +117,7 @@ function readPlist(path: string): unknown {
     const result = spawnSync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', '--', path], {
       encoding: 'utf8',
       timeout: 2000,
+      maxBuffer: MAX_SETTINGS_BYTES,
       windowsHide: true,
     });
     return result.status === 0 ? JSON.parse(result.stdout) : undefined;
@@ -111,17 +142,22 @@ function managedFolderDocuments(dir: string): unknown[] {
   ].filter(document => document !== undefined);
 }
 
-/** Every managed settings document clodex can read, lowest precedence first. */
-export function readManagedSettingsDocuments(
+/** Every managed settings source clodex can read, by tier. */
+export function readManagedSettingsTiers(
   sources: ManagedSettingsSources = managedSettingsSources(),
   plist: (path: string) => unknown = readPlist,
-): unknown[] {
-  const mdm = sources.plists.map(plist).find(document => document !== undefined);
-  return [
-    ...managedFolderDocuments(sources.managedDir),
-    ...(mdm === undefined ? [] : [mdm]),
-    readJson(sources.remoteFile),
-  ].filter(document => document !== undefined);
+): ManagedSettingsTiers {
+  let mdm: unknown;
+  for (const path of sources.plists) {
+    mdm = plist(path);
+    if (mdm !== undefined) break;
+  }
+  const remote = readJson(sources.remoteFile);
+  return {
+    remote: remote === undefined ? [] : [remote],
+    mdm: mdm === undefined ? [] : [mdm],
+    file: managedFolderDocuments(sources.managedDir),
+  };
 }
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -130,31 +166,76 @@ function record(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
-/**
- * The policy those documents set. A later document's value for a key replaces an earlier one's, as
- * drop-ins do in Claude Code. Claude Code treats any `allowManagedModsOnly` other than `false` as on,
- * and turns a marketplace plugin on only for `true`.
- */
-export function managedModPolicy(documents: readonly unknown[]): ManagedModPolicy {
-  let limit: unknown;
-  const plugins = new Map<string, unknown>();
+/** Keys that do not make a source one with settings (`x7t`, 2.1.337). */
+const NOT_SETTINGS: ReadonlySet<string> = new Set(['$schema', 'managedSourcesBehavior', 'wslInheritsWindowsSettings']);
+
+/** Whether a source has settings, which is what makes it the one Claude Code uses. */
+function holdsSettings(documents: readonly unknown[]): boolean {
+  return documents.some(document => Object.keys(record(document) ?? {}).some(key => !NOT_SETTINGS.has(key)));
+}
+
+/** The source's `managedSourcesBehavior`, a later document's replacing an earlier one's. */
+function behaviorOf(documents: readonly unknown[]): unknown {
+  let behavior: unknown;
   for (const document of documents) {
-    const settings = record(document);
-    if (settings === undefined) continue;
-    const value = allowManagedModsOnlyOf(settings);
-    if (value !== undefined) limit = value;
-    for (const [key, enabled] of Object.entries(record(settings['enabledPlugins']) ?? {})) plugins.set(key, enabled);
+    const value = record(document)?.['managedSourcesBehavior'];
+    if (value !== undefined) behavior = value;
   }
-  const enabled = [...plugins].flatMap(([key, value]) => {
-    const match = value === true ? CLODEX_PLUGIN_KEY.exec(key) : null;
-    return match ? [{ id: match[1]!, marketplace: match[2]! }] : [];
+  return behavior;
+}
+
+/**
+ * The documents of the sources Claude Code uses, lowest precedence first: the highest source with
+ * settings, or every one when the first source at or above it to set `managedSourcesBehavior` sets
+ * `"merge"`.
+ */
+function usedDocuments(tiers: ManagedSettingsTiers): readonly unknown[] {
+  const ordered = [tiers.remote, tiers.mdm, tiers.file];
+  const highest = ordered.findIndex(holdsSettings);
+  if (highest === -1) return [];
+  const behavior = ordered.slice(0, highest + 1).map(behaviorOf).find(value => value !== undefined);
+  return behavior === 'merge' ? ordered.filter(holdsSettings).reverse().flat() : ordered[highest]!;
+}
+
+/** The clodex builds these documents turn on, a later document's entry replacing an earlier one's. */
+function enabledBuilds(documents: readonly unknown[]): string[] {
+  const entries = new Map<string, unknown>();
+  for (const document of documents) {
+    for (const [key, value] of Object.entries(record(record(document)?.['enabledPlugins']) ?? {})) {
+      // Claude Code drops a malformed entry rather than let it replace an earlier one.
+      if (typeof value === 'boolean' || Array.isArray(value)) entries.set(key, value);
+    }
+  }
+  // Only true turns a marketplace plugin on; a list of versions leaves it off.
+  return [...entries].flatMap(([key, value]) => {
+    const id = value === true ? CLODEX_PLUGIN_KEY.exec(key)?.[1] : undefined;
+    return id === undefined ? [] : [id];
   });
-  return { modsLimited: limitsModsToManaged(limit), enabled };
+}
+
+/**
+ * The policy the managed settings Claude Code uses set: `allowManagedModsOnly` from the last
+ * document that sets it, and the clodex builds turned on, as Claude Code merges drop-ins.
+ */
+export function managedModPolicy(tiers: ManagedSettingsTiers): ManagedModPolicy {
+  const used = usedDocuments(tiers);
+  let limit: unknown;
+  for (const document of used) {
+    const value = allowManagedModsOnlyOf(document);
+    if (value !== undefined) limit = value;
+  }
+  const enabled = enabledBuilds(used);
+  const everywhere = enabledBuilds([...tiers.file, ...tiers.mdm, ...tiers.remote]);
+  return {
+    modsLimited: limitsModsToManaged(limit),
+    enabled,
+    enabledUnused: everywhere.filter(id => !enabled.includes(id)),
+  };
 }
 
 /** The policy this machine's managed settings set, as far as clodex can read them. */
 export function readManagedModPolicy(): ManagedModPolicy {
-  return managedModPolicy(readManagedSettingsDocuments());
+  return managedModPolicy(readManagedSettingsTiers());
 }
 
 /**
@@ -165,16 +246,17 @@ export function readManagedModPolicy(): ManagedModPolicy {
  * @param marketplaceDir the folder this clodex ships the mod in, which an administrator copies
  */
 export function managedModNotice(policy: ManagedModPolicy, id: string, marketplaceDir: string): string | null {
-  if (!policy.modsLimited || policy.enabled.some(build => build.id === id)) return null;
-  const marketplace = policy.enabled[0]?.marketplace ?? 'clodex';
-  const entry = `"clodex-${id}@${marketplace}": true`;
-  const older = policy.enabled.map(build => `clodex-${build.id}`).join(', ');
-  return (older === ''
-    ? 'Claude Code here runs only mods your organization\'s managed settings enable (allowManagedModsOnly), '
-      + 'and they do not enable clodex\'s mod, so agents in this session cannot use clodex models.'
-    : `Claude Code here runs only mods your organization's managed settings enable (allowManagedModsOnly), `
-      + `and they enable ${older}, not this clodex's mod build ${id}, so agents in this session cannot use `
-      + 'clodex models.')
-    + ` An administrator can install it from ${marketplaceDir} (README.md there) and enable ${entry} in `
-    + 'managed settings.';
+  if (!policy.modsLimited || policy.enabled.includes(id)) return null;
+  const others = policy.enabled.filter(other => other !== id);
+  const named = others.slice(0, NAMED_BUILDS).map(other => `clodex-${other}`).join(', ')
+    + (others.length > NAMED_BUILDS ? ` and ${others.length - NAMED_BUILDS} more` : '');
+  const unused = policy.enabledUnused.includes(id)
+    ? ' (they enable it only in a managed source Claude Code does not use here: it uses only the '
+      + 'highest one that has settings, unless that one sets "managedSourcesBehavior": "merge")'
+    : '';
+  return 'On this machine Claude Code runs only the mods your organization\'s managed settings enable '
+    + `(allowManagedModsOnly), and they enable ${named === '' ? 'no build of clodex\'s mod' : named}, `
+    + `not this clodex's mod build ${id}${unused}, so agents cannot use clodex models. An administrator `
+    + `can install it from ${marketplaceDir} (README.md there) and enable `
+    + `"clodex-${id}@${SHIPPED_MARKETPLACE}": true in the managed settings Claude Code uses.`;
 }

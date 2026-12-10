@@ -80,8 +80,12 @@ settings turn on \`allowManagedModsOnly\`, Claude Code leaves it out, and agents
 models. To allow it, an administrator installs this folder as a managed marketplace:
 
 1. Copy this whole folder somewhere only administrators can change it.
-2. Add these managed settings, with \`path\` set to where you copied it (for example as a
-   \`managed-settings.d/50-clodex.json\` drop-in):
+2. Add these managed settings, with \`path\` set to where you copied it, to the same managed
+   settings that turn on \`allowManagedModsOnly\`. Claude Code uses only the highest managed source
+   that has settings (server-managed settings, then MDM, then the managed settings folder), unless
+   that source sets \`"managedSourcesBehavior": "merge"\`; an entry in a lower source has no effect.
+   Where the managed settings folder is that source, a drop-in such as
+   \`managed-settings.d/50-clodex.json\` works:
 
 \`\`\`json
 {

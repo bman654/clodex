@@ -337,17 +337,16 @@ export function readModSwitch(value: unknown): 'on' | 'off' | undefined {
 
 /**
  * `allowManagedModsOnly` as one managed settings document sets it, or `undefined` when it does not:
- * an option of the built-in `cc-plugin-sec-default` plugin, which Claude Code also reads under its
- * older name, `sec-default@builtin`, the full name winning (`pye`, 2.1.337).
+ * an option of the built-in `cc-plugin-sec-default` plugin, read where Claude Code's check reads it
+ * (`ict`, 2.1.337). A value its settings schema rejects (not a string, number, boolean or list of
+ * strings) counts as not set.
  */
 export function allowManagedModsOnlyOf(settings: unknown): unknown {
-  let value: unknown;
-  const configs = recordOf(recordOf(settings)?.['pluginConfigs']);
-  for (const key of ['sec-default@builtin', 'cc-plugin-sec-default@builtin']) {
-    const options = recordOf(recordOf(configs?.[key])?.['options']);
-    if (options !== undefined && Object.hasOwn(options, 'allowManagedModsOnly')) value = options['allowManagedModsOnly'];
-  }
-  return value;
+  const options = recordOf(recordOf(recordOf(recordOf(settings)?.['pluginConfigs'])?.['cc-plugin-sec-default@builtin'])?.['options']);
+  const value = options?.['allowManagedModsOnly'];
+  const valid = ['string', 'number', 'boolean'].includes(typeof value)
+    || (Array.isArray(value) && value.every(item => typeof item === 'string'));
+  return valid ? value : undefined;
 }
 
 /** Whether that value lets Claude Code run only managed mods: anything but absent or `false`. */

@@ -130,6 +130,9 @@ function wrapperEnv(
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     CLODEX_HOME: clodexHome,
+    // Claude Code's config folder holds server-managed settings, which the wrapper reads: never the
+    // developer's own.
+    CLAUDE_CONFIG_DIR: join(clodexHome, 'claude-config'),
     ...envOverrides,
   };
   for (const name of [

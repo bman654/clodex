@@ -848,7 +848,7 @@ describe('clodex mod hooks', () => {
 
     it('names an out-of-date managed copy, not a restart, where managed settings allow only managed mods', async () => {
       const limit = (key: string, value: unknown) => ({ pluginConfigs: { [key]: { options: { allowManagedModsOnly: value } } } });
-      // Both names set: the full name wins, as in Claude Code.
+      // Claude Code's check reads only the full name; the older one alone changes nothing.
       const both = (older: unknown, full: unknown) => ({ pluginConfigs: {
         'sec-default@builtin': { options: { allowManagedModsOnly: older } },
         'cc-plugin-sec-default@builtin': { options: { allowManagedModsOnly: full } },
@@ -856,7 +856,7 @@ describe('clodex mod hooks', () => {
       // Under that policy Claude Code runs no copy but a managed one: the named build is never coming.
       for (const policy of [
         limit('cc-plugin-sec-default@builtin', true),
-        limit('sec-default@builtin', 'on'),
+        limit('cc-plugin-sec-default@builtin', 'on'),
         both(false, true),
       ]) {
         const world = m.world({ id: 'aaaaaaaaaaaa', sources: { policy } });
@@ -877,6 +877,8 @@ describe('clodex mod hooks', () => {
       const off = [
         m.world({ id: 'aaaaaaaaaaaa', sources: { policy: limit('cc-plugin-sec-default@builtin', false) } }),
         m.world({ id: 'aaaaaaaaaaaa', sources: { policy: both(true, false) } }),
+        m.world({ id: 'aaaaaaaaaaaa', sources: { policy: limit('sec-default@builtin', true) } }),
+        m.world({ id: 'aaaaaaaaaaaa', sources: { policy: limit('cc-plugin-sec-default@builtin', null) } }),
         m.world({ id: 'aaaaaaaaaaaa', sources: { policy: { pluginConfigs: {} } } }),
         m.world({ id: 'aaaaaaaaaaaa', sources: { user: limit('cc-plugin-sec-default@builtin', true) } }),
         m.world({ id: 'aaaaaaaaaaaa', settings: limit('cc-plugin-sec-default@builtin', true) }),

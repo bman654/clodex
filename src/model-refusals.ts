@@ -188,13 +188,16 @@ function sameModel(tagged: string, running: string, identify: RouteIdentity): bo
 }
 
 /**
- * Why nothing in the session read a tag, when this machine's managed settings say so: they let
+ * Why nothing in the session read a tag, when this machine's managed settings suggest it: they let
  * Claude Code run only managed mods and do not enable this clodex's mod build
- * (`managed-mod-policy.ts`). Read only when a tag is refused, which is rare, so never cached.
+ * (`managed-mod-policy.ts`). A likely cause, not a certain one: the gateway reads its own machine's
+ * settings and package, not the session's, and cannot tell whether the session's launch carried
+ * the mod at all. Read only when a tag is refused, which is rare, so never cached.
  */
-function managedPolicyCause(): string | null {
+export function managedPolicyCause(): string | null {
   const mod = readShippedClaudeMod();
-  return mod === null ? null : managedModNotice(readManagedModPolicy(), mod.id, mod.marketplaceDir);
+  const notice = mod === null ? null : managedModNotice(readManagedModPolicy(), mod.id, mod.marketplaceDir);
+  return notice === null ? null : `The likely cause: ${notice.charAt(0).toLowerCase()}${notice.slice(1)}`;
 }
 
 /**
@@ -212,8 +215,8 @@ function managedPolicyCause(): string | null {
  * queued message Claude Code folds into a tool result's content, which is never read; and any
  * delivery frame `deliveredMessage` does not know.
  *
- * @param managedCause why the tag went unread, when managed settings say so; read from this machine
- *   unless given (tests)
+ * @param managedCause why the tag went unread, when managed settings suggest it; read from this
+ *   machine unless given. A gateway that serves other machines passes one that gives none.
  */
 export function tagBackstopRefusal(
   body: { model?: unknown; messages?: unknown },

@@ -15,7 +15,7 @@ vi.mock('../src/claude-mod-package.js', async importOriginal => ({
 
 vi.mock('../src/managed-mod-policy.js', async importOriginal => ({
   ...await importOriginal<typeof import('../src/managed-mod-policy.js')>(),
-  readManagedModPolicy: () => ({ modsLimited: hoisted.limited, enabled: [] }),
+  readManagedModPolicy: () => ({ modsLimited: hoisted.limited, enabled: [], enabledUnused: [] }),
 }));
 
 const { tagBackstopRefusal } = await import('../src/model-refusals.js');
@@ -33,8 +33,9 @@ beforeEach(() => {
 });
 
 describe('tag backstop, default cause', () => {
-  it('names the policy, the folder and the entry from this machine and this package', () => {
+  it('names the policy, the folder and the entry from this machine and this package, as the likely cause', () => {
     const text = refuse()!;
+    expect(text).toContain("instead. The likely cause: on this machine Claude Code runs only the mods your organization's");
     expect(text).toContain('(allowManagedModsOnly)');
     expect(text).toContain('install it from /opt/clodex/dist/claude-mod (README.md there)');
     expect(text).toContain('"clodex-0123456789ab@clodex": true');
@@ -47,5 +48,13 @@ describe('tag backstop, default cause', () => {
     hoisted.limited = true;
     hoisted.shipped = null;
     expect(refuse()).not.toContain('allowManagedModsOnly');
+  });
+});
+
+describe('which gateways give the cause', () => {
+  it('only one whose clients are all on this machine', async () => {
+    const { servesOnlyThisMachine } = await import('../src/server/router.js');
+    for (const host of ['127.0.0.1', '::1', 'localhost']) expect(servesOnlyThisMachine(host), host).toBe(true);
+    for (const host of ['0.0.0.0', '::', '192.168.1.20']) expect(servesOnlyThisMachine(host), host).toBe(false);
   });
 });
