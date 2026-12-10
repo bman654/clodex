@@ -92,8 +92,8 @@ cleanup() {
   if [ $KEEP = 1 ]; then log "scratch kept at $SCRATCH"; else rm -rf "$SCRATCH"; fi
 }
 trap cleanup EXIT
-trap 'cleanup; trap - EXIT; exit 130' INT
-trap 'cleanup; trap - EXIT; exit 143' TERM
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
 
 NODE_DIR="$(dirname "$(command -v node)")"
 BUILD_PATH="$NODE_DIR:/usr/bin:/bin"

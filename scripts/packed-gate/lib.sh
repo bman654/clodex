@@ -21,26 +21,38 @@ log() { echo "packed-gate: $*" >&2; }
 # ── Process groups ───────────────────────────────────────────────────────────────────────────────
 # Every process the gate starts in the background runs in a process group of its own, led by a bash
 # holder that stays alive until the gate stops the group: after COMMAND exits, the holder writes its
-# status to a file and waits. So a registered group id is always a live process the gate started (a
+# status to a file and waits, and it outlives the TERM the gate sends its group, so only the KILL
+# that follows stops it. So a registered group id is always a live process the gate started (a
 # child of the shell that spawned it, leading its own group), never a reaped id the system may have
-# given to someone else. kill_group checks exactly that before it signals, and unregisters the group
-# once it has reaped the holder; kill_all_groups (from the gate's EXIT/INT/TERM traps) stops the rest.
-# All of it is bash: no `sh -c` (dash's `kill` rejects `kill -TERM -- -PGID`).
+# given to someone else, from registration until that KILL. kill_group checks exactly that before
+# each signal, and unregisters the group once it has reaped the holder; kill_all_groups (from the
+# gate's EXIT trap) stops the rest. All of it is bash: no `sh -c` (dash's `kill` rejects
+# `kill -TERM -- -PGID`).
 
 GROUP_PIDS=()    # holder pids, one per live group
 GROUP_OWNERS=()  # the pid of the shell that spawned each, same index
 GROUP_FILES=()   # where each holder writes its COMMAND's exit status, same index
 
+# on_signal STATUS: the gate's INT and TERM traps. Exits with STATUS (the EXIT trap then stops every
+# group), except between spawn_group starting a holder and registering it: there the exit waits
+# until the group is registered, so cleanup cannot miss it.
+SPAWNING=0 PENDING_SIGNAL=''
+on_signal() { if [ "$SPAWNING" = 1 ]; then PENDING_SIGNAL=$1; else exit "$1"; fi; }
+
 # _group_holder STATUS_FILE COMMAND...: run COMMAND in this (new) group, write its status, and wait
 # to be stopped. Started by spawn_group only.
 _group_holder() {
-  local file=$1 status
+  local file=$1 cmd status
   shift
+  # A trap, not an ignore: COMMAND starts with TERM at its default, the holder survives it.
+  trap : TERM
   set +m
   # An explicit stdin: without job control bash would give a background command /dev/null.
   "$@" 0<&0 &
-  wait $!
-  status=$?
+  cmd=$!
+  echo "$cmd" > "$file.cmd"
+  # A trapped TERM ends `wait` early (status 143) while COMMAND may still be there: wait again.
+  while wait "$cmd"; status=$?; [ "$status" -gt 128 ] && kill -0 "$cmd" 2>/dev/null; do :; done
   echo "$status" > "$file.tmp" && mv "$file.tmp" "$file"
   while :; do sleep 3600; done
 }
@@ -50,14 +62,19 @@ _group_holder() {
 spawn_group() {
   local owner file
   # This shell's own pid, a subshell's included (bash 3.2 has no BASHPID; `sh` only echoes $PPID).
-  if [ -n "${BASHPID:-}" ]; then owner=$BASHPID; else owner="$(exec sh -c 'printf %s "$PPID"')"; fi
+  # /bin/sh by path: a PATH that puts another `sh` first must not change the answer.
+  if [ -n "${BASHPID:-}" ]; then owner=$BASHPID; else owner="$(exec /bin/sh -c 'printf %s "$PPID"')"; fi
+  case $owner in ''|*[!0-9]*) die "cannot tell this shell's pid (got '$owner')" ;; esac
   mkdir -p "${SCRATCH:?}/.groups"
   file="$(mktemp "$SCRATCH/.groups/status.XXXXXX")" && rm -f "$file"
+  SPAWNING=1
   set -m
   _group_holder "$file" "$@" &
   SPAWNED_PID=$!
   set +m
   GROUP_PIDS+=("$SPAWNED_PID") GROUP_OWNERS+=("$owner") GROUP_FILES+=("$file")
+  SPAWNING=0
+  if [ -n "$PENDING_SIGNAL" ]; then exit "$PENDING_SIGNAL"; fi
 }
 
 # _group_index PID: sets GROUP_INDEX to PID's slot in the table; fails when it is not registered.
@@ -70,6 +87,7 @@ _group_index() {
 }
 
 _group_unregister() { # INDEX
+  rm -f "${GROUP_FILES[$1]}" "${GROUP_FILES[$1]}.cmd"
   unset "GROUP_PIDS[$1]" "GROUP_OWNERS[$1]" "GROUP_FILES[$1]"
 }
 
@@ -98,22 +116,33 @@ group_owned() {
   [ "${ppid:-}" = "${GROUP_OWNERS[$GROUP_INDEX]}" ] && [ "${pgid:-}" = "$pid" ]
 }
 
-# kill_group PID: TERM, then KILL, every process in PID's group (and on Windows its process tree),
-# reap the holder and unregister the group. Signals nothing unless group_owned PID.
+# _kill_native_tree PID (Windows): Windows programs COMMAND started are in no MSYS process group, so
+# `kill` cannot reach their children: end COMMAND's Windows process tree, while COMMAND is still the
+# holder's unreaped child (so its id is still COMMAND's). The holder is not in that tree.
+_kill_native_tree() {
+  local cmd ppid _
+  [ -r "/proc/$1/winpid" ] || return 0
+  cmd="$(cat "${GROUP_FILES[$GROUP_INDEX]}.cmd" 2>/dev/null)" || return 0
+  read -r ppid _ < <(proc_parent_group "$cmd")
+  [ "${ppid:-}" = "$1" ] && [ -r "/proc/$cmd/winpid" ] || return 0
+  taskkill //T //F //PID "$(cat "/proc/$cmd/winpid")" > /dev/null 2>&1
+}
+
+# kill_group PID: TERM every process in PID's group (on Windows first ending COMMAND's process tree),
+# give COMMAND a second to exit, KILL what is left with the holder, reap the holder and unregister
+# the group. Signals nothing unless group_owned PID right before each signal.
 kill_group() {
   local pid=$1 _
   _group_index "$pid" || return 0
   if group_owned "$pid"; then
-    if [ "$WINDOWS" = 1 ] && [ -r "/proc/$pid/winpid" ]; then
-      taskkill //T //F //PID "$(cat "/proc/$pid/winpid")" > /dev/null 2>&1
-    fi
-    if kill -TERM -- "-$pid" 2>/dev/null; then
-      for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 -- "-$pid" 2>/dev/null || break; sleep 0.1; done
-      kill -KILL -- "-$pid" 2>/dev/null
-    fi
+    if [ "$WINDOWS" = 1 ]; then _kill_native_tree "$pid"; fi
+    kill -TERM -- "-$pid" 2>/dev/null
+    for _ in 1 2 3 4 5 6 7 8 9 10; do group_status "$pid" && break; sleep 0.1; done
+    # The holder outlived the TERM, so unless something else killed it the id is still its group.
+    group_owned "$pid" && kill -KILL -- "-$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
   fi
-  wait "$pid" 2>/dev/null
-  _group_index "$pid" && { rm -f "${GROUP_FILES[$GROUP_INDEX]}"; _group_unregister "$GROUP_INDEX"; }
+  _group_index "$pid" && _group_unregister "$GROUP_INDEX"
   return 0
 }
 
@@ -338,8 +367,8 @@ npm_install_prefix() {
 # cannot read is reported, never skipped. Reported:
 # - a preinstall, install or postinstall script;
 # - every binding.gyp (npm's implicit `node-gyp rebuild`);
-# - a dependency npm would fetch from anywhere but the registry (git, GitHub shorthand, file:, link:,
-#   a URL, workspace:). npm runs `prepare` only for those (and for the project in its own folder),
+# - a dependency npm would fetch from anywhere but the registry (git, GitHub shorthand, a path, a
+#   tarball, file:, link:, a URL, workspace:). npm runs `prepare` only for those (and for the project in its own folder),
 #   never for a registry or tarball install, so this is where a `prepare` would run. A `prepare` in
 #   a registry package (ink, undici and others ship one) or in clodex's own manifest (`husky`) runs
 #   for no user.
@@ -348,8 +377,12 @@ install_scripts() {
   while IFS= read -r -d '' manifest; do
     rel=${manifest#"$root"/}
     found="$(jq -r --arg rel "$rel" '
+      # npm reads a spec as a path when it starts with a dot, ~/, a slash, a backslash or a drive
+      # letter (a bare ~ is a version range), or ends in .tgz, .tar.gz or .tar; as GitHub
+      # shorthand when it has a slash.
       def registry_spec: startswith("npm:")
-        or ((test("^(git[+:]|github:|gitlab:|bitbucket:|gist:|file:|link:|workspace:|https?:)") or contains("/")) | not);
+        or ((test("^(git[+:]|github:|gitlab:|bitbucket:|gist:|file:|link:|workspace:|https?:|[.]|~/|[/\\\\]|[A-Za-z]:)")
+             or test("[.](tgz|tar[.]gz|tar)$"; "i") or contains("/")) | not);
       if type != "object" then empty else
         ([(.scripts // {}) | objects | keys[] | select(. == "preinstall" or . == "install" or . == "postinstall")]
          | select(length > 0) | "\($rel): \(join(", "))"),
@@ -448,6 +481,7 @@ help_printed() {
 same_tree() {
   local expected=$1 actual=$2 listing_e listing_a file odd
   [ -d "$actual" ] || { echo "no folder $actual" >&2; return 1; }
+  [ ! -L "${actual%/}" ] || { echo "$actual is a symlink, not a copy" >&2; return 1; }
   odd="$(cd "$actual" && find . ! -type d ! -type f)" || return 1
   [ -z "$odd" ] || { echo "not regular files: $(echo "$odd" | tr '\n' ' ')" >&2; return 1; }
   listing_e="$(cd "$expected" && find . ! -type d | LC_ALL=C sort)" || return 1

@@ -17,8 +17,8 @@ ASSETS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/clodex-packed-gate-self-test.XXXXXX")"
 SCRATCH="$(cd "$SCRATCH" && pwd -P)"
 trap 'kill_all_groups; rm -rf "$SCRATCH"' EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
 
 OUT="$SCRATCH/out" SHIM_DIR="$SCRATCH/shim" LAUNCH_TIMEOUT=30
 TARBALL_SHA=self-test TARBALL_NAME=self-test.tgz PKG_VERSION=9.9.9
@@ -128,6 +128,10 @@ refuses 'one file changed by a byte' same_tree "$shipped" "$changed"
 linked="$SCRATCH/mod-linked"; cp -R "$shipped" "$linked"; rm "$linked/env.sh"; ln -s "$shipped/env.sh" "$linked/env.sh"
 holds '(the symlinked file has the shipped bytes)' cmp -s "$shipped/env.sh" "$linked/env.sh"
 refuses 'a symlink to the shipped bytes, not a file' same_tree "$shipped" "$linked"
+ln -s "$copy" "$SCRATCH/mod-root-link"
+holds '(the linked folder holds the shipped files)' same_tree "$shipped" "$copy"
+refuses 'the folder itself a symlink to a copy' same_tree "$shipped" "$SCRATCH/mod-root-link"
+refuses '... named with a trailing slash' same_tree "$shipped" "$SCRATCH/mod-root-link/"
 
 # ── 4. A crash never passes on its output ────────────────────────────────────────────────────────
 
@@ -204,6 +208,37 @@ holds '... and on a dash-like `sh` too: the deadline is never left to `sh`' bash
   mkdir -p '$SCRATCH/nosh'; printf '#!/bin/bash\nexit 99\n' > '$SCRATCH/nosh/sh'; chmod +x '$SCRATCH/nosh/sh'
   PATH='$SCRATCH/nosh':\$PATH; run_bounded 1 sleep 10; test \$? = 124"
 holds 'groups run_bounded reaped are unregistered' test "${#GROUP_PIDS[@]}" = 0
+holds '... and on a bash with no BASHPID (3.2) behind a broken `sh`: the owner is still found' bash -c ". '$ASSETS/lib.sh'
+  SCRATCH='$SCRATCH'; unset BASHPID; PATH='$SCRATCH/nosh':\$PATH; run_bounded 1 sleep 10; test \$? = 124"
+spawn_group sleep 25 > /dev/null 2>&1
+held=$SPAWNED_PID
+# Once the holder has started COMMAND (it writes COMMAND's pid then). A TERM before that ends a holder
+# that has started nothing, and kill_group, finding it gone, sends no KILL.
+_group_index "$held"
+for _ in $(seq 1 50); do [ -s "${GROUP_FILES[$GROUP_INDEX]}.cmd" ] && break; sleep 0.1; done
+kill -TERM -- "-$held" 2>/dev/null
+sleep 0.5
+holds 'the TERM to a group ends its command' group_status "$held"
+holds '... and the holder outlives it, so the group id is still the gate'"'"'s until the KILL' group_owned "$held"
+kill_group "$held"
+holds '... which kill_group sends' bash -c "! kill -0 $held 2>/dev/null"
+holds 'on_signal while a group is half-registered defers the exit' bash -c ". '$ASSETS/lib.sh'; SPAWNING=1; on_signal 143; test \"\$PENDING_SIGNAL\" = 143"
+# A signal that arrived between starting the holder and registering it: spawn_group exits only once
+# the group is registered, so the EXIT trap (which first notes what is registered) stops it.
+bash -c ". '$ASSETS/lib.sh'; SCRATCH='$SCRATCH'
+  trap 'echo \${GROUP_PIDS[*]+\"\${GROUP_PIDS[*]}\"} > \"$SCRATCH/deferred.holders\"; kill_all_groups' EXIT
+  trap 'on_signal 143' TERM
+  PENDING_SIGNAL=143; spawn_group sleep 25 > /dev/null 2>&1; echo after > '$SCRATCH/deferred.after'; exit 0" \
+  > /dev/null 2>&1   # an orphaned holder would otherwise keep this script's output open
+s=$?
+holds 'a signal pending at registration exits with its status' test "$s" = 143
+holds '... before anything after spawn_group runs' test ! -e "$SCRATCH/deferred.after"
+deferred="$(cat "$SCRATCH/deferred.holders" 2>/dev/null)"
+holds '... with the group registered for cleanup' test -n "$deferred"
+holds '... which stopped it' bash -c "sleep 0.3; ! kill -0 ${deferred:-0} 2>/dev/null"
+# Were that broken, the orphaned holder (a fork of that bash, its command line the same) leads a group
+# of its own: stop it so the failure does not outlive the run.
+for p in $(pgrep -f "$SCRATCH/deferred.after" 2>/dev/null); do kill -KILL -- "-$p" 2>/dev/null; done
 
 echo 'finding: cleanup signals only groups the gate still owns'
 spawn_group sh -c 'exit 3' > /dev/null 2>&1
@@ -219,7 +254,7 @@ holds 'stop_group on a running command' stop_group "$SPAWNED_PID"
 victim="$(bash -c 'set -m; sleep 30 < /dev/null > /dev/null 2>&1 & echo $!')"
 sleep 0.2
 holds '(the stranger leads its own group)' bash -c "read -r pp pg < <(. '$ASSETS/lib.sh'; proc_parent_group $victim); test \"\$pg\" = $victim"
-owner="$(exec sh -c 'printf %s "$PPID"')"
+owner="$(exec /bin/sh -c 'printf %s "$PPID"')"
 GROUP_PIDS+=("$victim") GROUP_OWNERS+=("$owner") GROUP_FILES+=("$SCRATCH/.groups/stale")
 refuses 'a stale id now leading a stranger group is not owned' group_owned "$victim"
 kill_all_groups
@@ -302,8 +337,8 @@ mk_pkg "$tree" root '{}'
 mk_pkg "$tree/node_modules/a/node_modules/b/node_modules/test/fixtures/x" x '{scripts: {postinstall: "exit 0"}}'
 mkdir -p "$tree/lib/test"; jq -n '{scripts: {install: "exit 0"}}' > "$tree/lib/test/package.json"
 mk_pkg "$tree/node_modules/specs" specs '{dependencies: {a: "^1.2.3", b: ">=1 <2", c: "latest", d: "npm:@scope/d@1", e: "file:../e",
-  f: "git+https://example.com/f.git"}, optionalDependencies: {g: "https://example.com/g.tgz"}, peerDependencies: {h: "link:../h"},
-  devDependencies: {i: "file:../i"}}'
+  f: "git+https://example.com/f.git", j: ".fixture", k: "fixture.tgz", l: "~/l", m: "/abs/m"},
+  optionalDependencies: {g: "https://example.com/g.tgz"}, peerDependencies: {h: "link:../h"}, devDependencies: {i: "file:../i"}}'
 mkdir -p "$tree/node_modules/broken"; printf '{"name": ' > "$tree/node_modules/broken/package.json"
 mkdir -p "$tree/src/fixtures"; echo '{}' > "$tree/src/fixtures/binding.gyp"
 found="$(install_scripts "$tree" | LC_ALL=C sort)"
@@ -312,12 +347,16 @@ want="$(printf '%s\n' 'lib/test/package.json: install' 'node_modules/a/node_modu
   'node_modules/specs/package.json: dependency e from file:../e, not the registry' \
   'node_modules/specs/package.json: dependency f from git+https://example.com/f.git, not the registry' \
   'node_modules/specs/package.json: dependency g from https://example.com/g.tgz, not the registry' \
-  'node_modules/specs/package.json: dependency h from link:../h, not the registry' | LC_ALL=C sort)"
-holds 'a nameless manifest, test/ and fixtures/ folders, an unreadable manifest, a nested binding.gyp, non-registry specs' test "$found" = "$want"
+  'node_modules/specs/package.json: dependency h from link:../h, not the registry' \
+  'node_modules/specs/package.json: dependency j from .fixture, not the registry' \
+  'node_modules/specs/package.json: dependency k from fixture.tgz, not the registry' \
+  'node_modules/specs/package.json: dependency l from ~/l, not the registry' \
+  'node_modules/specs/package.json: dependency m from /abs/m, not the registry' | LC_ALL=C sort)"
+holds 'a nameless manifest, test/ and fixtures/ folders, an unreadable manifest, a nested binding.gyp, non-registry specs, paths and tarballs' test "$found" = "$want"
 [ "$found" = "$want" ] || echo "    got: $(echo "$found" | tr '\n' ';')"
 clean_tree="$SCRATCH/clean-tree"
 mk_pkg "$clean_tree" clean '{scripts: {prepare: "husky", build: "tsup"}}'
-mk_pkg "$clean_tree/node_modules/dep" dep '{scripts: {test: "vitest", prepare: "tsc"}, dependencies: {x: "^1", y: "npm:y@2"}}'
+mk_pkg "$clean_tree/node_modules/dep" dep '{scripts: {test: "vitest", prepare: "tsc"}, dependencies: {x: "^1", y: "npm:y@2", z: "~1.0.2", w: "1.x || >=2.5.0"}}'
 holds 'a tree with no install script reports nothing (a registry package'"'"'s prepare included)' test -z "$(install_scripts "$clean_tree")"
 
 echo "self-test: $PASSED passed, $FAILED failed"
