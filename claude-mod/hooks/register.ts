@@ -58,16 +58,29 @@ const NOT_RUNNING = 'the clodex gateway for this session is not running';
 const OTHER_GATEWAY = 'this session is not connected to the clodex gateway';
 const UPGRADED = 'clodex was upgraded; restart this session';
 /**
- * A process whose environment names a clodex build that has not shown itself here, or none at all.
- * The one known way to get there: a warm `claude --bg` process keeps the environment of an earlier
- * launch (one from before a clodex upgrade, or from no clodex launcher at all) while the launch that
- * claims it loads this mod. Claude Code gives the same command for a background process that is out
- * of date.
+ * A process whose environment names a clodex build that has not shown itself here. The one known
+ * way to get there: a warm `claude --bg` process keeps the environment of an earlier launch (one
+ * from before a clodex upgrade) while the launch that claims it loads this mod. Claude Code gives the
+ * same command for a background process that is out of date.
  */
 const STALE_BACKGROUND = 'this session\'s Claude Code process did not come from the clodex launch that '
   + 'loaded this mod (a background process started before clodex was upgraded keeps its old '
   + 'settings); run `claude daemon stop --any` (it ends running background sessions) and start the '
   + 'session again';
+/**
+ * A process whose environment names no clodex build at all, while this mod is loaded. Two known
+ * ways: an agent-team teammate Claude Code opens in its own terminal pane (measured with tmux on
+ * 2.1.341) gets the lead's plugin folders and model but none of the clodex variables, and a warm
+ * `claude --bg` process started without the mod (no clodex launcher, or one from before the mod) is
+ * claimed by a launch that loads it. The restart only helps the second, so the text names both.
+ */
+const NOT_FROM_LAUNCH = 'this session\'s Claude Code process is missing the settings of the clodex '
+  + 'launch that loaded this mod. A teammate in its own terminal pane gets only part of its lead\'s '
+  + 'settings, so clodex cannot route a model it names for an agent; set `teammateMode` to '
+  + '`in-process` in the lead\'s settings and restart the lead so teammates can. A background session '
+  + 'keeps the settings it started with; for '
+  + 'one, run `claude daemon stop --any` (it ends running background sessions) and start it again '
+  + 'through clodex';
 
 /** The Agent tool's `model` enum. Any other value fails its schema check. */
 const AGENT_MODEL_ENUM: ReadonlySet<string> = new Set(['sonnet', 'opus', 'haiku', 'fable']);
@@ -305,7 +318,9 @@ async function readState($: Engine): Promise<ModState> {
   const own = await standing($);
   if (own === 'inert') return { kind: 'inert' };
   // An unnamed build only ever refuses: it cannot know that the named build is not loaded.
-  if (own === 'orphaned') return { kind: 'unbridged', why: STALE_BACKGROUND };
+  if (own === 'orphaned') {
+    return { kind: 'unbridged', why: (await $.env.get('CLODEX_MOD_ID')) ? STALE_BACKGROUND : NOT_FROM_LAUNCH };
+  }
   const path = await $.env.get('CLODEX_MOD_DATA');
   if (!path) return { kind: 'unbridged', why: NOT_CONNECTED };
   let text: string;
