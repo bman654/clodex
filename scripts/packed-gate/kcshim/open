@@ -1,0 +1,5 @@
+#!/bin/sh
+# Stand-in for `open`/`xdg-open` during packed-gate runs: a Claude Code under test must never open a
+# browser on the host (a sign-in subcommand opens claude.ai's OAuth page).
+echo "$(date +%s) $(basename "$0") $*" >> "${PACKED_GATE_SHIM_LOG:-/dev/null}"
+exit 0

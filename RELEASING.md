@@ -36,6 +36,80 @@ package → "Staged Packages" → Approve, or `npm stage approve <stage-id>` (in
 Publishing happens inside the release-please job deliberately: a tag created by the default
 `GITHUB_TOKEN` does not trigger another workflow.
 
+## Before approving: the packed gate
+
+`scripts/packed-gate.sh` checks the package as npm will publish it, not the working tree: it installs
+a tarball into a scratch npm prefix and runs the installed `clodex` and `clodex-claude`. Run it on
+the staged tarball itself before you approve, and attach `summary.json` and the leg records to the
+approval.
+
+```bash
+git checkout vX.Y.Z                       # the gate recomputes the mod's build id with this checkout's
+                                          # scripts/build-claude-mod.mjs, so match the release
+mkdir /tmp/stage && cd /tmp/stage
+npm stage download <stage-id>             # npm >= 11.15; use the tarball as downloaded
+cd -
+scripts/packed-gate.sh --tarball /tmp/stage/<file>.tgz \
+  --claude <claude-code-2.1.324> --claude <claude-code-2.1.337> --claude <claude-code-2.1.340> \
+  --previous <the previous release, e.g. 2.22.1> \
+  --out /tmp/stage/gate
+```
+
+`--tarball` is never repacked. `--from-commit <rev>` is the other input: it builds and packs that
+commit in a scratch folder (what CI does). The legs, each written to `--out` as `<leg>.json` with
+the tarball's sha256:
+
+- **structural** (always; CI's `packed` job runs only this): the package ships `dist/claude-mod/`; its
+  build id is the same in `plugin.json`, the mod's `OWN_ID` constant, and a hash of the shipped files
+  with the stamps put back; the version stamp is the package's; both bins start; and both launchers,
+  run against a stand-in Claude Code, pass `--plugin-dir`, `CLAUDE_CODE_PLUGIN_DIRS` and
+  `CLODEX_MOD_ID` for that build and materialise it under `CLODEX_HOME`.
+- **`mod-<n>-<hash>`** (each `--claude`; `n` is its position, `hash` a hash of its path, and the record
+  carries the version it reports): a real Claude Code, launched by `clodex claude --proxy`
+  and by `clodex-claude` against `clodex server --endpoint`, talks to a scripted OpenAI-compatible stub
+  configured as a custom provider with aliases `main` and `sol`. The mod's marker is in the Agent tool
+  description; an agent tagged `[model: sol]` reaches the stub as `stub-sol` with the tag line
+  removed; and with `CLODEX_CLAUDE_MOD=off` (the rollback) the same tagged agent is refused with
+  "The agent was NOT started" and the stub sees no agent request. Every launch must exit 0 with a
+  successful result; a launch that prints the right text and then fails is a failure.
+- **skew** (`--previous`): a session created under the mod is resumed by the new `clodex-claude`,
+  with a caller `--settings` override, against the previous release's `clodex server` in a fresh
+  clodex home (no mod folder, no bridge file). The tagged agent must be refused by the mod, the
+  wrapper must print its restart notice, and the stub must see no agent request.
+
+The summary exits 0 only when every leg that began wrote a record and every record passed; a leg id
+used twice stops the gate. Claude Code binaries: `npm pack
+@anthropic-ai/claude-code-<platform>@<version>` into a folder of its own and unpack it; the binary is
+`package/claude` (`claude.exe` on Windows). The gate gives every launch its own scratch `HOME`,
+`CLAUDE_CONFIG_DIR`, `CLODEX_HOME` and `TMPDIR`, so no launch touches your own Claude Code or clodex
+configuration. npm and pnpm run with `env -i` plus `PATH`, a scratch `HOME`, npm cache and user
+config, in a scratch working directory, and with `--ignore-scripts`: nothing in clodex's dependency
+tree has an install script, and the structural leg's `no install scripts` check fails the day one
+does. The `--from-commit` build reuses your corepack and pnpm store folders so nothing is downloaded
+again.
+
+Every launch uses a placeholder API key and loopback-only networking (the outbound proxy variables
+point at a closed port), and puts the gate's `security`/`open`/`xdg-open` stand-ins first on `PATH`.
+Before each launch the gate resolves all three in that launch's own environment and stops unless
+each is the stand-in; a missing stand-in stops it at setup. On macOS Claude Code asks `security` for
+credentials at startup, which with a scratch home would show a "Keychain Not Found" dialog per
+launch; each launch logs its stand-in calls to a file of its own, and the gate stops if that launch
+made none. Every process runs in its own process group, killed when it ends, when it times out, and
+when the gate exits or is interrupted. It never uses port 17645, so a running `clodex server` is
+unaffected.
+
+`scripts/packed-gate.sh --self-test` runs the gate's own mutation fixtures in a few seconds, with no
+Claude Code and no network: a failed leg hidden by a passing one of the same version, a half-copied
+mod folder, a crash that printed the right text, a missing or bypassed keychain stand-in, a parser
+error read as "absent", orphaned processes, and an install script seeing the caller's environment.
+Run it after changing anything under `scripts/packed-gate*`.
+
+**Windows** is a separate, manually dispatched workflow, `packed-gate-windows.yml` (Actions →
+"Packed gate (Windows)" → Run workflow on the release tag, with a Claude Code version). It packs the
+dispatched commit on Linux, runs the structural leg there, and then runs the structural and mod legs
+on `windows-latest` with the native `claude.exe` from `@anthropic-ai/claude-code-win32-x64`. That
+tarball is packed from the same commit, not the staged download.
+
 ## Hard rules
 
 - **Do NOT run `npm publish` locally.** `.github/workflows/release-please.yml` is the only
