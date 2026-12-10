@@ -107,9 +107,9 @@ export interface UserPreferences {
   localPatchesEnabled?: boolean;
   recentLaunchFolders?: string[];
   /**
-   * The context-window guard: `off` (the default) does nothing, `enforce` refuses requests past
-   * the window's compaction point. `CLODEX_CONTEXT_GUARD` overrides it. Read as `unknown`: a
-   * hand-edited value is parsed, and anything else means `off`.
+   * The context-window guard: `enforce` (the default, when unset) refuses requests past the
+   * window's compaction point, `off` does nothing. `CLODEX_CONTEXT_GUARD` overrides it. Read as
+   * `unknown`: a hand-edited value is parsed, and any value but those two means `off`.
    */
   contextGuard?: unknown;
   /**

@@ -445,8 +445,8 @@ async function handleAnthropicMessages(
       sendJson(res, 400, { error: { message: `No SDK provider for model: ${model.id}` } });
       return;
     }
-    // The context-window guard, opt-in. Checked first, so with it off nothing else here runs; in
-    // `enforce` it decides before any credential or provider work.
+    // The context-window guard, on by default. Checked first, so with it off nothing else here
+    // runs; in `enforce` it decides before any credential or provider work.
     if (
       contextGuardMode === 'enforce'
       && refuseOverWindow({

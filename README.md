@@ -231,7 +231,7 @@ On Claude Code 2.1.324 and later, `clodex claude` and the `clodex-claude` wrappe
 
 - **Agents.** Claude Code's main model picks a clodex model for a subagent by opening the agent's prompt with a line such as `[model: sol]`; the Agent tool's description tells it which models this session can use. An agent call that still names `model: "sol"`, as a session created on a patched binary does, is routed the same way. An agent the mod cannot route is refused with the reason, never run on a different model.
 - **`/model sol` and `--model sol`** work as before. The mod does not add rows to the `/model` picker.
-- **Context windows.** The main model's window is set when the session starts and when you switch models. A subagent compacts at the session's window rather than its own.
+- **Context windows.** The main model's window is set when the session starts and when you switch models. A subagent compacts at the session's window rather than its own; for an agent on a ChatGPT or other OpenAI-format model with a smaller window, [the context guard](#the-context-guard), on by default, answers its requests past that model's own compaction point with "prompt is too long", which prompts Claude Code to compact it (for windows of 113,000 tokens and up).
 - **Resume through clodex.** A session created through clodex and resumed with plain `claude` has no mod, so its tagged agents run on the parent's model.
 - **Agent teams.** Teammates that run inside the lead's session (`"teammateMode": "in-process"` in Claude Code's settings) can start agents on clodex models as the lead can. A teammate Claude Code opens in its own tmux pane gets only part of the lead's settings (iTerm2 panes are untested). It runs on the model it was given (tested in proxy mode and with a local endpoint gateway), but it cannot name a clodex model for its own agents: its Agent tool does not list them, so its model may pick a Claude model instead, and a clodex model it names is refused with a reason that says so. It also assumes a 1M-token window for a clodex model, so it may compact too late for a model with a smaller one. Use in-process teammates with clodex models.
 - **A server started before you updated clodex** cannot tell the mod which models it serves; restart it once. `clodex-claude` says so when it finds one.
@@ -416,17 +416,19 @@ Two things worth knowing about the numbers:
 Claude Code compacts a conversation when it nears the window it was told about. A clodex
 model's window is often a pricing stop rather than a hard limit — a ChatGPT 272,000 window
 sits well below what the provider accepts — and Claude Code does not always know it: a
-subagent compacts at the session's window, not its own model's. The context guard is an
-opt-in answer to that. **It is off unless you turn it on.**
+subagent compacts at the session's window, not its own model's: for an agent on a 272,000-token
+ChatGPT model in a session with a 500,000-token window, Claude Code's default settings compact
+it near 467,000.
+The context guard answers that, and **it is on by default**.
 
-Turn it on with `CLODEX_CONTEXT_GUARD=enforce`, or `"contextGuard": "enforce"` in
+Turn it off with `CLODEX_CONTEXT_GUARD=off`, or `"contextGuard": "off"` in
 `~/.clodex/config.json`; the environment variable wins in either direction. Restart the gateway
 after changing it.
 
 | Mode | What it does |
 | --- | --- |
-| `off` (default) | Does nothing. Any value other than `off` or `enforce` also means `off` |
-| `enforce` | Estimates each Claude Code request to a model clodex serves in OpenAI format (ChatGPT, the OpenAI API and other OpenAI-compatible providers) before sending it. Once a request reaches the point where Claude Code would auto-compact for that model — the window minus 33,000 tokens — the gateway answers with Claude Code's own `prompt is too long` error instead of sending it, so Claude Code compacts at that model's own window |
+| `enforce` (default) | Estimates each Claude Code request to a model clodex serves in OpenAI format (ChatGPT, the OpenAI API and other OpenAI-compatible providers) before sending it. Once a request reaches the point where Claude Code would auto-compact for that model — the window minus 33,000 tokens — the gateway answers with Claude Code's own `prompt is too long` error instead of sending it, which prompts Claude Code to compact near that model's own window |
+| `off` | Does nothing. Any value other than `enforce` or `off` also means `off` |
 
 What `enforce` does not do:
 
@@ -437,13 +439,20 @@ What `enforce` does not do:
   compacting cannot shrink: a prompt whose first round of tool calls is larger than the window
   on its own, or a request that is already a summary plus the newest round. A provider that accepts more than
   the stop serves and bills those.
-- **It is unsupported for windows below 113,000 tokens.** There a summary plus a round or two
+- **It does nothing for windows below 113,000 tokens.** There a summary plus a round or two
   can already fill the window, a refusal can end the turn, and the guard has not been shown
   to do as well as Claude Code compacting on its own.
+- **It cannot raise a window.** An agent whose model has a larger window than the session's
+  still compacts at the session's point.
+- **It uses the window clodex reports.** When nothing gives a model's window (not the server,
+  clodex's catalog or a saved stop), that is clodex's fallback of 200,000. Raise it with
+  `clodex models --context <model>=<size> --save`.
 - **A request just after a compaction can itself be refused** when the summary plus the
   rounds Claude Code kept exceed `min(threshold / 2, 100,000)` tokens. Claude Code then
   compacts again.
-- With auto-compact turned off in Claude Code, a refusal ends the turn.
+- **With auto-compact turned off in Claude Code, a refusal ends the turn**, in a main session
+  too, and before Claude Code's own stop for that window, while the provider may still have
+  room. If you work with auto-compact off, set the guard to `off`.
 
 Refusals are noted in the `--trace` debug log only.
 
