@@ -3,6 +3,7 @@
 // and writing, removing and reading a bridge file.
 
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   existsSync,
   mkdirSync,
@@ -320,6 +321,13 @@ describe('buildClaudeMod', () => {
   it('gives a mod the same id in every clodex release: the id hashes the mod files alone', () => {
     const dir = source();
     const id = claudeModBuildId(dir);
+    // The id, recomputed here from the five files and nothing else: anything more in the hash (the
+    // version of the package that builds it) gives another id.
+    const independent = createHash('sha256');
+    for (const file of ['.claude-plugin/plugin.json', 'env.sh', 'hooks/hooks.json', 'hooks/register.ts', 'hooks/tag.ts']) {
+      independent.update(file).update('\0').update(readFileSync(join(dir, file))).update('\0');
+    }
+    expect(id).toBe(independent.digest('hex').slice(0, 12));
     expect(buildClaudeMod({ sourceDir: dir, outDir: join(scratch, 'a') })).toBe(id);
     expect(buildClaudeMod({ sourceDir: dir, outDir: join(scratch, 'b') })).toBe(id);
     // Nothing but the id is stamped: the version that ships it is not in the mod.

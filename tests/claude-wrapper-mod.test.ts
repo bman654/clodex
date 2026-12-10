@@ -375,6 +375,15 @@ describe('clodex-claude wrapper loads the Claude Code mod', () => {
     remote({ ...limit, enabledPlugins: { 'clodex-aaaaaaaaaaaa@clodex': true } });
     expect((await launch(claude, chatArgs, env)).result.stderr)
       .toContain(`they enable clodex-aaaaaaaaaaaa, not this clodex's mod build ${modId}`);
+
+    // A launch that carries no mod says nothing about the policy: switched off, or below the floor.
+    remote(limit);
+    const off = await launch(claude, chatArgs, { ...env, CLODEX_CLAUDE_MOD: 'off' });
+    expect(off.launched.args).toEqual(chatArgs);
+    expect(off.result.stderr).not.toContain('allowManagedModsOnly');
+    const old = await launch(fakeClaude('claude-old', '2.1.323'), chatArgs, env);
+    expect(old.launched.args).toEqual(chatArgs);
+    expect(old.result.stderr).not.toContain('allowManagedModsOnly');
   });
 
   it('tells a chat launch that the mod could not be set up when the package carries none', async () => {

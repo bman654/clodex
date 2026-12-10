@@ -86,17 +86,22 @@ const NOT_FROM_LAUNCH = 'this session\'s Claude Code process is missing the sett
   + 'through clodex';
 
 /**
- * A build that managed settings install, in a session whose environment names another build, while
- * they also let Claude Code run only managed mods (`allowManagedModsOnly`). Claude Code then leaves
- * every other copy's hooks out, the named build's included, so the named build never shows itself
- * and no restart helps: the managed copy is out of date. (Under that policy a build whose hooks run
- * at all is a managed one.)
+ * A build running where managed settings let Claude Code run only managed mods
+ * (`allowManagedModsOnly`), in a session whose environment names another build. Under that policy
+ * a build whose hooks run is a managed one, and Claude Code leaves every other copy's hooks out, so
+ * the named build shows itself only if managed settings enable it too. Two known ways here, which
+ * this build cannot tell apart (a build id says nothing about which is newer): the managed copy is
+ * older than the clodex that launched the session, so an administrator has to install the named
+ * build; or a warm background process kept the environment of a launch from before a clodex
+ * upgrade, so the restart fixes it. The text gives both.
  */
 function managedStaleText(named: string): string {
   return 'Claude Code here runs only the mods your organization\'s managed settings enable '
-    + `(allowManagedModsOnly), and they enable clodex's mod build ${OWN_ID}, but the clodex that `
-    + `launched this session needs build ${named}; ask your administrator to install that build (a `
-    + '`clodex claude` launch names the folder to copy)';
+    + `(allowManagedModsOnly), which is clodex's mod build ${OWN_ID}, but this session's Claude Code `
+    + `process names build ${named}. If the session runs in a background process started before `
+    + 'clodex was upgraded, run `claude daemon stop --any` (it ends running background sessions) and '
+    + `start it again; otherwise ask your administrator to install build ${named} (a \`clodex claude\` `
+    + 'launch names the folder to copy)';
 }
 
 /** The Agent tool's `model` enum. Any other value fails its schema check. */
@@ -291,8 +296,9 @@ async function gatewayAlive($: Engine, pid: number): Promise<boolean> {
 // Claude Code does not tell a mod which other mods are loaded, and a mod loaded after the session
 // started runs its hooks before its own late `session.start`, which nothing waits for. So no build
 // can ever know that the named one is absent rather than not yet seen, and an unnamed build never
-// routes: while the named build has not shown itself it refuses a tag with the restart command, and
-// once it has, it stays out. Every build adds `<id>@<contract>` to `CLODEX_MOD_LOADED` on entry to
+// routes: while the named build has not shown itself it refuses a tag with the restart command (and,
+// where managed settings allow only managed mods, the administrator's remedy too), and once it has,
+// it stays out. Every build adds `<id>@<contract>` to `CLODEX_MOD_LOADED` on entry to
 // every hook, before it judges anything, so the named build shows itself at its first hook, whatever
 // fires first. One build routes, or none does and tags are refused; never two, and never a tag let
 // through untouched. Launchers remove an inherited roll call with the rest of the mod's variables.

@@ -71,7 +71,7 @@ npm stage download <stage-id>             # npm >= 11.15; use the tarball as dow
 cd -
 scripts/packed-gate.sh --tarball /tmp/stage/<file>.tgz \
   --claude <claude-code-2.1.324> --claude <claude-code-2.1.337> --claude <claude-code-2.1.340> \
-  --previous <the previous release, e.g. 2.22.1> \
+  --previous 2.22.1 \
   --out /tmp/stage/gate
 ```
 
@@ -80,11 +80,13 @@ commit in a scratch folder (what CI does). The legs, each written to `--out` as 
 the tarball's sha256:
 
 - **structural** (always; CI's `packed` job runs only this): the package ships `dist/claude-mod/` as a
-  marketplace naming one plugin, `clodex-<id>`, and holding nothing else but its README; the build id
-  is the same in the marketplace, `plugin.json`, the mod's `OWN_ID` constant, and a hash of the
-  shipped files with the stamp put back; both bins start; and both launchers,
-  run against a stand-in Claude Code, pass `--plugin-dir`, `CLAUDE_CODE_PLUGIN_DIRS` and
-  `CLODEX_MOD_ID` for that build and materialise it under `CLODEX_HOME`.
+  marketplace (`.claude-plugin/marketplace.json`, named `clodex`, with an owner) naming one plugin,
+  `clodex-<id>`, and holding nothing else but its README; the build id is the same in the
+  marketplace, `plugin.json`, the mod's `OWN_ID` constant, and a hash of the shipped files with the
+  stamp put back; both bins start; and both launchers, run against a stand-in Claude Code, pass
+  `CLAUDE_CODE_PLUGIN_DIRS` and `CLODEX_MOD_ID` for that build, and `--plugin-dir` except on Windows,
+  where the stand-in starts through cmd.exe and gets the environment only, and materialise it
+  under `CLODEX_HOME`.
 - **`mod-<n>-<hash>`** (each `--claude`; `n` is its position, `hash` a hash of its path, and the record
   carries the version it reports): a real Claude Code, launched by `clodex claude --proxy`
   and by `clodex-claude` against `clodex server --endpoint`, talks to a scripted OpenAI-compatible stub
@@ -94,8 +96,10 @@ the tarball's sha256:
   "The agent was NOT started" and the stub sees no agent request. Every launch must exit 0 with a
   successful result; a launch that prints the right text and then fails is a failure.
 - **skew** (`--previous`): a session created under the mod is resumed by the new `clodex-claude`,
-  with a caller `--settings` override, against the previous release's `clodex server` in a fresh
-  clodex home (no mod folder, no bridge file). The tagged agent must be refused by the mod, the
+  with a caller `--settings` override, against an older release's `clodex server` in a fresh clodex
+  home (no mod folder, no bridge file). That older release must predate the mod: pass 2.22.1, the
+  last one before it, not the release before this one; a release that ships the mod publishes a
+  bridge file, and the leg fails. The tagged agent must be refused by the mod, the
   wrapper must print its restart notice, and the stub must see no agent request.
 
 The summary exits 0 only when every leg that began wrote a record and every record passed; a leg id

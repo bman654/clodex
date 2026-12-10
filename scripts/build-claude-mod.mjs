@@ -1,7 +1,8 @@
 // Build clodex's Claude Code mod: copy `claude-mod/` into `dist/claude-mod/` and stamp it with a
 // build id, a hash of its source files. The id goes into the plugin name (`clodex-<id>`) and into
 // the mod's own constant; the launcher reads it back from the shipped plugin name and sets
-// `CLODEX_MOD_ID` to it, so a mod from any other build stays inert in that session.
+// `CLODEX_MOD_ID` to it, so while that build is loaded a mod from any other build stays inert in
+// that session.
 //
 // The id hashes the mod's files and nothing else, so a clodex release that leaves the mod alone
 // keeps its id. That is what lets an organization that loads only managed mods
@@ -75,9 +76,10 @@ function readme(id) {
   const plugin = claudeModPluginName(id);
   return `# clodex's Claude Code mod (build ${id})
 
-clodex loads this mod into every Claude Code session it launches. If your organization's managed
-settings turn on \`allowManagedModsOnly\`, Claude Code leaves it out, and agents cannot use clodex
-models. To allow it, an administrator installs this folder as a managed marketplace:
+\`clodex claude\` and \`clodex-claude\` load this mod into the Claude Code sessions they launch (on
+Claude Code 2.1.324 and later). If your organization's managed settings turn on
+\`allowManagedModsOnly\`, Claude Code leaves it out, and agents cannot use clodex models. To allow it,
+an administrator installs this folder as a managed marketplace:
 
 1. Copy this whole folder somewhere only administrators can change it.
 2. Add these managed settings, with \`path\` set to where you copied it, to the same managed
@@ -100,8 +102,9 @@ models. To allow it, an administrator installs this folder as a managed marketpl
 \`\`\`
 
 The build id changes only when the mod itself changes, not with every clodex release. When users
-move to a clodex whose mod is a different build, \`clodex claude\` and \`clodex-claude\` say so at
-launch: copy that clodex's folder and change the \`enabledPlugins\` entry to the new name.
+move to a clodex whose mod is a different build, its launches warn (\`clodex-claude\` for an editor
+or SDK chat, or when its errors go to a terminal) and agents refused for that reason say so: copy
+that clodex's folder and change the \`enabledPlugins\` entry to the new name.
 `;
 }
 

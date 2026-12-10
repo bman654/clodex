@@ -185,9 +185,11 @@ MOD_ROOT="$PKG/dist/claude-mod"
 MOD_DIR=''
 MOD_ID=''
 
-# The id the marketplace manifest names: exactly one plugin, clodex-<12 hex>, sourced from ./<name>.
+# The id the marketplace manifest names: marketplace clodex with an owner (Claude Code requires one),
+# exactly one plugin, clodex-<12 hex>, sourced from ./<name>.
 marketplace_id() {
-  jq -r 'if (.name == "clodex") and ((.plugins | length) == 1)
+  jq -r 'if (.name == "clodex") and ((.owner.name | type) == "string") and (.owner.name != "")
+           and ((.plugins | length) == 1)
            and (.plugins[0].source == ("./" + .plugins[0].name)) then .plugins[0].name else "" end' \
     "$1/.claude-plugin/marketplace.json" 2>/dev/null | sed -n 's/^clodex-\([0-9a-f]\{12\}\)$/\1/p'
 }

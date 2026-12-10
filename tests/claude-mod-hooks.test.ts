@@ -846,7 +846,7 @@ describe('clodex mod hooks', () => {
       expect(text).not.toContain('teammate');
     });
 
-    it('names an out-of-date managed copy, not a restart, where managed settings allow only managed mods', async () => {
+    it('names the managed copy and both remedies where managed settings allow only managed mods', async () => {
       const limit = (key: string, value: unknown) => ({ pluginConfigs: { [key]: { options: { allowManagedModsOnly: value } } } });
       // Claude Code's check reads only the full name; the older one alone changes nothing.
       const both = (older: unknown, full: unknown) => ({ pluginConfigs: {
@@ -867,10 +867,12 @@ describe('clodex mod hooks', () => {
           await expectDeny(world, spawnEvent('go', { model: 'clodex:chatgpt:gpt-6.2-sol' })),
         ];
         for (const text of texts) {
-          expect(text, JSON.stringify(policy)).toContain('(allowManagedModsOnly)');
-          expect(text).toContain(`they enable clodex's mod build ${CLAUDE_MOD_ID_PLACEHOLDER}`);
-          expect(text).toContain('needs build aaaaaaaaaaaa');
-          expect(text).not.toContain('claude daemon stop');
+          expect(text, JSON.stringify(policy)).toContain('(allowManagedModsOnly), which is clodex\'s mod build '
+            + `${CLAUDE_MOD_ID_PLACEHOLDER}, but this session's Claude Code process names build aaaaaaaaaaaa.`);
+          // A warm background process from before an upgrade, or an out-of-date managed copy.
+          expect(text).toContain('run `claude daemon stop --any`');
+          expect(text).toContain('otherwise ask your administrator to install build aaaaaaaaaaaa');
+          expect(text).not.toContain('teammate');
         }
       }
       // Off, set only outside managed settings, or unreadable: the background-restart text stands.
@@ -889,6 +891,7 @@ describe('clodex mod hooks', () => {
         await startChain(world, m);
         const text = await expectDeny(world, spawnEvent('[model: sol]\ngo'), 'claude daemon stop --any');
         expect(text).not.toContain('allowManagedModsOnly');
+        expect(text).not.toContain('administrator');
       }
       // A session no clodex launch named a build for keeps its own text under the policy too.
       const teammate = m.world({ id: null, data: 'unset', sources: { policy: limit('cc-plugin-sec-default@builtin', true) } });
