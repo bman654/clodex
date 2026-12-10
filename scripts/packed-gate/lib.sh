@@ -206,6 +206,7 @@ run_bounded() {
 # with an id already used is a bug in the gate, and stops it.
 
 LEG='' LEG_FILE='' LEG_STARTED=''
+LEG_EXTRA=''   # the current leg's identity fields for its record, once known (see end_run_early)
 LEG_RECORDS=()
 LEG_IDS=()
 
@@ -224,6 +225,7 @@ leg_begin() {
   [ ! -e "$OUT/$id.json" ] || die "$OUT/$id.json already exists: give --out an empty folder"
   LEG_IDS+=("$id")
   LEG=$id
+  LEG_EXTRA=''
   LEG_FILE="$SCRATCH/legs/$LEG.jsonl"
   mkdir -p "$SCRATCH/legs"
   : > "$LEG_FILE"

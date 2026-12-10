@@ -185,6 +185,22 @@ launch "$home" first "$BIN" -- "$keychain"
 launch "$home" second "$BIN" -- "$quiet"
 holds 'the launch that called `security` counts' shim_required_in_use "$home" first
 refuses 'a later launch that called nothing, after one that did' shim_required_in_use "$home" second
+# A Claude Code (or launcher) that fails before it reads credentials never calls the shim either. No
+# further launch may start, but that is the release's failure, not the gate's: exit 1, a summary.
+early="$(fixture early 'exit 1')"
+launch "$home" early "$BIN" -- "$early"
+bash -c ". '$ASSETS/lib.sh'; . '$ASSETS/legs.sh'
+  SHIM_REQUIRED=1 SCRATCH='$SCRATCH' OUT='$SCRATCH/early-out' TARBALL_SHA=x TARBALL_NAME=x.tgz PKG_VERSION=9.9.9
+  SOURCE_JSON='{}'; mkdir -p \"\$OUT\"
+  leg_begin mod-1-early; LEG_EXTRA='{\"claude\": {\"version\": \"9.9.9 (Claude Code)\"}}'
+  after_launch '$home' early 'clodex claude'; echo after > '$SCRATCH/early.after'" > /dev/null 2>&1
+s=$?
+holds 'a launch that never reached the shim ends the run failed (exit 1), not as a setup error' test "$s" = 1
+holds '... and nothing after it ran' test ! -e "$SCRATCH/early.after"
+holds '... with a failing summary: that leg, its Claude Code, the launch and the shim' jq -e '.status == "fail"
+  and (.legs | length) == 1 and .legs[0].leg == "mod-1-early" and .legs[0].claude == "9.9.9 (Claude Code)"
+  and (.legs[0].failed | index("clodex claude: exited 0 with a result")) != null
+  and (.legs[0].failed | index("clodex claude: keychain shim in use")) != null' "$SCRATCH/early-out/summary.json"
 
 # ── Nothing outlives its launch ───────────────────────────────────────────────────────────────
 
