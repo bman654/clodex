@@ -370,9 +370,11 @@ describe('clodex-claude wrapper loads the Claude Code mod', () => {
     // Not a chat launch: nothing is said, as with the wrapper's other notices.
     expect((await launch(claude, ['-p', 'hi'], env)).result.stderr).toBe('');
 
-    remote({ ...limit, enabledPlugins: { [`clodex-${modId}@clodex`]: true } });
+    const shipped = { clodex: { source: { source: 'directory', path: join(buildRoot, 'claude-mod') } } };
+    remote({ ...limit, extraKnownMarketplaces: shipped, enabledPlugins: { [`clodex-${modId}@clodex`]: true } });
     expect((await launch(claude, chatArgs, env)).result.stderr).toBe('');
-    remote({ ...limit, enabledPlugins: { 'clodex-aaaaaaaaaaaa@clodex': true } });
+    const git = { corp: { source: { source: 'git', url: 'https://example.com/mods.git' } } };
+    remote({ ...limit, extraKnownMarketplaces: git, enabledPlugins: { 'clodex-aaaaaaaaaaaa@corp': true } });
     expect((await launch(claude, chatArgs, env)).result.stderr)
       .toContain(`they enable clodex-aaaaaaaaaaaa, not this clodex's mod build ${modId}`);
 

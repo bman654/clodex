@@ -90,9 +90,10 @@ export interface WrapperLaunch {
   version: string | null;
   /**
    * Why Claude Code will not run the loaded mod: managed settings allow only managed mods and do not
-   * enable this build (`managed-mod-policy.ts`). `null` when the mod is not loaded, or nothing stops it.
+   * enable this build (`managed-mod-policy.ts`). `null` when the mod is not loaded, or nothing stops
+   * it. Reads the managed settings when called, so a launch that will not print it reads nothing.
    */
-  managedModNotice: string | null;
+  managedModNotice: () => string | null;
 }
 
 /**
@@ -123,7 +124,7 @@ export async function wrapperClaudeModLaunch(options: {
       serverPredatesMod: false,
       bashEnvFile: false,
       version,
-      managedModNotice: null,
+      managedModNotice: () => null,
     };
   }
   const bridgePath = options.state ? bridgeFilePath(options.state.mode, options.state.port, options.inherited) : undefined;
@@ -149,9 +150,9 @@ export async function wrapperClaudeModLaunch(options: {
     serverPredatesMod: bridgePath !== undefined && !existsSync(bridgePath),
     bashEnvFile,
     version,
-    managedModNotice: plan.kind === 'inject'
+    managedModNotice: () => (plan.kind === 'inject'
       ? managedModNotice((options.managedPolicy ?? readManagedModPolicy)(), mod.id, plan.mod.marketplaceDir)
-      : null,
+      : null),
   };
 }
 

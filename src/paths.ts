@@ -14,9 +14,12 @@ function userHome(env: HomeEnv = process.env): string {
   return env.HOME ?? env.USERPROFILE ?? homedir();
 }
 
-/** Claude Code's own config folder: `CLAUDE_CONFIG_DIR`, else `~/.claude`. clodex only reads it. */
+/**
+ * Claude Code's own config folder, as Claude Code resolves it (`rt`, 2.1.337): `CLAUDE_CONFIG_DIR`
+ * as given, else `~/.claude`. clodex only reads it.
+ */
 export function getClaudeConfigDir(env: HomeEnv = process.env): string {
-  return env.CLAUDE_CONFIG_DIR?.trim() || join(userHome(env), '.claude');
+  return (env.CLAUDE_CONFIG_DIR ?? join(userHome(env), '.claude')).normalize('NFC');
 }
 
 export function resolveAppHomeOverride(env: HomeEnv = process.env): string | undefined {

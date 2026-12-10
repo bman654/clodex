@@ -163,8 +163,13 @@ the mod cannot route it refuses with a reason; it never lets a tagged agent run 
     for a warm background process from before an upgrade, the restart. A build id cannot say which
     is newer. It reads the policy with `$.settings.read({ source: 'policy' })`, and under it a build
     whose hooks run is a managed one.
-  - Measured on Linux with Claude Code 2.1.341 (#372's container run): a managed copy in a folder the
-    user cannot write loads in place and routes, with nothing written into it.
+  - Measured for this change on Linux with Claude Code 2.1.341, in a container against a stub
+    upstream: a root-owned managed copy the user cannot write loads in place and routes a tagged
+    agent, with nothing written into it. (#372's reporter saw a managed copy admitted and its hook
+    run, but drove no routed request.)
+  - A managed `enabledPlugins` entry counts only for a marketplace those settings declare in
+    `extraKnownMarketplaces`; one declared as a directory must hold the build
+    (`marketplaceHoldsPlugin`). Other marketplace kinds are taken on trust.
 - **Pane teammates.** With `teammateMode` `tmux`, Claude Code starts each agent-team teammate as a
   new `claude` process in a split pane: tmux's environment, plus what Claude Code forwards from the
   lead. Observed on 2.1.341 (darwin-arm64), 2026-12-10:

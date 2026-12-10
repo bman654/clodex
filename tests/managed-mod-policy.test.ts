@@ -12,6 +12,8 @@ vi.mock('node:fs', async importOriginal => {
     (fs.readdirSync(...args) as string[]).slice().sort().reverse()) as typeof fs.readdirSync;
   return { ...fs, default: { ...fs, readdirSync }, readdirSync };
 });
+import { buildClaudeMod } from '../scripts/build-claude-mod.mjs';
+import { readShippedClaudeMod } from '../src/claude-mod-package.js';
 import {
   managedModNotice,
   managedModPolicy,
@@ -26,7 +28,13 @@ const OLDER = 'aaaaaaaaaaaa';
 const LIMIT = { pluginConfigs: { 'cc-plugin-sec-default@builtin': { options: { allowManagedModsOnly: true } } } };
 const limit = (value: unknown, key = 'cc-plugin-sec-default@builtin') =>
   ({ pluginConfigs: { [key]: { options: { allowManagedModsOnly: value } } } });
-const enable = (...ids: string[]) => ({ enabledPlugins: Object.fromEntries(ids.map(id => [`clodex-${id}@clodex`, true])) });
+/** Marketplaces declared as git repositories, which clodex cannot look into and so takes on trust. */
+const DECLARED = { extraKnownMarketplaces: Object.fromEntries(['clodex', 'corp'].map(name =>
+  [name, { source: { source: 'github', repo: `example/${name}` } }])) };
+const enable = (...ids: string[]) => ({
+  ...DECLARED,
+  enabledPlugins: Object.fromEntries(ids.map(id => [`clodex-${id}@clodex`, true])),
+});
 const tiers = (partial: Partial<ManagedSettingsTiers>): ManagedSettingsTiers => ({ remote: [], mdm: [], file: [], ...partial });
 
 let scratch: string;
@@ -56,9 +64,13 @@ describe('managedSettingsSources', () => {
     expect(mac.plists[0]).toMatch(/^\/Library\/Managed Preferences\/[^/]+\/com\.anthropic\.claudecode\.plist$/);
   });
 
-  it('finds server-managed settings in CLAUDE_CONFIG_DIR when it is set', () => {
+  it('finds server-managed settings in CLAUDE_CONFIG_DIR as Claude Code does: as given, NFC-normalised', () => {
     expect(managedSettingsSources('linux', { HOME: '/home/u', CLAUDE_CONFIG_DIR: '/cfg' }).remoteFile)
       .toBe('/cfg/remote-settings.json');
+    expect(managedSettingsSources('linux', { HOME: '/home/u', CLAUDE_CONFIG_DIR: '/cfg ' }).remoteFile)
+      .toBe('/cfg /remote-settings.json');
+    expect(managedSettingsSources('linux', { HOME: '/home/u', CLAUDE_CONFIG_DIR: '/cafe\u0301' }).remoteFile)
+      .toBe('/caf\u00e9/remote-settings.json');
   });
 });
 
@@ -83,12 +95,17 @@ describe('readManagedSettingsTiers', () => {
     expect(readManagedSettingsTiers(sources, () => undefined).mdm).toEqual([]);
   });
 
-  it('decodes a byte-order mark as Claude Code does, and skips a file over its 2 MiB limit', () => {
+  it('decodes a byte-order mark as Claude Code does, and skips a file over its size limit', () => {
     const json = JSON.stringify(LIMIT);
     write(join(sources.managedDir, 'managed-settings.d', '10-utf8.json'), Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(json)]));
     write(join(sources.managedDir, 'managed-settings.d', '20-utf16.json'), Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(json, 'utf16le')]));
-    write(join(sources.managedDir, 'managed-settings.d', '30-huge.json'), `{"pad":"${'x'.repeat(2 * 1024 * 1024)}"}`);
-    expect(readManagedSettingsTiers(sources, () => undefined).file).toEqual([LIMIT, LIMIT]);
+    const big = JSON.stringify({ ...LIMIT, pad: 'x'.repeat(3 * 1024 * 1024) });
+    write(join(sources.managedDir, 'managed-settings.d', '30-huge.json'), big);
+    // The server-managed cache has a larger limit, 8 MiB.
+    write(sources.remoteFile, big);
+    const read = readManagedSettingsTiers(sources, () => undefined);
+    expect(read.file).toEqual([LIMIT, LIMIT]);
+    expect(read.remote).toHaveLength(1);
   });
 
   it.skipIf(process.platform === 'win32')('skips a FIFO without waiting for a writer to open it', () => {
@@ -127,7 +144,7 @@ describe('managedModPolicy', () => {
     // The policy from a higher source, the entry only in a lower one: Claude Code ignores the entry.
     for (const higher of ['remote', 'mdm'] as const) {
       const policy = managedModPolicy(tiers({ [higher]: [LIMIT], file: [enable(ID)] }));
-      expect(policy, higher).toEqual({ modsLimited: true, enabled: [], enabledUnused: [ID] });
+      expect(policy, higher).toEqual({ modsLimited: true, enabled: [], enabledUnused: [ID], stranded: [] });
     }
     // The policy only in a lower source, under a higher one with other settings: not in force.
     expect(managedModPolicy(tiers({ remote: [{ model: 'x' }], file: [LIMIT] })).modsLimited).toBe(false);
@@ -135,7 +152,7 @@ describe('managedModPolicy', () => {
     // A higher source holding no setting, only composition keys or empty maps, does not take over.
     for (const empty of [{ wslInheritsWindowsSettings: true }, { enabledPlugins: {} }, { pluginConfigs: { x: { options: {} } } }]) {
       const policy = managedModPolicy(tiers({ remote: [empty], mdm: [empty], file: [LIMIT, enable(ID)] }));
-      expect(policy, JSON.stringify(empty)).toEqual({ modsLimited: true, enabled: [ID], enabledUnused: [] });
+      expect(policy, JSON.stringify(empty)).toEqual({ modsLimited: true, enabled: [ID], enabledUnused: [], stranded: [] });
     }
     // An empty list is a setting, though: that source takes over.
     expect(managedModPolicy(tiers({ remote: [{ deniedModels: [] }], file: [LIMIT] })).modsLimited).toBe(false);
@@ -144,7 +161,7 @@ describe('managedModPolicy', () => {
   it('combines every source when the first one at or above the one in use says "merge", the higher winning', () => {
     const merge = { managedSourcesBehavior: 'merge' };
     expect(managedModPolicy(tiers({ remote: [{ ...LIMIT, ...merge }], file: [enable(ID)] })))
-      .toEqual({ modsLimited: true, enabled: [ID], enabledUnused: [] });
+      .toEqual({ modsLimited: true, enabled: [ID], enabledUnused: [], stranded: [] });
     expect(managedModPolicy(tiers({ remote: [merge], mdm: [LIMIT], file: [enable(ID)] })).enabled).toEqual([ID]);
     expect(managedModPolicy(tiers({ remote: [{ ...limit(false), ...merge }], file: [LIMIT] })).modsLimited).toBe(false);
     // "merge" only below the source in use does not count.
@@ -162,12 +179,12 @@ describe('managedModPolicy', () => {
       mdm: [enable(ID)],
       file: [{ enabledPlugins: { [`clodex-${ID}@clodex`]: false } }],
     }));
-    expect(policy).toEqual({ modsLimited: true, enabled: [], enabledUnused: [ID] });
+    expect(policy).toEqual({ modsLimited: true, enabled: [], enabledUnused: [ID], stranded: [] });
   });
 
   it('lists the clodex builds enabledPlugins turns on with true, and nothing else', () => {
     const policy = managedModPolicy(tiers({ file: [
-      { enabledPlugins: {
+      { ...DECLARED, enabledPlugins: {
         [`clodex-${OLDER}@corp`]: true,
         [`clodex-${ID}@clodex`]: true,
         'clodex-bbbbbbbbbbbb@clodex': ['1.0.0'],
@@ -185,14 +202,38 @@ describe('managedModPolicy', () => {
     expect(managedModPolicy(tiers({ file: [enable(ID), { enabledPlugins: { [`clodex-${ID}@clodex`]: ['1.0.0'] } }] })).enabled)
       .toEqual([]);
   });
+
+  it('counts a build as enabled only from a marketplace the settings declare that holds it', () => {
+    const shipped = join(scratch, 'shipped');
+    buildClaudeMod({ outDir: shipped });
+    const id = readShippedClaudeMod(shipped)!.id;
+    const directory = (path: string) => ({ source: { source: 'directory', path } });
+    const entry = { [`clodex-${id}@corp`]: true };
+    const policy = (declarations: Record<string, unknown>) =>
+      managedModPolicy(tiers({ file: [LIMIT, { extraKnownMarketplaces: declarations, enabledPlugins: entry }] }));
+    // The shipped folder, copied where the declaration says: Claude Code can load it.
+    expect(policy({ corp: directory(shipped) })).toMatchObject({ enabled: [id], stranded: [] });
+    // Declared nowhere, or as a folder that does not hold the build: it cannot.
+    expect(policy({})).toMatchObject({ enabled: [], stranded: [{ id, marketplace: 'corp' }] });
+    expect(policy({ clodex: directory(shipped) })).toMatchObject({ enabled: [], stranded: [{ id, marketplace: 'corp' }] });
+    const empty = join(scratch, 'empty');
+    mkdirSync(empty);
+    expect(policy({ corp: directory(empty) })).toMatchObject({ enabled: [], stranded: [{ id, marketplace: 'corp', folder: empty }] });
+    // A marketplace that lists the build but lost its folder.
+    rmSync(join(shipped, `clodex-${id}`), { recursive: true });
+    expect(policy({ corp: directory(shipped) })).toMatchObject({ enabled: [], stranded: [{ id, folder: shipped }] });
+    // A declaration clodex cannot look into is taken on trust.
+    expect(policy({ corp: { source: { source: 'git', url: 'https://example.com/m.git' } } })).toMatchObject({ enabled: [id] });
+  });
 });
 
 describe('managedModNotice', () => {
   const DIR = '/opt/clodex/dist/claude-mod';
-  const policy = (enabled: string[], enabledUnused: string[] = []) => ({ modsLimited: true, enabled, enabledUnused });
+  const policy = (enabled: string[], enabledUnused: string[] = [], stranded: Array<{ id: string; marketplace: string; folder?: string }> = []) =>
+    ({ modsLimited: true, enabled, enabledUnused, stranded });
 
   it('says nothing when the policy is off, or managed settings enable this very build', () => {
-    expect(managedModNotice({ modsLimited: false, enabled: [], enabledUnused: [] }, ID, DIR)).toBeNull();
+    expect(managedModNotice({ modsLimited: false, enabled: [], enabledUnused: [], stranded: [] }, ID, DIR)).toBeNull();
     expect(managedModNotice(policy([ID]), ID, DIR)).toBeNull();
     expect(managedModNotice(policy([OLDER, ID]), ID, DIR)).toBeNull();
   });
@@ -216,8 +257,15 @@ describe('managedModNotice', () => {
 
   it('says when this build is enabled only in a managed source Claude Code does not use', () => {
     const text = managedModNotice(policy([], [ID]), ID, DIR)!;
-    expect(text).toContain('they enable it only in a managed source Claude Code does not use here');
+    expect(text).toContain(`they enable this clodex's mod build ${ID} only in a managed source Claude Code does not use here`);
     expect(managedModNotice(policy([], [OLDER]), ID, DIR)).not.toContain('does not use here');
+  });
+
+  it('says when this build is enabled but Claude Code cannot load it', () => {
+    expect(managedModNotice(policy([], [], [{ id: ID, marketplace: 'corp' }]), ID, DIR))
+      .toContain(`and they enable "clodex-${ID}@corp" but declare no marketplace "corp" in extraKnownMarketplaces, so`);
+    expect(managedModNotice(policy([], [], [{ id: ID, marketplace: 'corp', folder: '/srv/mods' }]), ID, DIR))
+      .toContain(`and they enable "clodex-${ID}@corp", but marketplace "corp" (/srv/mods) does not hold that build, so`);
   });
 
   it('reads end to end from the managed folder: a drop-in that turns the policy on, and one that installs the build', () => {
@@ -229,6 +277,6 @@ describe('managedModNotice', () => {
     expect(notice()).toBeNull();
     // Server-managed settings that set anything take over from the folder, entry and all.
     write(sources.remoteFile, LIMIT);
-    expect(notice()).toContain('they enable it only in a managed source Claude Code does not use here');
+    expect(notice()).toContain('only in a managed source Claude Code does not use here');
   });
 });

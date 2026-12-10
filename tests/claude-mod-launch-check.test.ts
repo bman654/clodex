@@ -287,7 +287,12 @@ describe('launch decision and patch check, by version and switch', () => {
 
     it('says nothing when they enable this build, or the policy is off', async () => {
       for (const settings of [
-        { ...limit, enabledPlugins: { [`clodex-${modId}@corp`]: true } },
+        // The shipped folder, declared where an administrator copied it.
+        {
+          ...limit,
+          extraKnownMarketplaces: { corp: { source: { source: 'directory', path: hoisted.shippedDir } } },
+          enabledPlugins: { [`clodex-${modId}@corp`]: true },
+        },
         { pluginConfigs: { 'cc-plugin-sec-default@builtin': { options: { allowManagedModsOnly: false } } } },
       ]) {
         remote(settings);
@@ -295,6 +300,18 @@ describe('launch decision and patch check, by version and switch', () => {
         expect(result.mod, JSON.stringify(settings)).not.toBeNull();
         expect(result.reported).toEqual([]);
       }
+    });
+
+    it('reports an enabled build Claude Code cannot load: its marketplace folder does not hold it', async () => {
+      const elsewhere = join(home, 'not-the-mod');
+      mkdirSync(elsewhere, { recursive: true });
+      remote({
+        ...limit,
+        extraKnownMarketplaces: { clodex: { source: { source: 'directory', path: elsewhere } } },
+        enabledPlugins: { [`clodex-${modId}@clodex`]: true },
+      });
+      const result = await launchCheck(installClaude('2.1.340'), false);
+      expect(result.reported).toEqual([expect.stringContaining(`marketplace "clodex" (${elsewhere}) does not hold that build`)]);
     });
 
     it('says nothing about it on a launch that carries no mod', async () => {
