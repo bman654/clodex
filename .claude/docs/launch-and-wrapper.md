@@ -171,7 +171,8 @@ the mod cannot route it refuses with a reason; it never lets a tagged agent run 
     Claude Code cannot load it: the settings in use all declare its marketplace (under
     `extraKnownMarketplaces` or the older `additionalMarketplaces`) as the same local folder, at an
     absolute path once `~` is expanded, and that folder plainly lacks the build
-    (`marketplaceLacksPlugin`: no manifest, no entry, or no folder where the entry points). Anything
+    (`marketplaceLacksPlugin`: no manifest file, a manifest with no entry for it, or no folder where
+    the entry points; a manifest it cannot read or parse counts as holding it). Anything
     else is taken on trust, because Claude Code can also admit a plugin through a strict allowlist
     and a registered marketplace, resolves disagreeing sources under merge, and loads a plugin folder
     without its own manifest; a warning that says agents cannot use clodex models when they can is

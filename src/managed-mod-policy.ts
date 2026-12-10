@@ -106,23 +106,35 @@ function decodeJson(bytes: Buffer): unknown {
   return JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
 }
 
-/** A regular file of settings JSON within `limit` bytes; `undefined` for anything else. */
-function readJson(path: string, limit = MAX_SETTINGS_BYTES): unknown {
+/** A JSON file as read: missing, present but not readable as JSON within the limit, or its value. */
+type Inspection = { kind: 'absent' } | { kind: 'unreadable' } | { kind: 'read'; value: unknown };
+
+/** A regular file of JSON within `limit` bytes, opened without blocking (a FIFO returns at once). */
+function inspectJson(path: string, limit: number): Inspection {
   let fd: number | undefined;
   try {
-    // Non-blocking, so opening a FIFO someone put there returns at once instead of waiting for a writer.
     fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
     const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.size > limit) return undefined;
+    if (!stat.isFile() || stat.size > limit) return { kind: 'unreadable' };
     // No more than the size it had when opened, so a file that grows cannot stall the launch.
     const bytes = Buffer.alloc(stat.size);
     const read = readSync(fd, bytes, 0, bytes.length, 0);
-    return decodeJson(bytes.subarray(0, read));
-  } catch {
-    return undefined;
+    return { kind: 'read', value: decodeJson(bytes.subarray(0, read)) };
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ENOENT' ? { kind: 'absent' } : { kind: 'unreadable' };
   } finally {
-    if (fd !== undefined) closeSync(fd);
+    try {
+      if (fd !== undefined) closeSync(fd);
+    } catch {
+      // nothing more to do with it
+    }
   }
+}
+
+/** A regular file of settings JSON within `limit` bytes; `undefined` for anything else. */
+function readJson(path: string, limit = MAX_SETTINGS_BYTES): unknown {
+  const inspection = inspectJson(path, limit);
+  return inspection.kind === 'read' ? inspection.value : undefined;
 }
 
 /** A managed-preferences file as JSON, converted the way Claude Code converts it. */
@@ -183,21 +195,16 @@ function record(value: unknown): Record<string, unknown> | undefined {
 
 /** Keys that only say how to combine sources, which do not make a source one with settings (`x7t`). */
 const COMPOSITION_KEYS: ReadonlySet<string> = new Set(['managedSourcesBehavior', 'wslInheritsWindowsSettings']);
-/** How deep Claude Code looks into a settings value before it stops (`DYe`, 2.1.337). */
-const MAX_DEPTH = 64;
-
 /**
  * A map whose values are all such maps, all the way down: no setting at all (`xOo`). Walked without
- * recursion, so a deeply nested document cannot overflow the stack; one nested past Claude Code's
- * depth limit counts as holding something.
+ * recursion, so a deeply nested document cannot overflow the stack.
  */
 function isEmptyMap(value: unknown): boolean {
-  const pending: Array<{ value: unknown; depth: number }> = [{ value, depth: 0 }];
+  const pending: unknown[] = [value];
   while (pending.length > 0) {
-    const { value: next, depth } = pending.pop()!;
-    const map = record(next);
-    if (map === undefined || depth > MAX_DEPTH) return false;
-    for (const child of Object.values(map)) pending.push({ value: child, depth: depth + 1 });
+    const map = record(pending.pop());
+    if (map === undefined) return false;
+    for (const child of Object.values(map)) pending.push(child);
   }
   return true;
 }
@@ -318,22 +325,31 @@ function declaredFolder(used: ReadonlyArray<readonly unknown[]>, marketplace: st
 }
 
 /**
- * Whether the directory marketplace at `dir` plainly lacks the plugin `name`: no readable manifest,
- * no entry by that name, or no folder where its entry points. Anything it cannot settle (an entry
- * whose source is not a folder in the marketplace) counts as present.
+ * How much of a marketplace manifest clodex reads. Claude Code sets no limit of its own; one this
+ * large is far past any real marketplace, and one past it counts as present, not missing.
+ */
+const MAX_MARKETPLACE_BYTES = 64 * 1024 * 1024;
+
+/**
+ * Whether the directory marketplace at `dir` plainly lacks the plugin `name`: no manifest file, a
+ * manifest with no entry by that name, or no folder where its entry points. Anything it cannot
+ * settle (a manifest it cannot read or parse, an entry whose source is not a folder in the
+ * marketplace) counts as present.
  */
 export function marketplaceLacksPlugin(dir: string, name: string): boolean {
-  const manifest = record(readJson(join(dir, '.claude-plugin', 'marketplace.json')));
-  const plugins = Array.isArray(manifest?.['plugins']) ? manifest['plugins'] : [];
-  const entry = plugins.map(record).find(plugin => plugin?.['name'] === name);
+  const inspection = inspectJson(join(dir, '.claude-plugin', 'marketplace.json'), MAX_MARKETPLACE_BYTES);
+  if (inspection.kind === 'absent') return true;
+  const manifest = inspection.kind === 'read' ? record(inspection.value) : undefined;
+  if (manifest === undefined || !Array.isArray(manifest['plugins'])) return false;
+  const entry = manifest['plugins'].map(record).find(plugin => plugin?.['name'] === name);
   if (entry === undefined) return true;
   const source = entry['source'];
   if (typeof source !== 'string') return false;
-  const root = source.startsWith('./') ? '' : record(manifest?.['metadata'])?.['pluginRoot'];
+  const root = source.startsWith('./') ? '' : record(manifest['metadata'])?.['pluginRoot'];
   try {
     return !statSync(join(dir, typeof root === 'string' ? root : '', source)).isDirectory();
-  } catch {
-    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ENOENT';
   }
 }
 

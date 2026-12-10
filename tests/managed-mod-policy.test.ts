@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -13,10 +13,13 @@ vi.mock('node:fs', async importOriginal => {
   return { ...fs, default: { ...fs, readdirSync }, readdirSync };
 });
 // The home folder a leading `~` in a marketplace path expands to, so a test never touches the real one.
-const home = vi.hoisted(() => ({ dir: '' }));
+const home = vi.hoisted(() => ({ dir: '', fails: false }));
 vi.mock('node:os', async importOriginal => {
   const os = await importOriginal<typeof import('node:os')>();
-  const homedir = () => home.dir || os.homedir();
+  const homedir = () => {
+    if (home.fails) throw new Error('no home folder');
+    return home.dir || os.homedir();
+  };
   return { ...os, default: { ...os, homedir }, homedir };
 });
 import { buildClaudeMod } from '../scripts/build-claude-mod.mjs';
@@ -25,6 +28,7 @@ import {
   managedModNotice,
   managedModPolicy,
   managedSettingsSources,
+  readManagedModPolicy,
   readManagedSettingsTiers,
   type ManagedSettingsSources,
   type ManagedSettingsTiers,
@@ -259,16 +263,58 @@ describe('managedModPolicy', () => {
     expect(policy({ extraKnownMarketplaces: { corp: directory(shipped) } })).toMatchObject({ stranded: [{ id, folder: shipped }] });
   });
 
+  it('takes a marketplace manifest it cannot read as holding the build, however large', () => {
+    const shipped = join(scratch, 'big');
+    buildClaudeMod({ outDir: shipped });
+    const id = readShippedClaudeMod(shipped)!.id;
+    const manifest = join(shipped, '.claude-plugin', 'marketplace.json');
+    // Claude Code reads a marketplace manifest of any size: past clodex's settings limit, it holds.
+    appendFileSync(manifest, ' '.repeat(3 * 1024 * 1024));
+    const policy = () => managedModPolicy(tiers({ file: [LIMIT, {
+      extraKnownMarketplaces: { corp: { source: { source: 'directory', path: shipped } } },
+      enabledPlugins: { [`clodex-${id}@corp`]: true },
+    }] }));
+    expect(policy()).toMatchObject({ enabled: [id], stranded: [] });
+    // Unparseable: not settled either.
+    writeFileSync(manifest, '{ not json');
+    expect(policy()).toMatchObject({ enabled: [id], stranded: [] });
+  });
+
   it('ignores what Claude Code\'s schema drops before choosing a source', () => {
     // A higher source whose only setting is a malformed plugin list does not take over.
     expect(managedModPolicy(tiers({ mdm: [{ enabledPlugins: { [`clodex-${ID}@corp`]: [1] } }], file: [LIMIT] })).modsLimited)
       .toBe(true);
   });
 
-  it('reads a document nested past any sensible depth without failing', () => {
+  it('reads a document nested past any sensible depth without failing, empty all the way down', () => {
     let deep: unknown = {};
     for (let level = 0; level < 12_000; level++) deep = { x: deep };
-    expect(() => managedModPolicy(tiers({ remote: [{ extraKnownMarketplaces: deep }], file: [LIMIT] }))).not.toThrow();
+    // Empty maps however deep are no settings, so the source below stays in use.
+    expect(managedModPolicy(tiers({ remote: [{ extraKnownMarketplaces: deep }], file: [LIMIT] })).modsLimited).toBe(true);
+  });
+
+  it('counts anything going wrong while reading this machine\'s settings as no policy', () => {
+    const config = join(scratch, 'config');
+    mkdirSync(config);
+    writeFileSync(join(config, 'remote-settings.json'), JSON.stringify({
+      ...LIMIT,
+      extraKnownMarketplaces: { corp: { source: { source: 'directory', path: '~/mods' } } },
+      enabledPlugins: { [`clodex-${ID}@corp`]: true },
+    }));
+    const inherited = process.env['CLAUDE_CONFIG_DIR'];
+    process.env['CLAUDE_CONFIG_DIR'] = config;
+    try {
+      home.dir = scratch;
+      expect(readManagedModPolicy().modsLimited).toBe(true);
+      // Expanding `~` fails: the launch goes on as if there were no managed settings.
+      home.fails = true;
+      expect(readManagedModPolicy()).toEqual({ modsLimited: false, enabled: [], enabledUnused: [], stranded: [] });
+    } finally {
+      home.fails = false;
+      home.dir = '';
+      if (inherited === undefined) delete process.env['CLAUDE_CONFIG_DIR'];
+      else process.env['CLAUDE_CONFIG_DIR'] = inherited;
+    }
   });
 });
 
