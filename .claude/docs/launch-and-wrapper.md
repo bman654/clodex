@@ -167,9 +167,15 @@ the mod cannot route it refuses with a reason; it never lets a tagged agent run 
     upstream: a root-owned managed copy the user cannot write loads in place and routes a tagged
     agent, with nothing written into it. (#372's reporter saw a managed copy admitted and its hook
     run, but drove no routed request.)
-  - A managed `enabledPlugins` entry counts only for a marketplace those settings declare in
-    `extraKnownMarketplaces`; one declared as a directory must hold the build
-    (`marketplaceHoldsPlugin`). Other marketplace kinds are taken on trust.
+  - A managed `enabledPlugins` entry for this build silences the warning unless clodex is certain
+    Claude Code cannot load it: the settings in use all declare its marketplace (under
+    `extraKnownMarketplaces` or the older `additionalMarketplaces`) as the same local folder, at an
+    absolute path once `~` is expanded, and that folder plainly lacks the build
+    (`marketplaceLacksPlugin`: no manifest, no entry, or no folder where the entry points). Anything
+    else is taken on trust, because Claude Code can also admit a plugin through a strict allowlist
+    and a registered marketplace, resolves disagreeing sources under merge, and loads a plugin folder
+    without its own manifest; a warning that says agents cannot use clodex models when they can is
+    worse than none.
 - **Pane teammates.** With `teammateMode` `tmux`, Claude Code starts each agent-team teammate as a
   new `claude` process in a split pane: tmux's environment, plus what Claude Code forwards from the
   lead. Observed on 2.1.341 (darwin-arm64), 2026-12-10:

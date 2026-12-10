@@ -15,9 +15,9 @@
 // managed-preferences file exists.
 
 import { spawnSync } from 'node:child_process';
-import { closeSync, constants, existsSync, fstatSync, openSync, readdirSync, readSync } from 'node:fs';
-import { userInfo } from 'node:os';
-import { join } from 'node:path';
+import { closeSync, constants, existsSync, fstatSync, openSync, readdirSync, readSync, statSync } from 'node:fs';
+import { homedir, userInfo } from 'node:os';
+import { isAbsolute, join } from 'node:path';
 import { allowManagedModsOnlyOf, limitsModsToManaged } from '../claude-mod/hooks/tag.js';
 import { getClaudeConfigDir } from './paths.js';
 
@@ -41,10 +41,10 @@ export interface ManagedModPolicy {
   /** Ids turned on only in a managed source Claude Code does not use here (a lower one). */
   enabledUnused: readonly string[];
   /**
-   * Builds those settings turn on that Claude Code cannot load: their marketplace is not declared in
-   * `extraKnownMarketplaces`, or (`folder`) it is a directory that does not hold the build.
+   * Builds those settings turn on that Claude Code cannot load: their marketplace is certainly the
+   * local `folder`, and it plainly lacks the build.
    */
-  stranded: ReadonlyArray<{ id: string; marketplace: string; folder?: string }>;
+  stranded: ReadonlyArray<{ id: string; marketplace: string; folder: string }>;
 }
 
 export interface ManagedSettingsSources {
@@ -183,11 +183,48 @@ function record(value: unknown): Record<string, unknown> | undefined {
 
 /** Keys that only say how to combine sources, which do not make a source one with settings (`x7t`). */
 const COMPOSITION_KEYS: ReadonlySet<string> = new Set(['managedSourcesBehavior', 'wslInheritsWindowsSettings']);
+/** How deep Claude Code looks into a settings value before it stops (`DYe`, 2.1.337). */
+const MAX_DEPTH = 64;
 
-/** A map whose values are all such maps, all the way down: no setting at all (`xOo`). */
+/**
+ * A map whose values are all such maps, all the way down: no setting at all (`xOo`). Walked without
+ * recursion, so a deeply nested document cannot overflow the stack; one nested past Claude Code's
+ * depth limit counts as holding something.
+ */
 function isEmptyMap(value: unknown): boolean {
-  const map = record(value);
-  return map !== undefined && Object.values(map).every(isEmptyMap);
+  const pending: Array<{ value: unknown; depth: number }> = [{ value, depth: 0 }];
+  while (pending.length > 0) {
+    const { value: next, depth } = pending.pop()!;
+    const map = record(next);
+    if (map === undefined || depth > MAX_DEPTH) return false;
+    for (const child of Object.values(map)) pending.push({ value: child, depth: depth + 1 });
+  }
+  return true;
+}
+
+/** A version list or a boolean: what Claude Code keeps of an `enabledPlugins` entry (`Xi`). */
+function validEntry(value: unknown): boolean {
+  return typeof value === 'boolean' || (Array.isArray(value) && value.every(item => typeof item === 'string'));
+}
+
+/**
+ * A document with the values clodex models but Claude Code's schema drops taken out, as Claude Code
+ * takes them out before choosing a source: malformed `enabledPlugins` entries (the whole key when
+ * none is left) and a `managedSourcesBehavior` other than `"merge"` or `"first-wins"`.
+ */
+function sanitized(document: unknown): unknown {
+  const settings = record(document);
+  if (settings === undefined) return document;
+  const copy: Record<string, unknown> = { ...settings };
+  const plugins = record(settings['enabledPlugins']);
+  if (plugins !== undefined) {
+    const kept = Object.entries(plugins).filter(([, value]) => validEntry(value));
+    if (kept.length === 0 && Object.keys(plugins).length > 0) delete copy['enabledPlugins'];
+    else copy['enabledPlugins'] = Object.fromEntries(kept);
+  }
+  const behavior = settings['managedSourcesBehavior'];
+  if (behavior !== undefined && behavior !== 'merge' && behavior !== 'first-wins') delete copy['managedSourcesBehavior'];
+  return copy;
 }
 
 /**
@@ -200,15 +237,12 @@ function holdsSettings(documents: readonly unknown[]): boolean {
     .some(([key, value]) => !COMPOSITION_KEYS.has(key) && !isEmptyMap(value)));
 }
 
-/**
- * The source's `managedSourcesBehavior`, a later document's replacing an earlier one's. A value the
- * settings schema rejects counts as not set.
- */
+/** The source's `managedSourcesBehavior`, a later document's replacing an earlier one's. */
 function behaviorOf(documents: readonly unknown[]): unknown {
   let behavior: unknown;
   for (const document of documents) {
     const value = record(document)?.['managedSourcesBehavior'];
-    if (value === 'merge' || value === 'first-wins') behavior = value;
+    if (value !== undefined) behavior = value;
   }
   return behavior;
 }
@@ -216,17 +250,20 @@ function behaviorOf(documents: readonly unknown[]): unknown {
 /**
  * Which sources Claude Code uses: the highest source with settings, or every one with settings when
  * the first source at or above it to set `managedSourcesBehavior` sets `"merge"`. `used` lists the
- * documents lowest precedence first; `unused` lists the other sources, each on its own.
+ * sources lowest precedence first; `unused` lists the others.
  */
-function chooseSources(tiers: ManagedSettingsTiers): { used: readonly unknown[]; unused: ReadonlyArray<readonly unknown[]> } {
-  const ordered = [tiers.remote, tiers.mdm, tiers.file];
+function chooseSources(tiers: ManagedSettingsTiers): {
+  used: ReadonlyArray<readonly unknown[]>;
+  unused: ReadonlyArray<readonly unknown[]>;
+} {
+  const ordered = [tiers.remote, tiers.mdm, tiers.file].map(tier => tier.map(sanitized));
   const highest = ordered.findIndex(holdsSettings);
   if (highest === -1) return { used: [], unused: ordered };
   const behavior = ordered.slice(0, highest + 1).map(behaviorOf).find(value => value !== undefined);
   if (behavior === 'merge') {
-    return { used: ordered.filter(holdsSettings).reverse().flat(), unused: ordered.filter(tier => !holdsSettings(tier)) };
+    return { used: ordered.filter(holdsSettings).reverse(), unused: ordered.filter(tier => !holdsSettings(tier)) };
   }
-  return { used: ordered[highest]!, unused: ordered.filter((_, index) => index !== highest) };
+  return { used: [ordered[highest]!], unused: ordered.filter((_, index) => index !== highest) };
 }
 
 interface Entry {
@@ -239,10 +276,7 @@ function enabledBuilds(documents: readonly unknown[]): Entry[] {
   const entries = new Map<string, unknown>();
   for (const document of documents) {
     for (const [key, value] of Object.entries(record(record(document)?.['enabledPlugins']) ?? {})) {
-      // Claude Code drops a malformed entry rather than let it replace an earlier one: an entry is
-      // a boolean or a list of versions.
-      const versions = Array.isArray(value) && value.every(item => typeof item === 'string');
-      if (typeof value === 'boolean' || versions) entries.set(key, value);
+      entries.set(key, value);
     }
   }
   // Only true turns a marketplace plugin on; a list of versions leaves it off.
@@ -252,61 +286,81 @@ function enabledBuilds(documents: readonly unknown[]): Entry[] {
   });
 }
 
-/** The marketplaces these documents declare, by name, a later declaration replacing an earlier one. */
-function declaredMarketplaces(documents: readonly unknown[]): Map<string, unknown> {
-  const declared = new Map<string, unknown>();
-  for (const document of documents) {
-    for (const [name, declaration] of Object.entries(record(record(document)?.['extraKnownMarketplaces']) ?? {})) {
-      declared.set(name, declaration);
-    }
-  }
-  return declared;
+/** A source's marketplace declarations: `extraKnownMarketplaces`, or its older name. */
+function declarationsOf(document: unknown): Record<string, unknown> {
+  const settings = record(document);
+  return record(settings?.['extraKnownMarketplaces']) ?? record(settings?.['additionalMarketplaces']) ?? {};
 }
 
 /**
- * Whether the directory marketplace at `dir` holds the plugin `name`: its manifest lists it, and the
- * folder its entry names has a plugin manifest. An entry whose source is not a folder in the
- * marketplace (a git repository, say) cannot be checked here and counts as held.
+ * The folder `marketplace` is declared as, when that is certain: every source in use that declares
+ * it declares the same local directory, at an absolute path once a leading `~` is expanded as
+ * Claude Code expands it. Anything else (no declaration, which a strict allowlist and a registered
+ * marketplace can stand in for; another kind of source; sources that disagree, which Claude Code
+ * resolves in ways clodex does not model; a relative path) is `undefined`.
  */
-export function marketplaceHoldsPlugin(dir: string, name: string): boolean {
+function declaredFolder(used: ReadonlyArray<readonly unknown[]>, marketplace: string): string | undefined {
+  const folders = new Set<string>();
+  for (const source of used) {
+    let declared: unknown;
+    for (const document of source) {
+      const declaration = declarationsOf(document)[marketplace];
+      if (declaration !== undefined) declared = declaration;
+    }
+    if (declared === undefined) continue;
+    const kind = record(record(declared)?.['source']);
+    const path = kind?.['source'] === 'directory' ? kind['path'] : undefined;
+    if (typeof path !== 'string') return undefined;
+    folders.add(path === '~' ? homedir() : path.startsWith('~/') ? join(homedir(), path.slice(2)) : path);
+  }
+  const [folder, ...others] = folders;
+  return folder !== undefined && others.length === 0 && isAbsolute(folder) ? folder : undefined;
+}
+
+/**
+ * Whether the directory marketplace at `dir` plainly lacks the plugin `name`: no readable manifest,
+ * no entry by that name, or no folder where its entry points. Anything it cannot settle (an entry
+ * whose source is not a folder in the marketplace) counts as present.
+ */
+export function marketplaceLacksPlugin(dir: string, name: string): boolean {
   const manifest = record(readJson(join(dir, '.claude-plugin', 'marketplace.json')));
   const plugins = Array.isArray(manifest?.['plugins']) ? manifest['plugins'] : [];
   const entry = plugins.map(record).find(plugin => plugin?.['name'] === name);
-  if (entry === undefined) return false;
+  if (entry === undefined) return true;
   const source = entry['source'];
-  if (typeof source !== 'string') return true;
+  if (typeof source !== 'string') return false;
   const root = source.startsWith('./') ? '' : record(manifest?.['metadata'])?.['pluginRoot'];
-  return existsSync(join(dir, typeof root === 'string' ? root : '', source, '.claude-plugin', 'plugin.json'));
+  try {
+    return !statSync(join(dir, typeof root === 'string' ? root : '', source)).isDirectory();
+  } catch {
+    return true;
+  }
 }
 
 /**
  * The policy the managed settings Claude Code uses set: `allowManagedModsOnly` from the last
- * document that sets it, and the clodex builds turned on, as Claude Code merges drop-ins. Claude Code
- * runs a managed build only from a marketplace those settings declare; one they declare as a
- * directory is checked for the build (`holds`), other kinds are taken on trust.
+ * document that sets it, and the clodex builds turned on, as Claude Code merges drop-ins. A build
+ * turned on from a marketplace those settings certainly declare as a local folder that plainly lacks
+ * it is `stranded` (`lacks`); every other entry is taken on trust, since a warning that says agents
+ * cannot use clodex models when they can is worse than none.
  */
 export function managedModPolicy(
   tiers: ManagedSettingsTiers,
-  holds: (dir: string, name: string) => boolean = marketplaceHoldsPlugin,
+  lacks: (dir: string, name: string) => boolean = marketplaceLacksPlugin,
 ): ManagedModPolicy {
   const { used, unused } = chooseSources(tiers);
+  const documents = used.flat();
   let limit: unknown;
-  for (const document of used) {
+  for (const document of documents) {
     const value = allowManagedModsOnlyOf(document);
     if (value !== undefined) limit = value;
   }
-  const declared = declaredMarketplaces(used);
   const enabled: string[] = [];
-  const stranded: Array<{ id: string; marketplace: string; folder?: string }> = [];
-  for (const entry of enabledBuilds(used)) {
-    if (!declared.has(entry.marketplace)) {
-      stranded.push(entry);
-      continue;
-    }
-    const source = record(record(declared.get(entry.marketplace))?.['source']);
-    const folder = source?.['source'] === 'directory' && typeof source['path'] === 'string' ? source['path'] : undefined;
-    if (folder === undefined || holds(folder, `clodex-${entry.id}`)) enabled.push(entry.id);
-    else stranded.push({ ...entry, folder });
+  const stranded: Array<{ id: string; marketplace: string; folder: string }> = [];
+  for (const entry of enabledBuilds(documents)) {
+    const folder = declaredFolder(used, entry.marketplace);
+    if (folder !== undefined && lacks(folder, `clodex-${entry.id}`)) stranded.push({ ...entry, folder });
+    else enabled.push(entry.id);
   }
   // Each unused source read on its own, as it would apply were it the one in use.
   const elsewhere = new Set(unused.flatMap(enabledBuilds).map(entry => entry.id));
@@ -318,9 +372,17 @@ export function managedModPolicy(
   };
 }
 
-/** The policy this machine's managed settings set, as far as clodex can read them. */
+/**
+ * The policy this machine's managed settings set, as far as clodex can read them. It only ever
+ * decides a warning, so anything that goes wrong reading them counts as no policy, never a failed
+ * launch.
+ */
 export function readManagedModPolicy(): ManagedModPolicy {
-  return managedModPolicy(readManagedSettingsTiers());
+  try {
+    return managedModPolicy(readManagedSettingsTiers());
+  } catch {
+    return { modsLimited: false, enabled: [], enabledUnused: [], stranded: [] };
+  }
 }
 
 /**
@@ -338,10 +400,8 @@ export function managedModNotice(policy: ManagedModPolicy, id: string, marketpla
     + (others.length > NAMED_BUILDS ? ` and ${others.length - NAMED_BUILDS} more` : '');
   let what: string;
   if (stranded !== undefined) {
-    const entry = `"clodex-${id}@${stranded.marketplace}"`;
-    what = stranded.folder === undefined
-      ? `they enable ${entry} but declare no marketplace "${stranded.marketplace}" in extraKnownMarketplaces`
-      : `they enable ${entry}, but marketplace "${stranded.marketplace}" (${stranded.folder}) does not hold that build`;
+    what = `they enable "clodex-${id}@${stranded.marketplace}", but marketplace "${stranded.marketplace}" `
+      + `(${stranded.folder}) does not hold that build`;
   } else if (policy.enabledUnused.includes(id)) {
     what = `they enable this clodex's mod build ${id} only in a managed source Claude Code does not use `
       + 'here (it uses only the highest one that has settings, unless that one sets '

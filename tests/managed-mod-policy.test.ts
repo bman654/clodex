@@ -12,6 +12,13 @@ vi.mock('node:fs', async importOriginal => {
     (fs.readdirSync(...args) as string[]).slice().sort().reverse()) as typeof fs.readdirSync;
   return { ...fs, default: { ...fs, readdirSync }, readdirSync };
 });
+// The home folder a leading `~` in a marketplace path expands to, so a test never touches the real one.
+const home = vi.hoisted(() => ({ dir: '' }));
+vi.mock('node:os', async importOriginal => {
+  const os = await importOriginal<typeof import('node:os')>();
+  const homedir = () => home.dir || os.homedir();
+  return { ...os, default: { ...os, homedir }, homedir };
+});
 import { buildClaudeMod } from '../scripts/build-claude-mod.mjs';
 import { readShippedClaudeMod } from '../src/claude-mod-package.js';
 import {
@@ -203,33 +210,71 @@ describe('managedModPolicy', () => {
       .toEqual([]);
   });
 
-  it('counts a build as enabled only from a marketplace the settings declare that holds it', () => {
+  it('strands a build only when a folder the settings certainly declare plainly lacks it', () => {
     const shipped = join(scratch, 'shipped');
     buildClaudeMod({ outDir: shipped });
     const id = readShippedClaudeMod(shipped)!.id;
     const directory = (path: string) => ({ source: { source: 'directory', path } });
     const entry = { [`clodex-${id}@corp`]: true };
-    const policy = (declarations: Record<string, unknown>) =>
-      managedModPolicy(tiers({ file: [LIMIT, { extraKnownMarketplaces: declarations, enabledPlugins: entry }] }));
-    // The shipped folder, copied where the declaration says: Claude Code can load it.
-    expect(policy({ corp: directory(shipped) })).toMatchObject({ enabled: [id], stranded: [] });
-    // Declared nowhere, or as a folder that does not hold the build: it cannot.
-    expect(policy({})).toMatchObject({ enabled: [], stranded: [{ id, marketplace: 'corp' }] });
-    expect(policy({ clodex: directory(shipped) })).toMatchObject({ enabled: [], stranded: [{ id, marketplace: 'corp' }] });
+    const policy = (settings: Record<string, unknown>, extra: Partial<ManagedSettingsTiers> = {}) =>
+      managedModPolicy(tiers({ file: [LIMIT, { enabledPlugins: entry, ...settings }], ...extra }));
     const empty = join(scratch, 'empty');
     mkdirSync(empty);
-    expect(policy({ corp: directory(empty) })).toMatchObject({ enabled: [], stranded: [{ id, marketplace: 'corp', folder: empty }] });
-    // A marketplace that lists the build but lost its folder.
+    // The shipped folder, copied where the declaration says: Claude Code can load it.
+    expect(policy({ extraKnownMarketplaces: { corp: directory(shipped) } })).toMatchObject({ enabled: [id], stranded: [] });
+    // Declared as a folder that does not hold it, under either name for the declarations.
+    for (const key of ['extraKnownMarketplaces', 'additionalMarketplaces']) {
+      expect(policy({ [key]: { corp: directory(empty) } }), key)
+        .toMatchObject({ enabled: [], stranded: [{ id, marketplace: 'corp', folder: empty }] });
+    }
+    // The newer name wins where both are given.
+    expect(policy({ extraKnownMarketplaces: { corp: directory(shipped) }, additionalMarketplaces: { corp: directory(empty) } }))
+      .toMatchObject({ enabled: [id] });
+    // A leading ~ is the home folder, as Claude Code expands it.
+    home.dir = scratch;
+    expect(policy({ extraKnownMarketplaces: { corp: directory('~/shipped') } })).toMatchObject({ enabled: [id], stranded: [] });
+    expect(policy({ extraKnownMarketplaces: { corp: directory('~/empty') } })).toMatchObject({ stranded: [{ id, folder: empty }] });
+    home.dir = '';
+    // What clodex cannot settle is taken on trust: no declaration (a strict allowlist and a
+    // registered marketplace can stand in for one), another kind of source, a relative path, or
+    // sources in use that disagree about the folder.
+    expect(policy({})).toMatchObject({ enabled: [id], stranded: [] });
+    expect(policy({ extraKnownMarketplaces: { corp: { source: { source: 'git', url: 'https://example.com/m.git' } } } }))
+      .toMatchObject({ enabled: [id] });
+    expect(policy({ extraKnownMarketplaces: { corp: directory('mods/corp') } })).toMatchObject({ enabled: [id] });
+    const merged = policy(
+      { extraKnownMarketplaces: { corp: directory(shipped) } },
+      { remote: [{ managedSourcesBehavior: 'merge', extraKnownMarketplaces: { corp: directory(empty) } }] },
+    );
+    expect(merged).toMatchObject({ enabled: [id], stranded: [] });
+    const mergedTheOtherWay = policy(
+      { extraKnownMarketplaces: { corp: directory(empty) } },
+      { remote: [{ managedSourcesBehavior: 'merge', extraKnownMarketplaces: { corp: directory(shipped) } }] },
+    );
+    expect(mergedTheOtherWay).toMatchObject({ enabled: [id], stranded: [] });
+    // A plugin folder with no manifest of its own can still load; a missing folder cannot.
+    rmSync(join(shipped, `clodex-${id}`, '.claude-plugin', 'plugin.json'));
+    expect(policy({ extraKnownMarketplaces: { corp: directory(shipped) } })).toMatchObject({ enabled: [id] });
     rmSync(join(shipped, `clodex-${id}`), { recursive: true });
-    expect(policy({ corp: directory(shipped) })).toMatchObject({ enabled: [], stranded: [{ id, folder: shipped }] });
-    // A declaration clodex cannot look into is taken on trust.
-    expect(policy({ corp: { source: { source: 'git', url: 'https://example.com/m.git' } } })).toMatchObject({ enabled: [id] });
+    expect(policy({ extraKnownMarketplaces: { corp: directory(shipped) } })).toMatchObject({ stranded: [{ id, folder: shipped }] });
+  });
+
+  it('ignores what Claude Code\'s schema drops before choosing a source', () => {
+    // A higher source whose only setting is a malformed plugin list does not take over.
+    expect(managedModPolicy(tiers({ mdm: [{ enabledPlugins: { [`clodex-${ID}@corp`]: [1] } }], file: [LIMIT] })).modsLimited)
+      .toBe(true);
+  });
+
+  it('reads a document nested past any sensible depth without failing', () => {
+    let deep: unknown = {};
+    for (let level = 0; level < 12_000; level++) deep = { x: deep };
+    expect(() => managedModPolicy(tiers({ remote: [{ extraKnownMarketplaces: deep }], file: [LIMIT] }))).not.toThrow();
   });
 });
 
 describe('managedModNotice', () => {
   const DIR = '/opt/clodex/dist/claude-mod';
-  const policy = (enabled: string[], enabledUnused: string[] = [], stranded: Array<{ id: string; marketplace: string; folder?: string }> = []) =>
+  const policy = (enabled: string[], enabledUnused: string[] = [], stranded: Array<{ id: string; marketplace: string; folder: string }> = []) =>
     ({ modsLimited: true, enabled, enabledUnused, stranded });
 
   it('says nothing when the policy is off, or managed settings enable this very build', () => {
@@ -262,8 +307,6 @@ describe('managedModNotice', () => {
   });
 
   it('says when this build is enabled but Claude Code cannot load it', () => {
-    expect(managedModNotice(policy([], [], [{ id: ID, marketplace: 'corp' }]), ID, DIR))
-      .toContain(`and they enable "clodex-${ID}@corp" but declare no marketplace "corp" in extraKnownMarketplaces, so`);
     expect(managedModNotice(policy([], [], [{ id: ID, marketplace: 'corp', folder: '/srv/mods' }]), ID, DIR))
       .toContain(`and they enable "clodex-${ID}@corp", but marketplace "corp" (/srv/mods) does not hold that build, so`);
   });

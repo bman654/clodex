@@ -64,23 +64,28 @@ describe('which gateways give the cause', () => {
 describe('the endpoint server, by where it listens', () => {
   /** An unread tag through the real endpoint router; the reply's status and message. */
   async function refusalFrom(host: string): Promise<{ status: number; message: string }> {
+    const { startServer } = await import('../src/server/router.js');
+    const { createGatewayModelCatalog } = await import('../src/server/models.js');
+    const { localProvidersToServerModels } = await import('../src/provider-catalog.js');
     // Listen on loopback whatever the host: the router decides by its `host` option, and a test
     // that bound every interface would raise a firewall prompt on a developer's machine.
     const listen = net.Server.prototype.listen;
     const spy = vi.spyOn(net.Server.prototype, 'listen').mockImplementation(function (this: net.Server, ...args: unknown[]) {
       return listen.apply(this, args.map(arg => (arg === '0.0.0.0' ? '127.0.0.1' : arg)) as Parameters<typeof listen>);
     });
-    const { startServer } = await import('../src/server/router.js');
-    const { createGatewayModelCatalog } = await import('../src/server/models.js');
-    const { localProvidersToServerModels } = await import('../src/provider-catalog.js');
-    const handle = await startServer({
-      host, port: 0, apiKey: 'tok', serverPassword: null,
-      catalog: createGatewayModelCatalog(localProvidersToServerModels([{
-        id: 'test-provider', name: 'Test Provider', apiKey: 'k',
-        models: [{ id: 'm', upstreamModelId: 'm', name: 'm', family: 'test', brand: 'Other', modelFormat: 'anthropic', baseUrl: 'http://127.0.0.1:9', contextWindow: 200_000 }],
-      }]), {}, []),
-    });
-    spy.mockRestore();
+    let handle: Awaited<ReturnType<typeof startServer>>;
+    try {
+      handle = await startServer({
+        host, port: 0, apiKey: 'tok', serverPassword: null,
+        catalog: createGatewayModelCatalog(localProvidersToServerModels([{
+          id: 'test-provider', name: 'Test Provider', apiKey: 'k',
+          models: [{ id: 'm', upstreamModelId: 'm', name: 'm', family: 'test', brand: 'Other', modelFormat: 'anthropic', baseUrl: 'http://127.0.0.1:9', contextWindow: 200_000 }],
+        }]), {}, []),
+      });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(handle.server.address()).toMatchObject({ address: '127.0.0.1' });
     try {
       const payload = JSON.stringify({
         model: 'claude-opus-5-5', max_tokens: 16,
