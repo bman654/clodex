@@ -91,7 +91,7 @@ cleanup() {
   fi
   if [ $KEEP = 1 ]; then log "scratch kept at $SCRATCH"; else rm -rf "$SCRATCH"; fi
 }
-trap cleanup EXIT
+trap 'EXITING=1; cleanup' EXIT
 trap 'on_signal 130' INT
 trap 'on_signal 143' TERM
 

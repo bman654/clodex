@@ -35,9 +35,13 @@ GROUP_FILES=()   # where each holder writes its COMMAND's exit status, same inde
 
 # on_signal STATUS: the gate's INT and TERM traps. Exits with STATUS (the EXIT trap then stops every
 # group), except between spawn_group starting a holder and registering it: there the exit waits
-# until the group is registered, so cleanup cannot miss it.
-SPAWNING=0 PENDING_SIGNAL=''
-on_signal() { if [ "$SPAWNING" = 1 ]; then PENDING_SIGNAL=$1; else exit "$1"; fi; }
+# until the group is registered, so cleanup cannot miss it. Once the EXIT trap has begun (it sets
+# EXITING=1 first) a further signal is ignored: exiting again would end that cleanup half done.
+SPAWNING=0 PENDING_SIGNAL='' EXITING=0
+on_signal() {
+  if [ "$EXITING" = 1 ]; then return 0; fi
+  if [ "$SPAWNING" = 1 ]; then PENDING_SIGNAL=$1; else exit "$1"; fi
+}
 
 # _group_holder STATUS_FILE COMMAND...: run COMMAND in this (new) group, write its status, and wait
 # to be stopped. Started by spawn_group only.
@@ -120,9 +124,11 @@ group_owned() {
 # `kill` cannot reach their children: end COMMAND's Windows process tree, while COMMAND is still the
 # holder's unreaped child (so its id is still COMMAND's). The holder is not in that tree.
 _kill_native_tree() {
-  local cmd ppid _
+  local file=${GROUP_FILES[$GROUP_INDEX]} cmd ppid _
   [ -r "/proc/$1/winpid" ] || return 0
-  cmd="$(cat "${GROUP_FILES[$GROUP_INDEX]}.cmd" 2>/dev/null)" || return 0
+  # The holder records COMMAND's pid right after starting it: allow it that moment.
+  for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s "$file.cmd" ] && break; sleep 0.05; done
+  cmd="$(cat "$file.cmd" 2>/dev/null)" || return 0
   read -r ppid _ < <(proc_parent_group "$cmd")
   [ "${ppid:-}" = "$1" ] && [ -r "/proc/$cmd/winpid" ] || return 0
   taskkill //T //F //PID "$(cat "/proc/$cmd/winpid")" > /dev/null 2>&1
@@ -481,7 +487,9 @@ help_printed() {
 same_tree() {
   local expected=$1 actual=$2 listing_e listing_a file odd
   [ -d "$actual" ] || { echo "no folder $actual" >&2; return 1; }
-  [ ! -L "${actual%/}" ] || { echo "$actual is a symlink, not a copy" >&2; return 1; }
+  local leaf=$actual
+  while :; do case $leaf in */) leaf=${leaf%/} ;; */.) leaf=${leaf%/.} ;; *) break ;; esac; done
+  [ ! -L "$leaf" ] || { echo "$actual is a symlink, not a copy" >&2; return 1; }
   odd="$(cd "$actual" && find . ! -type d ! -type f)" || return 1
   [ -z "$odd" ] || { echo "not regular files: $(echo "$odd" | tr '\n' ' ')" >&2; return 1; }
   listing_e="$(cd "$expected" && find . ! -type d | LC_ALL=C sort)" || return 1

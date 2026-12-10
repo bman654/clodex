@@ -16,7 +16,7 @@ ASSETS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/clodex-packed-gate-self-test.XXXXXX")"
 SCRATCH="$(cd "$SCRATCH" && pwd -P)"
-trap 'kill_all_groups; rm -rf "$SCRATCH"' EXIT
+trap 'EXITING=1; kill_all_groups; rm -rf "$SCRATCH"' EXIT
 trap 'on_signal 130' INT
 trap 'on_signal 143' TERM
 
@@ -49,9 +49,9 @@ fixture() { # NAME BODY: an executable sh script in $SCRATCH/fx, its path printe
   echo "$SCRATCH/fx/$1"
 }
 
-# ── 1. A failed leg cannot vanish behind a passing one with the same version ─────────────────────
+# ── A failed leg cannot vanish behind a passing one with the same version ─────────────────────
 
-echo 'finding 1: legs keyed by a unique id, never by version'
+echo 'legs keyed by a unique id, never by version'
 a="$(leg_id_for mod 1 /x/2.1.340/claude)"
 b="$(leg_id_for mod 2 /y/2.1.340/claude)"
 c="$(leg_id_for mod 2 /x/2.1.340/claude)"
@@ -86,9 +86,9 @@ mod_legs_of_one_version() {
 }
 holds 'mod_leg writes one record per binary, not per version' mod_legs_of_one_version
 
-# ── 2. Windows: the cmd.exe launch shape and the path-list separator ─────────────────────────────
+# ── Windows: the cmd.exe launch shape and the path-list separator ─────────────────────────────
 
-echo 'finding 2: the env-only shape and the platform separator'
+echo 'the env-only shape and the platform separator'
 shipped="$SCRATCH/mod-shipped"
 mkdir -p "$shipped/.claude-plugin" "$shipped/hooks"
 echo '{"name":"clodex-abcdef012345"}' > "$shipped/.claude-plugin/plugin.json"
@@ -110,9 +110,9 @@ holds 'a single Windows folder, env-only' win_injects '["-p","gate"]' 'C:\gate\c
 holds 'a Windows folder after another one' win_injects '["-p","gate"]' 'D:\other;C:\gate\claude-mod\abcdef012345'
 refuses 'a cmd.exe launch carrying --plugin-dir' win_injects '["--plugin-dir","C:\\gate\\claude-mod\\abcdef012345","-p","gate"]' 'C:\gate\claude-mod\abcdef012345'
 
-# ── 3. The materialised folder is the shipped build, every file, byte for byte ───────────────────
+# ── The materialised folder is the shipped build, every file, byte for byte ───────────────────
 
-echo 'finding 3: the materialised copy matches dist/claude-mod/ exactly'
+echo 'the materialised copy matches dist/claude-mod/ exactly'
 holds 'an identical copy' same_tree "$shipped" "$copy"
 partial="$SCRATCH/mod-partial"
 mkdir -p "$partial/.claude-plugin" "$partial/hooks"
@@ -132,10 +132,12 @@ ln -s "$copy" "$SCRATCH/mod-root-link"
 holds '(the linked folder holds the shipped files)' same_tree "$shipped" "$copy"
 refuses 'the folder itself a symlink to a copy' same_tree "$shipped" "$SCRATCH/mod-root-link"
 refuses '... named with a trailing slash' same_tree "$shipped" "$SCRATCH/mod-root-link/"
+refuses '... or with // or /. after it' same_tree "$shipped" "$SCRATCH/mod-root-link//"
+refuses '... /.' same_tree "$shipped" "$SCRATCH/mod-root-link/./"
 
-# ── 4. A crash never passes on its output ────────────────────────────────────────────────────────
+# ── A crash never passes on its output ────────────────────────────────────────────────────────
 
-echo 'finding 4: exit status and exact output'
+echo 'exit status and exact output'
 printf '\nclodex v9.9.9\nBridge Claude Code.\n\nUsage:\n  clodex claude\n' > "$SCRATCH/help-ok"
 printf 'clodex: fatal: cannot find module clodex\n' > "$SCRATCH/help-crash"
 holds 'clodex --help: banner, usage, exit 0' help_printed "$SCRATCH/help-ok" 0 9.9.9
@@ -163,9 +165,9 @@ holds 'its .exit is read: 7' exited "$home" crash 7
 holds 'the same output, exit 0' launch_succeeded "$home" clean
 refuses 'a launch with no status file' exited "$home" never-ran 0
 
-# ── 6. Keychain isolation fails closed ───────────────────────────────────────────────────────────
+# ── Keychain isolation fails closed ───────────────────────────────────────────────────────────
 
-echo 'finding 6: the keychain shim, proven per launch'
+echo 'the keychain shim, proven per launch'
 stops 'shim assets missing stops the gate' bash -c ". '$ASSETS/lib.sh'; SHIM_DIR='$SCRATCH/shim-none'; shim_setup '$SCRATCH/no-assets'"
 holds 'every shimmed tool resolves to the shim' shim_verify "$home" "$BIN"
 broken="$SCRATCH/shim-broken"
@@ -184,9 +186,9 @@ launch "$home" second "$BIN" -- "$quiet"
 holds 'the launch that called `security` counts' shim_required_in_use "$home" first
 refuses 'a later launch that called nothing, after one that did' shim_required_in_use "$home" second
 
-# ── 7. Nothing outlives its launch ───────────────────────────────────────────────────────────────
+# ── Nothing outlives its launch ───────────────────────────────────────────────────────────────
 
-echo 'finding 7: process groups'
+echo 'process groups'
 leaver="$(fixture leaver "sleep 25 & echo \$! > '$SCRATCH/leaver.pid'; exit 0")"
 # Deadlines short enough that, were the groups not killed, the sleeps would outlive every watchdog.
 run_bounded 2 "$leaver" > /dev/null 2>&1
@@ -239,8 +241,30 @@ holds '... which stopped it' bash -c "sleep 0.3; ! kill -0 ${deferred:-0} 2>/dev
 # Were that broken, the orphaned holder (a fork of that bash, its command line the same) leads a group
 # of its own: stop it so the failure does not outlive the run.
 for p in $(pgrep -f "$SCRATCH/deferred.after" 2>/dev/null); do kill -KILL -- "-$p" 2>/dev/null; done
+# A second TERM while the EXIT trap is stopping groups (here one whose command ignores TERM, so the
+# stop takes its full second) must not end that cleanup half done.
+bash -c ". '$ASSETS/lib.sh'; SCRATCH='$SCRATCH'
+  trap 'EXITING=1; touch \"$SCRATCH/twice.cleaning\"; kill_all_groups' EXIT
+  trap 'on_signal 143' TERM
+  spawn_group bash -c 'trap \"\" TERM; exec sleep 6' > /dev/null 2>&1; echo \$SPAWNED_PID > '$SCRATCH/twice.holder'
+  while :; do sleep 0.1; done" > /dev/null 2>&1 &
+twice=$!
+for _ in $(seq 1 50); do [ -s "$SCRATCH/twice.holder" ] && break; sleep 0.1; done
+sleep 0.3
+kill -TERM "$twice" 2>/dev/null
+for _ in $(seq 1 50); do [ -e "$SCRATCH/twice.cleaning" ] && break; sleep 0.05; done
+kill -TERM "$twice" 2>/dev/null
+wait "$twice"
+s=$?
+twice_holder="$(cat "$SCRATCH/twice.holder" 2>/dev/null)"
+holds 'a TERM to the gate exits 143' test "$s" = 143
+holds '... and a second TERM during its cleanup still leaves the group stopped' bash -c "sleep 0.3; ! kill -0 ${twice_holder:-0} 2>/dev/null"
+if [ -n "$twice_holder" ]; then   # were that broken: stop the orphan, if it is still the group's leader
+  read -r _ pg < <(proc_parent_group "$twice_holder")
+  [ "${pg:-}" = "$twice_holder" ] && kill -KILL -- "-$twice_holder" 2>/dev/null
+fi
 
-echo 'finding: cleanup signals only groups the gate still owns'
+echo 'cleanup signals only groups the gate still owns'
 spawn_group sh -c 'exit 3' > /dev/null 2>&1
 crashed=$SPAWNED_PID
 sleep 0.5
@@ -261,9 +285,9 @@ kill_all_groups
 holds 'kill_all_groups leaves that stranger group alone' kill -0 "$victim"
 kill -KILL -- "-$victim" 2>/dev/null
 
-# ── 8. A parser failure is never "absent" ────────────────────────────────────────────────────────
+# ── A parser failure is never "absent" ────────────────────────────────────────────────────────
 
-echo 'finding 8: jq and grep errors fail'
+echo 'jq and grep errors fail'
 stub_req() { # DIR N JSON
   mkdir -p "$1"; printf '%s' "$3" > "$1/req-$2.json"
 }
@@ -288,9 +312,9 @@ mkdir -p "$SCRATCH/mod-clean" && echo ok > "$SCRATCH/mod-clean/f"
 holds 'no placeholder in a clean folder' no_match '__CLODEX_MOD_ID__' "$SCRATCH/mod-clean"
 refuses 'no placeholder check on a missing folder' no_match '__CLODEX_MOD_ID__' "$SCRATCH/mod-missing"
 
-# ── 5. npm runs with nothing of the caller's ─────────────────────────────────────────────────────
+# ── npm runs with nothing of the caller's ─────────────────────────────────────────────────────
 
-echo 'finding 5: npm in its own environment, no install scripts'
+echo 'npm in its own environment, no install scripts'
 pkg="$SCRATCH/leak-probe"
 mkdir -p "$pkg"
 # Its postinstall, if it ever ran, would leave the HOME it saw at a fixed path.
@@ -306,7 +330,7 @@ holds 'the probe package installed' test -f "$SCRATCH/leak-prefix/lib/node_modul
 refuses 'its postinstall did not run' test -e "$SCRATCH/postinstall-ran"
 holds 'install_scripts names it' bash -c ". '$ASSETS/lib.sh'; install_scripts '$SCRATCH/leak-prefix' | grep -q 'pg-leak-probe/package.json: postinstall$'"
 
-echo 'finding: every install script in the installed tree, bundled and nested included'
+echo 'every install script in the installed tree, bundled and nested included'
 # A package bundling dependencies named `test` and `fixtures` (names a path filter once skipped),
 # the second with nested dependencies of its own; installed for real, with --ignore-scripts.
 bundler="$SCRATCH/bundler"
