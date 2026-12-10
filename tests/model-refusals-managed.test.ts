@@ -37,7 +37,7 @@ describe('tag backstop, default cause', () => {
     const text = refuse()!;
     expect(text).toContain("instead. The likely cause: on this machine Claude Code runs only the mods your organization's");
     expect(text).toContain('(allowManagedModsOnly)');
-    expect(text).toContain('install it from /opt/clodex/dist/claude-mod (README.md there)');
+    expect(text).toContain('after copying /opt/clodex/dist/claude-mod (README.md there)');
     expect(text).toContain('"clodex-0123456789ab@clodex": true');
     expect(text.endsWith('The agent was NOT started. Do not retry it on a different model; tell the user.')).toBe(true);
   });

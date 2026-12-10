@@ -280,7 +280,7 @@ describe('launch decision and patch check, by version and switch', () => {
       expect(result.mod).not.toBeNull();
       expect(result.reported).toHaveLength(1);
       expect(result.reported[0]).toMatch(/^clodex: On this machine Claude Code runs only the mods .*\(allowManagedModsOnly\)/);
-      expect(result.reported[0]).toContain(`install it from ${hoisted.shippedDir} (README.md there)`);
+      expect(result.reported[0]).toContain(`after copying ${hoisted.shippedDir} (README.md there)`);
       expect(result.reported[0]).toContain(`"clodex-${modId}@clodex": true`);
       expect(result.said).toBe('');
     });

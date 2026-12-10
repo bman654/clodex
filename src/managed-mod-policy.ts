@@ -15,7 +15,7 @@
 // managed-preferences file exists.
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, openSync, readdirSync, readSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { join } from 'node:path';
 import { allowManagedModsOnlyOf, limitsModsToManaged } from '../claude-mod/hooks/tag.js';
@@ -101,12 +101,20 @@ function decodeJson(bytes: Buffer): unknown {
 
 /** A regular file of settings JSON within Claude Code's size limit; `undefined` for anything else. */
 function readJson(path: string): unknown {
+  let fd: number | undefined;
   try {
-    const stat = statSync(path);
+    // Non-blocking, so opening a FIFO someone put there returns at once instead of waiting for a writer.
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+    const stat = fstatSync(fd);
     if (!stat.isFile() || stat.size > MAX_SETTINGS_BYTES) return undefined;
-    return decodeJson(readFileSync(path));
+    // No more than the size it had when opened, so a file that grows cannot stall the launch.
+    const bytes = Buffer.alloc(stat.size);
+    const read = readSync(fd, bytes, 0, bytes.length, 0);
+    return decodeJson(bytes.subarray(0, read));
   } catch {
     return undefined;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
   }
 }
 
@@ -166,35 +174,52 @@ function record(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
-/** Keys that do not make a source one with settings (`x7t`, 2.1.337). */
-const NOT_SETTINGS: ReadonlySet<string> = new Set(['$schema', 'managedSourcesBehavior', 'wslInheritsWindowsSettings']);
+/** Keys that only say how to combine sources, which do not make a source one with settings (`x7t`). */
+const COMPOSITION_KEYS: ReadonlySet<string> = new Set(['managedSourcesBehavior', 'wslInheritsWindowsSettings']);
 
-/** Whether a source has settings, which is what makes it the one Claude Code uses. */
-function holdsSettings(documents: readonly unknown[]): boolean {
-  return documents.some(document => Object.keys(record(document) ?? {}).some(key => !NOT_SETTINGS.has(key)));
+/** A map whose values are all such maps, all the way down: no setting at all (`xOo`). */
+function isEmptyMap(value: unknown): boolean {
+  const map = record(value);
+  return map !== undefined && Object.values(map).every(isEmptyMap);
 }
 
-/** The source's `managedSourcesBehavior`, a later document's replacing an earlier one's. */
+/**
+ * Whether a source has settings, which is what makes it the one Claude Code uses: a key other than
+ * a composition key whose value is not an empty map (`$wt`, 2.1.337). `{"enabledPlugins": {}}` alone
+ * does not take over from a lower source.
+ */
+function holdsSettings(documents: readonly unknown[]): boolean {
+  return documents.some(document => Object.entries(record(document) ?? {})
+    .some(([key, value]) => !COMPOSITION_KEYS.has(key) && !isEmptyMap(value)));
+}
+
+/**
+ * The source's `managedSourcesBehavior`, a later document's replacing an earlier one's. A value the
+ * settings schema rejects counts as not set.
+ */
 function behaviorOf(documents: readonly unknown[]): unknown {
   let behavior: unknown;
   for (const document of documents) {
     const value = record(document)?.['managedSourcesBehavior'];
-    if (value !== undefined) behavior = value;
+    if (value === 'merge' || value === 'first-wins') behavior = value;
   }
   return behavior;
 }
 
 /**
- * The documents of the sources Claude Code uses, lowest precedence first: the highest source with
- * settings, or every one when the first source at or above it to set `managedSourcesBehavior` sets
- * `"merge"`.
+ * Which sources Claude Code uses: the highest source with settings, or every one with settings when
+ * the first source at or above it to set `managedSourcesBehavior` sets `"merge"`. `used` lists the
+ * documents lowest precedence first; `unused` lists the other sources, each on its own.
  */
-function usedDocuments(tiers: ManagedSettingsTiers): readonly unknown[] {
+function chooseSources(tiers: ManagedSettingsTiers): { used: readonly unknown[]; unused: ReadonlyArray<readonly unknown[]> } {
   const ordered = [tiers.remote, tiers.mdm, tiers.file];
   const highest = ordered.findIndex(holdsSettings);
-  if (highest === -1) return [];
+  if (highest === -1) return { used: [], unused: ordered };
   const behavior = ordered.slice(0, highest + 1).map(behaviorOf).find(value => value !== undefined);
-  return behavior === 'merge' ? ordered.filter(holdsSettings).reverse().flat() : ordered[highest]!;
+  if (behavior === 'merge') {
+    return { used: ordered.filter(holdsSettings).reverse().flat(), unused: ordered.filter(tier => !holdsSettings(tier)) };
+  }
+  return { used: ordered[highest]!, unused: ordered.filter((_, index) => index !== highest) };
 }
 
 /** The clodex builds these documents turn on, a later document's entry replacing an earlier one's. */
@@ -202,8 +227,10 @@ function enabledBuilds(documents: readonly unknown[]): string[] {
   const entries = new Map<string, unknown>();
   for (const document of documents) {
     for (const [key, value] of Object.entries(record(record(document)?.['enabledPlugins']) ?? {})) {
-      // Claude Code drops a malformed entry rather than let it replace an earlier one.
-      if (typeof value === 'boolean' || Array.isArray(value)) entries.set(key, value);
+      // Claude Code drops a malformed entry rather than let it replace an earlier one: an entry is
+      // a boolean or a list of versions.
+      const versions = Array.isArray(value) && value.every(item => typeof item === 'string');
+      if (typeof value === 'boolean' || versions) entries.set(key, value);
     }
   }
   // Only true turns a marketplace plugin on; a list of versions leaves it off.
@@ -218,18 +245,19 @@ function enabledBuilds(documents: readonly unknown[]): string[] {
  * document that sets it, and the clodex builds turned on, as Claude Code merges drop-ins.
  */
 export function managedModPolicy(tiers: ManagedSettingsTiers): ManagedModPolicy {
-  const used = usedDocuments(tiers);
+  const { used, unused } = chooseSources(tiers);
   let limit: unknown;
   for (const document of used) {
     const value = allowManagedModsOnlyOf(document);
     if (value !== undefined) limit = value;
   }
   const enabled = enabledBuilds(used);
-  const everywhere = enabledBuilds([...tiers.file, ...tiers.mdm, ...tiers.remote]);
+  // Each unused source read on its own, as it would apply were it the one in use.
+  const elsewhere = new Set(unused.flatMap(enabledBuilds));
   return {
     modsLimited: limitsModsToManaged(limit),
     enabled,
-    enabledUnused: everywhere.filter(id => !enabled.includes(id)),
+    enabledUnused: [...elsewhere].filter(id => !enabled.includes(id)),
   };
 }
 
@@ -254,9 +282,11 @@ export function managedModNotice(policy: ManagedModPolicy, id: string, marketpla
     ? ' (they enable it only in a managed source Claude Code does not use here: it uses only the '
       + 'highest one that has settings, unless that one sets "managedSourcesBehavior": "merge")'
     : '';
+  // The entry to enable comes before the folder, whose path can be long enough for a launcher to
+  // cut the end of the line off.
   return 'On this machine Claude Code runs only the mods your organization\'s managed settings enable '
     + `(allowManagedModsOnly), and they enable ${named === '' ? 'no build of clodex\'s mod' : named}, `
     + `not this clodex's mod build ${id}${unused}, so agents cannot use clodex models. An administrator `
-    + `can install it from ${marketplaceDir} (README.md there) and enable `
-    + `"clodex-${id}@${SHIPPED_MARKETPLACE}": true in the managed settings Claude Code uses.`;
+    + `can enable "clodex-${id}@${SHIPPED_MARKETPLACE}": true in the managed settings Claude Code uses, `
+    + `after copying ${marketplaceDir} (README.md there).`;
 }

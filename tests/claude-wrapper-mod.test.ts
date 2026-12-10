@@ -365,7 +365,7 @@ describe('clodex-claude wrapper loads the Claude Code mod', () => {
     const lines = chat.result.stderr.split('\n').filter(Boolean);
     expect(lines).toHaveLength(1);
     expect(lines[0]).toMatch(/^clodex-claude: On this machine Claude Code runs only the mods .*\(allowManagedModsOnly\)/);
-    expect(lines[0]).toContain(`install it from ${join(buildRoot, 'claude-mod')} (README.md there)`);
+    expect(lines[0]).toContain(`after copying ${join(buildRoot, 'claude-mod')} (README.md there)`);
     expect(lines[0]).toContain(`"clodex-${modId}@clodex": true`);
     // Not a chat launch: nothing is said, as with the wrapper's other notices.
     expect((await launch(claude, ['-p', 'hi'], env)).result.stderr).toBe('');

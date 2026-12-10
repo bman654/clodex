@@ -1,14 +1,15 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-// Directory listings come back in reverse name order here: most local filesystems already list by
-// name, which would hide a reader that forgot to sort the drop-ins.
+// Directory listings come back in descending name order here: most local filesystems already list
+// by name, which would hide a reader that forgot to sort the drop-ins.
 vi.mock('node:fs', async importOriginal => {
   const fs = await importOriginal<typeof import('node:fs')>();
   const readdirSync = ((...args: Parameters<typeof fs.readdirSync>) =>
-    (fs.readdirSync(...args) as unknown[]).slice().reverse()) as typeof fs.readdirSync;
+    (fs.readdirSync(...args) as string[]).slice().sort().reverse()) as typeof fs.readdirSync;
   return { ...fs, default: { ...fs, readdirSync }, readdirSync };
 });
 import {
@@ -90,6 +91,12 @@ describe('readManagedSettingsTiers', () => {
     expect(readManagedSettingsTiers(sources, () => undefined).file).toEqual([LIMIT, LIMIT]);
   });
 
+  it.skipIf(process.platform === 'win32')('skips a FIFO without waiting for a writer to open it', () => {
+    mkdirSync(sources.managedDir, { recursive: true });
+    expect(spawnSync('mkfifo', [join(sources.managedDir, 'managed-settings.json')]).status).toBe(0);
+    expect(readManagedSettingsTiers(sources, () => undefined).file).toEqual([]);
+  });
+
   it('reads nothing where there is nothing', () => {
     expect(readManagedSettingsTiers(sources, () => undefined)).toEqual({ remote: [], mdm: [], file: [] });
   });
@@ -125,9 +132,13 @@ describe('managedModPolicy', () => {
     // The policy only in a lower source, under a higher one with other settings: not in force.
     expect(managedModPolicy(tiers({ remote: [{ model: 'x' }], file: [LIMIT] })).modsLimited).toBe(false);
     expect(managedModPolicy(tiers({ mdm: [{ model: 'x' }], file: [LIMIT] })).modsLimited).toBe(false);
-    // A higher source holding only keys that are not settings does not take over.
-    const behaviourOnly = managedModPolicy(tiers({ remote: [{ $schema: 'x', wslInheritsWindowsSettings: true }], file: [LIMIT, enable(ID)] }));
-    expect(behaviourOnly).toEqual({ modsLimited: true, enabled: [ID], enabledUnused: [] });
+    // A higher source holding no setting, only composition keys or empty maps, does not take over.
+    for (const empty of [{ wslInheritsWindowsSettings: true }, { enabledPlugins: {} }, { pluginConfigs: { x: { options: {} } } }]) {
+      const policy = managedModPolicy(tiers({ remote: [empty], mdm: [empty], file: [LIMIT, enable(ID)] }));
+      expect(policy, JSON.stringify(empty)).toEqual({ modsLimited: true, enabled: [ID], enabledUnused: [] });
+    }
+    // An empty list is a setting, though: that source takes over.
+    expect(managedModPolicy(tiers({ remote: [{ deniedModels: [] }], file: [LIMIT] })).modsLimited).toBe(false);
   });
 
   it('combines every source when the first one at or above the one in use says "merge", the higher winning', () => {
@@ -138,6 +149,20 @@ describe('managedModPolicy', () => {
     expect(managedModPolicy(tiers({ remote: [{ ...limit(false), ...merge }], file: [LIMIT] })).modsLimited).toBe(false);
     // "merge" only below the source in use does not count.
     expect(managedModPolicy(tiers({ remote: [LIMIT], file: [{ ...merge, ...enable(ID) }] })).enabled).toEqual([]);
+    // A value the schema rejects is not a directive, so it does not hide a valid one below it.
+    expect(managedModPolicy(tiers({ remote: [{ managedSourcesBehavior: 'MERGE' }], mdm: [{ ...LIMIT, ...merge }], file: [enable(ID)] })).enabled)
+      .toEqual([ID]);
+  });
+
+  it('reads each unused source on its own when saying an entry there has no effect', () => {
+    // A false in the source in use, a true in an unused one: that entry is the one to point at, and
+    // a false in another unused source does not cancel it.
+    const policy = managedModPolicy(tiers({
+      remote: [{ ...LIMIT, enabledPlugins: { [`clodex-${ID}@clodex`]: false } }],
+      mdm: [enable(ID)],
+      file: [{ enabledPlugins: { [`clodex-${ID}@clodex`]: false } }],
+    }));
+    expect(policy).toEqual({ modsLimited: true, enabled: [], enabledUnused: [ID] });
   });
 
   it('lists the clodex builds enabledPlugins turns on with true, and nothing else', () => {
@@ -153,8 +178,12 @@ describe('managedModPolicy', () => {
       } },
       // false turns one off; a malformed value does not replace the earlier entry.
       { enabledPlugins: { [`clodex-${ID}@clodex`]: false, [`clodex-${OLDER}@corp`]: 'yes' } },
+      { enabledPlugins: { [`clodex-${OLDER}@corp`]: [1] } },
     ] }));
     expect(policy.enabled).toEqual([OLDER]);
+    // A list of versions is a valid entry, and leaves the plugin off.
+    expect(managedModPolicy(tiers({ file: [enable(ID), { enabledPlugins: { [`clodex-${ID}@clodex`]: ['1.0.0'] } }] })).enabled)
+      .toEqual([]);
   });
 });
 
@@ -172,8 +201,8 @@ describe('managedModNotice', () => {
     const text = managedModNotice(policy([]), ID, DIR)!;
     expect(text).toContain('(allowManagedModsOnly), and they enable no build of clodex\'s mod, not this clodex\'s mod build');
     expect(text).toContain('so agents cannot use clodex models');
-    expect(text).toContain(`install it from ${DIR} (README.md there)`);
-    expect(text).toContain(`"clodex-${ID}@clodex": true in the managed settings Claude Code uses`);
+    expect(text).toContain(`enable "clodex-${ID}@clodex": true in the managed settings Claude Code uses, `
+      + `after copying ${DIR} (README.md there).`);
     expect(text).not.toContain('does not use here');
   });
 
