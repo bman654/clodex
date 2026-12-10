@@ -166,12 +166,15 @@ mod_failed_checks() { printf '%s' "${MOD_FAILED:-[]}" | jq -r 'if length == 0 th
 # composed here, saved with the verdict and sent by deliver_notice. Each is about the mod on this Mac
 # and nothing else.
 
-# The Claude Code version this Mac runs: the basename of what ~/.local/bin/claude links to, when that
-# is an x.y.z version (the native installer links it to .../versions/<version>). Anything else —
-# no link, a link named something else — is `unknown`, never a guess.
+# The Claude Code version this Mac runs: the basename of what ~/.local/bin/claude links to, when the
+# link resolves to an executable regular file AND that basename is an x.y.z version (the native
+# installer links it to .../versions/<version>). Anything else — no link, a dangling link, a link to
+# a directory or to something not executable, a link named something else — is `unknown`, never a
+# guess: a link that can launch nothing is not a version anyone is on.
 installed_claude_version() {
-  local target
-  target="$(readlink "$HOME/.local/bin/claude" 2>/dev/null || true)"
+  local link="$HOME/.local/bin/claude" target
+  if [ ! -L "$link" ] || [ ! -f "$link" ] || [ ! -x "$link" ]; then printf unknown; return 0; fi
+  target="$(readlink "$link" 2>/dev/null || true)"
   target="${target%/}"
   target="${target##*/}"
   if printf '%s' "$target" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+'; then printf '%s' "$target"; else printf unknown; fi
@@ -204,10 +207,15 @@ $NEXT_STEP
 Found testing clodex main \`$sha\` ($MAIN_SUBJECT), not your installed clodex release. Log: \`$RUN_LOG\` · gate records: \`$MOD_DIR/records\` · gate log: \`$MOD_DIR/packed-gate.log\`"
 }
 
-# Reads VERSION, MOD_EXIT, MOD_FAILED, MOD_DIR. Sent for the first error a release gets, never for
-# a retry that errors again (see the main flow).
+# Reads VERSION, MOD_EXIT, MOD_FAILED, MOD_DIR (and MOD_UNAVAILABLE_* when this Mac's build never
+# became downloadable). Sent for the first error a release gets only (settle_verdict).
 error_notification_text() {
   local reported=""
+  if [ "$MOD_EXIT" = unavailable ]; then
+    printf ":warning: clodex canary: could not test clodex's mod with Claude Code *%s* on this Mac (%s): its build for this Mac has not been downloadable for %sh (%s). Nothing was learned about the mod. Retrying every %sh, quietly until it gets a verdict." \
+      "$VERSION" "$(host_platform)" "$MOD_UNAVAILABLE_HOURS" "$MOD_UNAVAILABLE_WHY" "$CANARY_ERROR_RETRY_HOURS"
+    return 0
+  fi
   [ "${MOD_FAILED:-[]}" = '[]' ] || reported="; it reported: $(mod_failed_checks)"
   printf ":warning: clodex canary: could not test clodex's mod with Claude Code *%s* on this Mac (%s): packed gate exit %s%s. Nothing was learned about the mod. Retrying every %sh, quietly until it gets a verdict. Log: \`%s\`" \
     "$VERSION" "$(host_platform)" "$MOD_EXIT" "$reported" "$CANARY_ERROR_RETRY_HOURS" "$MOD_DIR/packed-gate.log"

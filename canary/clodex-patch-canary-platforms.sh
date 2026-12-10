@@ -45,7 +45,8 @@ platform_pkg() { printf '%s-%s' "$CANARY_PKG" "$1"; }
 # Fetch one platform's binary into <dir>, as claude[.exe].
 #   0  ready; PLATFORM_BINARY and PLATFORM_TARBALL_URL are set
 #   3  not published yet: the registry lists no such version for this platform, or lists it but its
-#      tarball still answers 404 (the metadata can appear before the artifact does)
+#      tarball still answers 404 (the metadata can appear before the artifact does).
+#      PLATFORM_UNAVAILABLE_WHY says which.
 #   anything else is fatal (die): the registry unreachable, any other download failure, an integrity
 #   mismatch, a tarball without the binary
 fetch_platform_binary() { # fetch_platform_binary <platform> <version> <dir>
@@ -64,6 +65,7 @@ fetch_platform_binary() { # fetch_platform_binary <platform> <version> <dir>
   integrity="$(printf '%s' "$doc" | jq -r --arg v "$version" '.versions[$v].dist.integrity // empty')"
   if [ -z "$url" ]; then
     TRANSIENT_STEP=""
+    PLATFORM_UNAVAILABLE_WHY="the registry does not list it"
     return 3
   fi
 
@@ -75,6 +77,7 @@ fetch_platform_binary() { # fetch_platform_binary <platform> <version> <dir>
       TRANSIENT_STEP=""
       rm -f "$tarball"
       log "$pkg@$version is listed, but its tarball still answers 404"
+      PLATFORM_UNAVAILABLE_WHY="the registry lists it, but its tarball answers 404"
       return 3
     fi
     die "download failed for $pkg@$version (HTTP ${code:-none})"

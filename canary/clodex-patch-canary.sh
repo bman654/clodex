@@ -99,6 +99,16 @@ CANARY_KEEP_SANDBOXES="${CANARY_KEEP_SANDBOXES:-2}"
 # until then every run starts by sending it again (retry_notices). A verdict that owes no message (a
 # repeated error) leaves the outbox alone. A release recorded before the outbox has no entry, which
 # counts as delivered, so nothing old is replayed.
+#
+# One slot per release, and the newest verdict wins it: a message still owed for an older verdict on
+# the same release is replaced, not queued, because only the release's current state is worth
+# telling. The one thing a replaced message may carry that the new one would lose — that a failure
+# started an investigation thread — is added to the new message (superseded_notice_clause), so the
+# thread is not left unannounced. `verdict` and `investigationThread` are kept for that.
+#
+# `.warnedErrors[v]` records that a release got its one first-error warning. It is kept apart from
+# the verdict, which later runs replace, so a release that errors again after a different verdict
+# (a re-test after a fix merged, say) stays quiet.
 CANARY_VERDICT_FILTER='((.inflight.version // "") == $v and (.versions[$v].sandbox | type) == "string") as $live
   | .versions[$v].sandbox as $sandbox
   | .versions[$v] = ({status: $st, at: $t, atEpoch: $te, clodexSha: $sha, log: $l,
@@ -110,7 +120,14 @@ CANARY_VERDICT_FILTER='((.inflight.version // "") == $v and (.versions[$v].sandb
   | .deferred = ((.deferred // {}) | del(.[$v]))
   | .pending = ((.pending // {}) | del(.[$v]))
   | (if $inv == "started" then .realStateAtInvestigation = $fp else . end)
-  | (if $notice != "" then .notices[$v] = {text: $notice, delivered: false, at: $t} else . end)'
+  | (.notices[$v] // {}) as $owed
+  | (if $notice != "" then .notices[$v] = {text: $notice, delivered: false, at: $t, verdict: $st,
+                                           investigationThread: (if $inv == "started" then $title
+                                                                 elif $owed.delivered == false
+                                                                 then ($owed.investigationThread // null)
+                                                                 else null end)}
+     else . end)
+  | (if $st == "error" and $notice != "" then .warnedErrors[$v] = $t else . end)'
 
 opt_status=0 opt_force=0 opt_launch=1 opt_slack=1 opt_keep=0 opt_version="" opt_retriage=""
 
@@ -338,8 +355,8 @@ acquire_lock() {
     # releases". Never kill it, but say how long it has held the lock.
     if [ "$age_min" -ge "$CANARY_LOCK_STALE_MIN" ]; then
       warn_persisting stuck-lock \
-":warning: clodex canary: a run (pid $pid) has held its lock for ${age_min} minutes, longer than a run usually takes (${CANARY_LOCK_STALE_MIN} minutes), and no other run can test a release until it lets go. It may just be slow. Check \`ps -p $pid\` and its log; if it is wedged, kill it and \`rm -rf $LOCK_DIR\`." \
-":rotating_light: *clodex canary: one run has held its lock for {hours}h* — pid $pid, ${age_min} minutes on its lock, since {since}. No other hourly run has tested a Claude Code release in that time. A run that long is almost certainly wedged: kill the process and \`rm -rf $LOCK_DIR\`. Until then, treat any Claude Code update as untested."
+":warning: clodex canary: a run (pid $pid) has held its lock for ${age_min} minutes, past the ${CANARY_LOCK_STALE_MIN}-minute warning threshold, and no other run can test a release until it lets go. It may just be slow. If \`ps -p $pid\` shows it stuck and its run log in \`$LOG_DIR\` has not moved, kill it and \`rm -rf $LOCK_DIR\`." \
+":rotating_light: *clodex canary: a run has now held its lock for ${age_min} minutes* (pid $pid). The first warning about it went out {hours}h ago ({since}), and no other hourly run has tested a Claude Code release since. If \`ps -p $pid\` shows it stuck and its run log in \`$LOG_DIR\` has not moved, kill it and \`rm -rf $LOCK_DIR\`. Until then, treat any Claude Code update as untested."
     fi
     log "another canary run (pid $pid) holds the lock (${age_min}m) — exiting"
     exit 0
@@ -463,12 +480,24 @@ resolve_node_bin_dir() {
   return 1
 }
 
-preflight() {
+# What reading and writing state and taking the lock need. Checked before the lock, so a run that
+# cannot even do that stops before touching anything.
+preflight_state() {
   local missing=""
   # BSD stat flags, ~/.local/bin/claude, launchd — this is a macOS script and should say so rather
   # than half-work somewhere else.
   [ "$(uname -s)" = "Darwin" ] || die "clodex-patch-canary supports macOS only (found $(uname -s))"
-  for t in curl jq git tar shasum openssl awk sed; do
+  for t in jq awk sed; do
+    command -v "$t" >/dev/null 2>&1 || missing="$missing $t"
+  done
+  [ -z "$missing" ] || die "missing required tools:$missing"
+}
+
+# What testing a release needs. Checked after owed messages are sent, so a run that cannot test
+# anything still delivers them.
+preflight() {
+  local missing=""
+  for t in curl git tar shasum openssl; do
     command -v "$t" >/dev/null 2>&1 || missing="$missing $t"
   done
   [ -z "$missing" ] || die "missing required tools:$missing"
@@ -610,8 +639,8 @@ WHAT TO DO
    rather than reaching for an installed Claude Code.
 
 THIS THREAD
-Never archive or settle this thread; a human reviews it with the PR. While it is working, the canary
-holds off on newer Claude Code releases.
+Never archive or settle this thread; a human reviews it with the PR. While it is working, for up to
+$CANARY_MAX_INFLIGHT_HOURS hours, the canary holds off on newer Claude Code releases.
 
 NOTIFY (both of these are required)
 Post to Slack with:
@@ -918,10 +947,11 @@ reopen_failed_release() { # reopen_failed_release <version>
 record_verdict() {
   state_update "$CANARY_VERDICT_FILTER" \
     --arg v "$VERSION" --arg st "$MOD_STATUS" --arg t "$(now_iso)" --argjson te "$(now_epoch)" \
-    --arg sha "$MAIN_SHA" --arg l "$RUN_LOG" --arg p "$(host_platform)" --arg x "$MOD_EXIT" \
+    --arg sha "${MAIN_SHA:-}" --arg l "$RUN_LOG" --arg p "$(host_platform)" --arg x "$MOD_EXIT" \
     --arg sum "$MOD_DIR/records/summary.json" --arg d "$MOD_DIR" --argjson failed "$MOD_FAILED" \
     --arg w "$WORK" --arg inv "${INVESTIGATION_STATUS:-}" --arg tid "${THREAD_ID:-}" \
-    --arg held "${LAUNCH_HELD_BY:-}" --arg fp "${FINGERPRINT_AFTER:-}" --arg notice "${NOTICE:-}"
+    --arg held "${LAUNCH_HELD_BY:-}" --arg fp "${FINGERPRINT_AFTER:-}" --arg notice "${NOTICE:-}" \
+    --arg title "${SESSION_NAME:-}"
 }
 
 # What happens about a failure next, for the alert: what the investigation is doing, or why there
@@ -930,12 +960,12 @@ next_step_text() {
   local detail=""
   [ -z "${LAUNCH_DETAIL:-}" ] || detail=" ($LAUNCH_DETAIL)"
   if [ "$INVESTIGATION_STATUS" = "started" ]; then
-    printf '%s' ":mag: *A T3 Code thread is now investigating* — \`$SESSION_NAME\` in the clodex project, on branch \`$INVESTIGATION_BRANCH\`. *No action needed from you* unless it stops without a PR: it will Slack a diagnosis, then the PR or the obstacle. Once a fix merges, the canary re-tests $VERSION if it is still the newest release; until the thread has opened its PR, newer releases wait."
+    printf '%s' ":mag: *A T3 Code thread was started to investigate* — \`$SESSION_NAME\` in the clodex project, on branch \`$INVESTIGATION_BRANCH\`. It was told to Slack a diagnosis, then a PR or the obstacle. If $VERSION is still the newest release when that thread's fix PR merges, the canary re-tests it."
   elif [ "$INVESTIGATION_STATUS" = "suppressed" ] &&
        [ "$(state_read | jq -r '.inflight // "null"')" = "null" ]; then
-    printf '%s' ":hourglass_flowing_sand: *No second investigation was started*$detail. Check T3 Code; once it can be asked, the canary resolves this on its own and gives $VERSION an investigation of its own."
+    printf '%s' ":hourglass_flowing_sand: *No investigation was started for this one*$detail. If $VERSION is still a release the canary polls once T3 Code can be asked and that launch is resolved, the canary re-tests it then."
   elif [ "$INVESTIGATION_STATUS" = "suppressed" ]; then
-    printf '%s' ":hourglass_flowing_sand: *No second investigation was started* — the one into *$(state_read | jq -r '.inflight.version // "?"')* (T3 Code thread \`$(state_read | jq -r '.inflight.threadTitle // "?"')\`) is still running. Check whether it covers this too; once it is over, $VERSION gets an investigation of its own."
+    printf '%s' ":hourglass_flowing_sand: *No investigation was started for this one* — the one into *$(state_read | jq -r '.inflight.version // "?"')* (T3 Code thread \`$(state_read | jq -r '.inflight.threadTitle // "?"')\`) still holds the slot. If $VERSION is still a release the canary polls when that one is over, the canary re-tests it then."
   elif [ "$INVESTIGATION_STATUS" = "uncertain" ]; then
     printf '%s' ":grey_question: *An investigation may have started, but the canary could not confirm it*$detail — check T3 Code for the thread \`$SESSION_NAME\` on branch \`$INVESTIGATION_BRANCH\`."
   elif [ "$opt_launch" -ne 1 ]; then
@@ -958,10 +988,66 @@ compose_verdict_text() {
   esac || die "could not compose the $VERSION message — refusing to save or post a partial one"
 }
 
+# Has <version> already had its one first-error warning? Recorded apart from the verdict
+# (.warnedErrors); a release whose recorded mod verdict is an error from before that record existed
+# counts too, so upgrading posts nothing new.
+error_already_warned() { # error_already_warned <version>
+  [ "$(state_read | jq -r --arg v "$1" 'if .warnedErrors[$v] != null or .versions[$v].mod.status == "error"
+                                         then "yes" else "no" end')" = yes ]
+}
+
+# The clause a new message carries when it replaces an undelivered message for the same release that
+# still owes word of an investigation thread: a failure alert whose investigation was started, or a
+# later message that replaced one and inherited its thread (CANARY_VERDICT_FILTER carries it), so
+# the owner still learns a thread exists however many replacements Slack missed. Empty otherwise.
+superseded_notice_clause() { # superseded_notice_clause <version>
+  local thread
+  thread="$(state_read | jq -r --arg v "$1" '.notices[$v] // {}
+                                             | select(.delivered == false)
+                                             | .investigationThread // empty')"
+  [ -z "$thread" ] || printf 'An earlier failure on this release started an investigation (thread `%s`).' "$thread"
+}
+
+# Record this run's verdict for VERSION and tell: compose its message (none for a release whose
+# error was already warned about), save both in one write, then send. Reads the MOD_* verdict and,
+# for a failure, the launch's outcome and NEXT_STEP.
+settle_verdict() {
+  local clause
+  NOTICE=""
+  if [ "$MOD_STATUS" = error ] && error_already_warned "$VERSION"; then
+    log "$VERSION already had its warning about the gate not running — no new message"
+  else
+    compose_verdict_text
+    clause="$(superseded_notice_clause "$VERSION")"
+    [ -z "$clause" ] || NOTICE="$NOTICE
+$clause"
+  fi
+  record_verdict
+  [ -z "$NOTICE" ] || deliver_notice "$VERSION"
+}
+
+# This Mac's build of <version> has not been downloadable for <hours> (<why>): not a verdict on the
+# mod, but not silence forever either. Recorded as the release's mod `error`, which warns once and is
+# retried on the error cadence like any other.
+record_unavailable() { # record_unavailable <version> <hours> <why>
+  VERSION="$1"
+  MOD_STATUS=error MOD_EXIT=unavailable MOD_FAILED='[]'
+  MOD_UNAVAILABLE_HOURS="$2" MOD_UNAVAILABLE_WHY="$3"
+  MOD_DIR="$STATE_DIR/mod/$1-$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "$MOD_DIR/records"
+  printf '%s for %s has not been downloadable for %sh: %s. The gate did not run.\n' \
+    "$(platform_pkg "$(host_platform)")" "$1" "$2" "$3" > "$MOD_DIR/packed-gate.log"
+  INVESTIGATION_STATUS="" THREAD_ID="" LAUNCH_HELD_BY="" SESSION_NAME=""
+  settle_verdict
+  VERSION=""
+}
+
 # Send <version>'s saved message unless Slack already took it, and mark it delivered only once Slack
-# has. --no-slack is not delivery: the message stays owed to the next run that may post. A run that
-# dies after Slack took the message but before marking it sends it again next hour: at least once,
-# which is the cheaper failure than never.
+# has. --no-slack is not delivery: the message stays owed to the next run that may post. Delivery is
+# at least once, which is the cheaper failure than never: a run that dies after Slack took the
+# message but before marking it sends it again next hour, and so does a send whose acknowledgement
+# was lost — Slack posted it, but slack.py reported a failure (a timeout on the reply, say). Neither
+# slack.py nor its transport takes an idempotency key, so such a repeat cannot be suppressed.
 deliver_notice() { # deliver_notice <version>
   local text
   # Owed only when an entry says so: `false // true` is true in jq, so no `//` here. No entry at all
@@ -1040,12 +1126,16 @@ exec > >(tee -a "$RUN_LOG") 2>&1
 log "$CANARY_NAME starting (pid $$, channel ${CANARY_CHANNEL:-next, backstop latest})"
 
 trap cleanup EXIT
-preflight
+preflight_state
 acquire_lock
 validate_state
-clear_warning stuck-lock
-housekeeping
+# Owed messages go out first, before anything that could stop the run: the release-testing checks,
+# housekeeping, the in-flight deferral and every "nothing to do" exit. Only an unreadable state, a
+# held lock and the read-only options (--status, --help) come before.
 retry_notices
+clear_warning stuck-lock
+preflight
+housekeeping
 
 # ---- 1. is a previous failure still being worked? --------------------------------------------
 # Checked before --retriage does anything: forgetting a verdict and then exiting through the
@@ -1187,8 +1277,10 @@ for CANDIDATE in $CANDIDATES; do
   esac
   # ---- 3. this Mac's build of it ------------------------------------------------------------
   # A build that is not published yet is not a verdict, and nothing can be updated to it on this Mac
-  # either, so nothing is recorded and nobody is told: the next hourly run looks again. It does not
-  # hold up the other candidate.
+  # either, so at first nothing is recorded and nobody is told: the next hourly run looks again. It
+  # does not hold up the other candidate. When it was first missed is kept in .unavailable, though:
+  # a build missing for CANARY_ERROR_RETRY_HOURS becomes the release's mod `error` (one warning, the
+  # error cadence), so a release whose Mac build never appears is not silently untested forever.
   if [ -z "$WORK" ]; then
     WORK="$(mktemp -d "$CACHE_DIR/work.XXXXXX")"
     WORK="$(cd "$WORK" && pwd -P)"   # resolved, so the containment check is exact
@@ -1197,9 +1289,26 @@ for CANDIDATE in $CANDIDATES; do
   fetch_platform_binary "$HOST_PLATFORM" "$CANDIDATE" "$WORK/mod/$HOST_PLATFORM"
   rc=$?
   set -e
-  if [ "$rc" -eq 0 ]; then VERSION="$CANDIDATE"; break; fi
-  log "$(platform_pkg "$HOST_PLATFORM") has not published $CANDIDATE yet — nothing recorded, the next run looks again"
+  if [ "$rc" -eq 0 ]; then
+    if [ "$(state_read | jq -r --arg v "$CANDIDATE" '.unavailable[$v] != null')" = true ]; then
+      state_update '.unavailable |= del(.[$v])' --arg v "$CANDIDATE"
+    fi
+    VERSION="$CANDIDATE"; break
+  fi
   rm -rf "${WORK:?}/mod"
+  UNAVAILABLE_SINCE="$(state_read | jq -r --arg v "$CANDIDATE" '.unavailable[$v].firstSeen // empty')"
+  if [ -z "$UNAVAILABLE_SINCE" ]; then
+    UNAVAILABLE_SINCE="$(now_epoch)"
+    state_update '.unavailable[$v] = {firstSeen: $e, platform: $p}' \
+      --arg v "$CANDIDATE" --argjson e "$UNAVAILABLE_SINCE" --arg p "$HOST_PLATFORM"
+  fi
+  UNAVAILABLE_S=$(( $(now_epoch) - UNAVAILABLE_SINCE ))
+  if [ "$UNAVAILABLE_S" -ge $(( CANARY_ERROR_RETRY_HOURS * 3600 )) ]; then
+    log "$(platform_pkg "$HOST_PLATFORM") $CANDIDATE has not been downloadable for $(( UNAVAILABLE_S / 3600 ))h ($PLATFORM_UNAVAILABLE_WHY) — recording an error"
+    record_unavailable "$CANDIDATE" "$(( UNAVAILABLE_S / 3600 ))" "$PLATFORM_UNAVAILABLE_WHY"
+  else
+    log "$(platform_pkg "$HOST_PLATFORM") has not published $CANDIDATE yet ($PLATFORM_UNAVAILABLE_WHY) — nothing recorded, the next run looks again"
+  fi
 done
 [ -n "$VERSION" ] || exit 0
 HOST_BINARY="$PLATFORM_BINARY"
@@ -1213,7 +1322,6 @@ log "node $("$NODE_BIN_DIR/node" -v) from $NODE_BIN_DIR"
 # No build here: the gate exports the commit and installs, builds and packs it itself, so a commit
 # that does not build is the gate's exit 2 — this release's `error`, retried on its cadence.
 
-PREV_MOD_STATUS="$(state_read | jq -r --arg v "$VERSION" '.versions[$v].mod.status // "none"')"
 FINGERPRINT_BEFORE="$(real_state_fingerprint)"
 run_mod_leg "$VERSION" "$HOST_BINARY"
 FINGERPRINT_AFTER="$(real_state_fingerprint)"
@@ -1224,23 +1332,17 @@ fi
 
 # ---- 5. record and tell ------------------------------------------------------------------------
 INSTALLED_VERSION="$(installed_claude_version)"
-INVESTIGATION_STATUS="" THREAD_ID="" LAUNCH_HELD_BY="" NOTICE=""
+INVESTIGATION_STATUS="" THREAD_ID="" LAUNCH_HELD_BY="" SESSION_NAME=""
 
 case "$MOD_STATUS" in
   pass)
     log "PASS: clodex's Claude Code mod works with Claude Code $VERSION on $HOST_PLATFORM (clodex main $MAIN_SHA)"
-    KEEP_WORK="$opt_keep"
-    compose_verdict_text ;;
+    KEEP_WORK="$opt_keep" ;;
   error)
+    # Warned about once per release (settle_verdict): a retry that errors again has nothing new to
+    # say, and a gate that stays broken still surfaces with every new release.
     log "ERROR: the mod leg could not run for Claude Code $VERSION — nothing learned, retried in ${CANARY_ERROR_RETRY_HOURS}h"
-    KEEP_WORK="$opt_keep"
-    # Said once per release: a retry that errors again has nothing new to say, and a gate that stays
-    # broken still surfaces with every new release.
-    if [ "$PREV_MOD_STATUS" = error ]; then
-      log "its mod leg errored on the previous attempt too, which was already reported — no new message"
-    else
-      compose_verdict_text
-    fi ;;
+    KEEP_WORK="$opt_keep" ;;
   fail)
     log "FAIL: clodex's Claude Code mod fails with Claude Code $VERSION: $(mod_failed_checks)"
     KEEP_WORK=1   # the investigation needs the pristine binary
@@ -1250,11 +1352,9 @@ case "$MOD_STATUS" in
     # than filing it as "handled" with nobody working on it.
     launch_investigation "$VERSION" "$(mod_failed_checks)" "$RUN_LOG" || true
     INVESTIGATION_STATUS="$LAUNCH_OUTCOME"
-    NEXT_STEP="$(next_step_text)"
-    compose_verdict_text ;;
+    NEXT_STEP="$(next_step_text)" ;;
 esac
 # The verdict and its message in one write, then the message: a lost send is retried next run.
-record_verdict
-[ -z "$NOTICE" ] || deliver_notice "$VERSION"
+settle_verdict
 
 log "done"

@@ -186,16 +186,30 @@ fetch_case "a listed build whose tarball answers 404 is not published yet" rc=3 
 fetch_case "a listed build whose download fails otherwise stops the run" rc=died yes 500 22
 fetch_case "a download that never got an answer stops the run" rc=died yes 000 6
 
-inst_case() { # inst_case <label> <link-target|NONE> <want>
+inst_case() { # inst_case <label> <link-target, relative to ~/.local/bin|NONE> <want> [make: exe|plain|dir|none]
   local h="$TMP/inst-$RANDOM" got
-  mkdir -p "$h/.local/bin"
+  mkdir -p "$h/.local/bin" "$h/.local/share/claude/versions"
+  # The fixtures the links point at, under ~/.local/share/claude/versions as the installer lays out.
+  case "${4:-exe}" in
+    exe)   : > "$h/.local/share/claude/versions/2.1.341"; chmod +x "$h/.local/share/claude/versions/2.1.341"
+           : > "$h/.local/share/claude/claude-current"; chmod +x "$h/.local/share/claude/claude-current" ;;
+    plain) : > "$h/.local/share/claude/versions/2.1.341" ;;
+    dir)   mkdir -p "$h/.local/share/claude/versions/2.1.341" ;;
+    none)  : ;;
+  esac
   [ "$2" = NONE ] || ln -s "$2" "$h/.local/bin/claude"
   got="$(HOME="$h" installed_claude_version)"
   check "$1" "$3" "$got"
 }
-inst_case "an installed version is the x.y.z the link points at" /x/versions/2.1.341 2.1.341
-inst_case "a link to a folder path with a trailing slash still names its version" /x/versions/2.1.341/ 2.1.341
-inst_case "a link named anything else is an unknown version" /x/claude-current unknown
+inst_case "a live relative link to an executable x.y.z names that version" ../share/claude/versions/2.1.341 2.1.341
+inst_case "a dangling absolute link is an unknown version" "$TMP/no-such/2.1.341" unknown none
+INST_ABS="$TMP/inst-abs"; mkdir -p "$INST_ABS/.local/bin" "$INST_ABS/v"; : > "$INST_ABS/v/2.1.341"; chmod +x "$INST_ABS/v/2.1.341"
+ln -s "$INST_ABS/v/2.1.341" "$INST_ABS/.local/bin/claude"
+check "an absolute link to an executable x.y.z names that version" 2.1.341 "$(HOME="$INST_ABS" installed_claude_version)"
+inst_case "a dangling x.y.z link is an unknown version" ../share/claude/versions/2.1.341 unknown none
+inst_case "a link to an x.y.z directory is an unknown version" ../share/claude/versions/2.1.341 unknown dir
+inst_case "a link to a non-executable x.y.z file is an unknown version" ../share/claude/versions/2.1.341 unknown plain
+inst_case "a live link named anything else is an unknown version" ../share/claude/claude-current unknown
 inst_case "no link is an unknown version" NONE unknown
 
 # ------------------------------------------------------------ investigation thread liveness
@@ -585,16 +599,21 @@ export CANARY_STATE_DIR="$ROOT/state" CANARY_CACHE_DIR="$ROOT/cache"
 export CLODEX_WORKING_COPY="$ROOT/wc" T3_BIN="$ROOT/t3" PROBE_ROOT="$ROOT"
 export HOME="$ROOT/home"
 mkdir -p "$HOME/.local/bin" "$ROOT/bin"
-[ -z "${MF_INSTALLED:-}" ] || ln -sfn "$ROOT/versions/$MF_INSTALLED" "$HOME/.local/bin/claude"
+if [ -n "${MF_INSTALLED:-}" ]; then
+  mkdir -p "$ROOT/versions"; : > "$ROOT/versions/$MF_INSTALLED"; chmod +x "$ROOT/versions/$MF_INSTALLED"
+  ln -sfn "$ROOT/versions/$MF_INSTALLED" "$HOME/.local/bin/claude"
+fi
 printf '#!/bin/sh\necho DOCKER "$@" >> "%s/calls.log"\nexit 1\n' "$ROOT" > "$ROOT/bin/docker"
 chmod +x "$ROOT/bin/docker"
 export PATH="$ROOT/bin:$PATH"
 CANARY_SOURCE_ONLY=1 . "$TARGET"
 unset CANARY_SOURCE_ONLY
 REAL_CLODEX_HOME="$ROOT/no-clodex"
-preflight() { :; }
+preflight_state() { :; }
+# MF_PREFLIGHT_FAIL / MF_HOUSEKEEPING_FAIL: the release-testing checks, or housekeeping, stop the run.
+preflight() { [ "${MF_PREFLIGHT_FAIL:-0}" != 1 ] || die "fixture: preflight refused"; }
 acquire_lock() { :; }
-housekeeping() { :; }
+housekeeping() { [ "${MF_HOUSEKEEPING_FAIL:-0}" != 1 ] || die "fixture: housekeeping failed"; }
 slack() { [ "${MF_SLACK_FAIL:-0}" != 1 ] || return 1; printf 'SLACK %s\n' "$*" >> "$ROOT/slack.log"; }
 # Claude Code's dist-tags: MF_VERSION on latest, MF_NEXT (if set) on next. Nothing else is published.
 registry_doc() {
@@ -608,7 +627,7 @@ registry_doc() {
 # This Mac's download. A version in MF_UNPUBLISHED has no build yet.
 fetch_platform_binary() {
   printf 'FETCH %s %s\n' "$1" "$2" >> "$ROOT/calls.log"
-  case " ${MF_UNPUBLISHED:-} " in *" $2 "*) return 3 ;; esac
+  case " ${MF_UNPUBLISHED:-} " in *" $2 "*) PLATFORM_UNAVAILABLE_WHY="the registry does not list it"; return 3 ;; esac
   mkdir -p "$3"; : > "$3/claude"; PLATFORM_BINARY="$3/claude"
 }
 # MF_MOD_RC is the gate's exit; MF_MOD_SUMMARY replaces the summary an exit 1 writes.
@@ -731,7 +750,7 @@ FAIL_MSG="$(sed 's/^SLACK //' "$MF_ROOT/slack.log")"
   [ -f "$(mf_state '.versions["2.1.346"].sandbox')/mod/$HOST_P/claude" ] && r=0 || r=1
 mf_check "(c) a mod failure pages, starts an investigation and keeps the binary it failed on" "$r"
 case "$FAIL_MSG" in
-  ":rotating_light: clodex canary: *do not update Claude Code to 2.1.346 yet* — clodex's mod, as built from clodex main \`01234567\`, fails with it on this Mac ($HOST_P). You are on 2.1.341."*"Failed checks: mod-1-ab12: routed tag"*"A T3 Code thread is now investigating"*"Found testing clodex main \`01234567\` (fixture), not your installed clodex release."*"gate records: \`$MF_ROOT/state/mod/2.1.346-"*) r=0 ;;
+  ":rotating_light: clodex canary: *do not update Claude Code to 2.1.346 yet* — clodex's mod, as built from clodex main \`01234567\`, fails with it on this Mac ($HOST_P). You are on 2.1.341."*"Failed checks: mod-1-ab12: routed tag"*"A T3 Code thread was started to investigate"*"If 2.1.346 is still the newest release when that thread's fix PR merges, the canary re-tests it."*"Found testing clodex main \`01234567\` (fixture), not your installed clodex release."*"gate records: \`$MF_ROOT/state/mod/2.1.346-"*) r=0 ;;
   *) r=1 ;;
 esac
 mf_check "(c) the alert leads with what to do, then the failed checks and the investigation" "$r"
@@ -784,12 +803,14 @@ mf_check "(d) a retry that passes settles the release and says so" "$r"
 MF_VERSION=2.1.346 MF_UNPUBLISHED=2.1.346 mf_run unpublished "$EMPTY_STATE" '[]'
 [ "$MF_RC" -eq 0 ] && [ "$(mf_state '.versions["2.1.346"] // "none"')" = none ] && [ ! -s "$MF_ROOT/slack.log" ] &&
   [ "$(mf_calls '^FETCH ')" -eq 1 ] && [ "$(mf_calls '^SYNC')" -eq 0 ] && [ "$(mf_calls '^GATE ')" -eq 0 ] &&
-  [ "$(mf_state '.' | jq -c .)" = "$(printf '%s' "$EMPTY_STATE" | jq -c .)" ] &&
+  [ "$(mf_state 'del(.unavailable)' | jq -c .)" = "$(printf '%s' "$EMPTY_STATE" | jq -c .)" ] &&
+  [ "$(mf_state '.unavailable["2.1.346"].firstSeen | type')" = number ] &&
   [ -z "$(ls -d "$MF_ROOT/cache"/work.* 2>/dev/null)" ] && r=0 || r=1
-mf_check "(e) an unpublished host build records nothing, posts nothing and builds nothing" "$r"
+mf_check "(e) an unpublished host build records no verdict, posts nothing and builds nothing" "$r"
 MF_VERSION=2.1.346 mf_run unpublished KEEP KEEP
-[ "$MF_RC" -eq 0 ] && [ "$(mf_state '.versions["2.1.346"].mod.status')" = pass ] && [ "$(mf_slacks)" -eq 1 ] && r=0 || r=1
-mf_check "(e) the next run, once it is published, tests it" "$r"
+[ "$MF_RC" -eq 0 ] && [ "$(mf_state '.versions["2.1.346"].mod.status')" = pass ] && [ "$(mf_slacks)" -eq 1 ] &&
+  [ "$(mf_state '.unavailable["2.1.346"] // "cleared"')" = cleared ] && r=0 || r=1
+mf_check "(e) the next run, once it is published, tests it and forgets it was missing" "$r"
 MF_NEXT=2.1.347 MF_VERSION=2.1.346 MF_UNPUBLISHED=2.1.347 mf_run unpublished-next "$EMPTY_STATE" '[]'
 [ "$MF_RC" -eq 0 ] && [ "$(mf_state '.versions["2.1.347"] // "none"')" = none ] &&
   [ "$(mf_state '.versions["2.1.346"].mod.status')" = pass ] && grep -q '^GATE 2.1.346 ' "$MF_ROOT/calls.log" && r=0 || r=1
@@ -887,7 +908,9 @@ MF_VERSION=2.1.346 MF_MOD_RC=1 mf_run stuck "$STUCK_STATE" '[{"threadId":"old","
 mf_check "a 24h investigation stays recorded, asks to be stopped, and blocks a second one" "$r"
 [ "$(mf_state '.versions["2.1.346"].investigation')" = suppressed ] &&
   [ "$(mf_state '.versions["2.1.346"].investigationHeldBy')" = 2.1.345 ] &&
-  grep -q 'No second investigation was started' "$MF_ROOT/slack.log" &&
+  grep -q 'No investigation was started for this one' "$MF_ROOT/slack.log" &&
+  grep -q 'If 2.1.346 is still a release the canary polls when that one is over, the canary re-tests it then' "$MF_ROOT/slack.log" &&
+  ! grep -q 'gets an investigation of its own' "$MF_ROOT/slack.log" &&
   grep -q 'old investigation' "$MF_ROOT/slack.log" && ! grep -q 'Nobody is working' "$MF_ROOT/slack.log" &&
   [ "$(grep -c '^SLACK :rotating_light:' "$MF_ROOT/slack.log")" -eq 1 ] &&
   [ "$(mf_slacks)" -eq 2 ] && r=0 || r=1   # the alert, and the stuck-investigation warning
@@ -1077,6 +1100,130 @@ MF_VERSION=2.1.346 MF_MOD_RC=1 MF_INSTALLED=claude-current mf_run fail-unknown "
 grep -q 'Which Claude Code you are on is unknown' "$MF_ROOT/slack.log" && ! grep -q 'claude-current' "$MF_ROOT/slack.log" &&
   r=0 || r=1
 mf_check "an install link that names no version is reported as unknown" "$r"
+
+# ------------------------------------------------------- the outbox: the newest verdict wins
+# Slack down throughout: a failure starts an investigation, the thread finishes, a fix merges and the
+# re-test passes. Once Slack is back, only the pass goes out — with one clause naming the thread the
+# superseded failure started, so the owner still learns it exists.
+FIX_PRS="[$(pr 7 fix/patch-cc-2.1.346 2026-10-30T12:00:00Z "$UNFETCHED_SHA")]"
+MF_VERSION=2.1.346 MF_MOD_RC=1 MF_SLACK_FAIL=1 mf_run newest-wins "$EMPTY_STATE" '[]'
+NW_THREAD="$(mf_state '.inflight.threadTitle')"
+mf_threads_done
+MF_VERSION=2.1.346 MF_MOD_RC=0 MF_SLACK_FAIL=1 MF_PRS="$FIX_PRS" mf_run newest-wins KEEP KEEP
+[ "$(mf_calls '^GATE ')" -eq 1 ] && [ "$(mf_state '.versions["2.1.346"].status')" = pass ] &&
+  [ "$(mf_state '.notices["2.1.346"].delivered')" = false ] && r=0 || r=1
+mf_check "a re-test that passes replaces the undelivered failure alert" "$r"
+MF_VERSION=2.1.346 mf_run newest-wins KEEP KEEP
+[ "$MF_RC" -eq 0 ] && [ "$(mf_calls '^GATE ')" -eq 0 ] && [ "$(mf_slacks)" -eq 1 ] &&
+  grep -q '^SLACK :white_check_mark: clodex canary: Claude Code \*2.1.346\* works' "$MF_ROOT/slack.log" &&
+  ! grep -q ':rotating_light:' "$MF_ROOT/slack.log" &&
+  grep -qF "An earlier failure on this release started an investigation (thread \`$NW_THREAD\`)." "$MF_ROOT/slack.log" &&
+  r=0 || r=1
+mf_check "an undelivered failure then a pass delivers only the pass, naming the thread it started" "$r"
+# A failure alert that WAS delivered already told the owner about its thread: the pass that later
+# replaces it says nothing about it.
+MF_VERSION=2.1.346 MF_MOD_RC=1 mf_run delivered-wins "$EMPTY_STATE" '[]'
+mf_threads_done
+MF_VERSION=2.1.346 MF_MOD_RC=0 MF_PRS="$FIX_PRS" mf_run delivered-wins KEEP KEEP
+[ "$MF_RC" -eq 0 ] && [ "$(mf_slacks)" -eq 1 ] && grep -q '^SLACK :white_check_mark:' "$MF_ROOT/slack.log" &&
+  ! grep -q 'An earlier failure' "$MF_ROOT/slack.log" && r=0 || r=1
+mf_check "a pass replacing a delivered failure alert carries no investigation clause" "$r"
+# An undelivered first-error warning replaced by a pass carries no such clause.
+MF_VERSION=2.1.346 MF_MOD_RC=2 MF_SLACK_FAIL=1 mf_run newest-wins-error "$EMPTY_STATE" '[]'
+mf_age_mod 2.1.346 7
+MF_VERSION=2.1.346 MF_MOD_RC=0 MF_SLACK_FAIL=1 mf_run newest-wins-error KEEP KEEP
+MF_VERSION=2.1.346 mf_run newest-wins-error KEEP KEEP
+[ "$MF_RC" -eq 0 ] && [ "$(mf_slacks)" -eq 1 ] && grep -q '^SLACK :white_check_mark:' "$MF_ROOT/slack.log" &&
+  ! grep -q ':warning:\|An earlier failure' "$MF_ROOT/slack.log" && r=0 || r=1
+mf_check "an undelivered warning then a pass delivers only the pass, with no investigation clause" "$r"
+
+# Slack down through a failure, an error on the re-test after its fix merged, and a pass on the
+# retry: the thread the failure started is still named in the one message that finally goes out.
+MF_VERSION=2.1.346 MF_MOD_RC=1 MF_SLACK_FAIL=1 mf_run carried "$EMPTY_STATE" '[]'
+CW_THREAD="$(mf_state '.inflight.threadTitle')"
+mf_threads_done
+MF_VERSION=2.1.346 MF_MOD_RC=2 MF_SLACK_FAIL=1 MF_PRS="$FIX_PRS" mf_run carried KEEP KEEP
+mf_age_mod 2.1.346 7
+MF_VERSION=2.1.346 MF_MOD_RC=0 MF_SLACK_FAIL=1 mf_run carried KEEP KEEP
+[ "$(mf_state '.versions["2.1.346"].mod.status')" = pass ] && r=0 || r=1
+MF_VERSION=2.1.346 mf_run carried KEEP KEEP
+[ "$r" -eq 0 ] && [ "$MF_RC" -eq 0 ] && [ "$(mf_slacks)" -eq 1 ] &&
+  grep -q '^SLACK :white_check_mark:' "$MF_ROOT/slack.log" &&
+  grep -qF "An earlier failure on this release started an investigation (thread \`$CW_THREAD\`)." "$MF_ROOT/slack.log" &&
+  r=0 || r=1
+mf_check "a thread owed through two undelivered replacements is still named in the message that goes out" "$r"
+
+# ------------------------------------------------------- one first-error warning per release
+# Warned, then a failure (paged), then — after a fix merged — the re-test errors: that stays quiet.
+MF_VERSION=2.1.346 MF_MOD_RC=2 mf_run warned-once "$EMPTY_STATE" '[]'
+[ "$(mf_slacks)" -eq 1 ] && grep -q '^SLACK :warning:' "$MF_ROOT/slack.log" && r=0 || r=1
+mf_age_mod 2.1.346 7
+MF_VERSION=2.1.346 MF_MOD_RC=1 mf_run warned-once KEEP KEEP
+[ "$r" -eq 0 ] && [ "$(mf_slacks)" -eq 1 ] && grep -q '^SLACK :rotating_light:' "$MF_ROOT/slack.log" && r=0 || r=1
+mf_threads_done
+MF_VERSION=2.1.346 MF_MOD_RC=2 MF_PRS="$FIX_PRS" mf_run warned-once KEEP KEEP
+[ "$r" -eq 0 ] && [ "$MF_RC" -eq 0 ] && [ "$(mf_calls '^GATE ')" -eq 1 ] &&
+  [ "$(mf_state '.versions["2.1.346"].mod.status')" = error ] && [ ! -s "$MF_ROOT/slack.log" ] && r=0 || r=1
+mf_check "a release warned about once stays quiet when it errors again after another verdict" "$r"
+
+# ------------------------------------------- a Mac build that never becomes downloadable
+E1=1796100000
+NEVER_STATE="$(jq -n -c '{versions: {"2.1.346": {status: "pass", atEpoch: 1, mod: {status: "pass", atEpoch: 1}}},
+  inflight: null, deferred: {}}')"
+MF_NOW=$E1 MF_NEXT=2.1.347 MF_VERSION=2.1.346 MF_UNPUBLISHED=2.1.347 mf_run never "$NEVER_STATE" '[]'
+[ "$MF_RC" -eq 0 ] && [ ! -s "$MF_ROOT/slack.log" ] && [ "$(mf_state '.versions["2.1.347"] // "none"')" = none ] &&
+  [ "$(mf_state '.unavailable["2.1.347"].firstSeen')" = "$E1" ] && r=0 || r=1
+mf_check "a missing Mac build is noted when first seen, and nothing else" "$r"
+MF_NOW=$((E1 + 6 * 3600 - 1)) MF_NEXT=2.1.347 MF_VERSION=2.1.346 MF_UNPUBLISHED=2.1.347 mf_run never KEEP KEEP
+[ "$MF_RC" -eq 0 ] && [ ! -s "$MF_ROOT/slack.log" ] && [ "$(mf_state '.versions["2.1.347"] // "none"')" = none ] &&
+  [ "$(mf_state '.unavailable["2.1.347"].firstSeen')" = "$E1" ] && r=0 || r=1
+mf_check "... and stays quiet until it has been missing for the error cadence" "$r"
+MF_NOW=$((E1 + 6 * 3600)) MF_NEXT=2.1.347 MF_VERSION=2.1.346 MF_UNPUBLISHED=2.1.347 mf_run never KEEP KEEP
+[ "$MF_RC" -eq 0 ] && [ "$(mf_state '.versions["2.1.347"].mod.status')" = error ] &&
+  [ "$(mf_state '.versions["2.1.347"].mod.exit')" = unavailable ] && [ "$(mf_calls '^GATE ')" -eq 0 ] &&
+  [ "$(mf_slacks)" -eq 1 ] &&
+  grep -q "^SLACK :warning: clodex canary: could not test clodex's mod with Claude Code \*2.1.347\* on this Mac ($HOST_P): its build for this Mac has not been downloadable for 6h (the registry does not list it)" "$MF_ROOT/slack.log" &&
+  r=0 || r=1
+mf_check "then it becomes the release's error, with one warning that the Mac build never downloaded" "$r"
+MF_NOW=$((E1 + 12 * 3600)) MF_NEXT=2.1.347 MF_VERSION=2.1.346 MF_UNPUBLISHED=2.1.347 mf_run never KEEP KEEP
+[ "$MF_RC" -eq 0 ] && [ ! -s "$MF_ROOT/slack.log" ] && grep -qx 'FETCH '"$HOST_P"' 2.1.347' "$MF_ROOT/calls.log" &&
+  [ "$(mf_state '.versions["2.1.347"].mod.status')" = error ] && r=0 || r=1
+mf_check "its retry after the cadence finds it still missing and stays quiet" "$r"
+MF_NOW=$((E1 + 18 * 3600)) MF_NEXT=2.1.347 MF_VERSION=2.1.346 mf_run never KEEP KEEP
+[ "$MF_RC" -eq 0 ] && [ "$(mf_state '.versions["2.1.347"].mod.status')" = pass ] && [ "$(mf_slacks)" -eq 1 ] &&
+  [ "$(mf_state '.unavailable["2.1.347"] // "cleared"')" = cleared ] && r=0 || r=1
+mf_check "once it downloads, it is tested and no longer counted as missing" "$r"
+
+# ------------------------------------------- owed messages go out before anything can stop the run
+for knob in MF_PREFLIGHT_FAIL MF_HOUSEKEEPING_FAIL; do
+  MF_VERSION=2.1.346 MF_ARGS=--no-slack mf_run "owed-$knob" "$EMPTY_STATE" '[]'
+  OWED="$(mf_state '.notices["2.1.346"].text')"
+  if [ "$knob" = MF_PREFLIGHT_FAIL ]; then MF_PREFLIGHT_FAIL=1 MF_VERSION=2.1.346 mf_run "owed-$knob" KEEP KEEP
+  else MF_HOUSEKEEPING_FAIL=1 MF_VERSION=2.1.346 mf_run "owed-$knob" KEEP KEEP; fi
+  [ "$MF_RC" -ne 0 ] && grep -qF "SLACK $OWED" "$MF_ROOT/slack.log" &&
+    [ "$(mf_state '.notices["2.1.346"].delivered')" = true ] && r=0 || r=1
+  mf_check "an owed message goes out even when ${knob#MF_} stops the run" "$r"
+done
+
+# ------------------------------------------------------------ the lock-held warnings
+# A live canary run (this self-test's own pid: its command line names the canary) holding a lock
+# 460 minutes old, first warned about 7 hours ago. The escalation gives the lock's own age, labels
+# the time since the first warning, and makes killing it conditional.
+LOCKT="$TMP/locktest"; mkdir -p "$LOCKT/lock"
+LOCK_MSG="$( ( STATE_DIR="$LOCKT" LOCK_DIR="$LOCKT/lock" LOG_DIR="$LOCKT/logs"
+               echo $$ > "$LOCK_DIR/pid"
+               touch -t "$(date -r $(( $(date +%s) - 460 * 60 )) +%Y%m%d%H%M.%S)" "$LOCK_DIR"
+               printf '%s %s\n' $(( $(date +%s) - 7 * 3600 )) $(( $(date +%s) - 7 * 3600 )) > "$STATE_DIR/.warned-stuck-lock"
+               slack() { printf '%s' "$1"; }
+               log() { :; }
+               acquire_lock ) 2>/dev/null || true )"
+case "$LOCK_MSG" in
+  *"a run has now held its lock for 46"[0-9]" minutes"*"The first warning about it went out 7h ago"*"If \`ps -p $$\` shows it stuck and its run log"*) r=0 ;;
+  *) r=1 ;;
+esac
+held "the lock escalation gives the lock's age, the time since the first warning, and a conditional kill" "$r"
+case "$LOCK_MSG" in *"almost certainly"*|*"held its lock for 7h"*) r=1 ;; *) r=0 ;; esac
+held "the lock escalation does not pass the warning's age off as the lock's, or presume a hang" "$r"
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

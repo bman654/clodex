@@ -58,11 +58,16 @@ an `aot-unpatchable` release with no mod verdict is tested once for its mod. `--
 
 The run tests the first candidate that is owed a verdict **and** has a build for this Mac. When this
 Mac's build of a release is not published yet — the registry does not list it, or lists it but its
-tarball still answers 404 — nothing is recorded and nothing is posted: the release is not a verdict,
-and nobody can update this Mac to it either. Any other download failure (the registry unreachable, an
-integrity mismatch, a tarball without the binary) fails the run as before. The run moves on to the other
-candidate, and the next hourly run looks again. There is no grace period and no timeout: a release
-whose build for this Mac never appears stops being a candidate when the dist-tags move on.
+tarball still answers 404 — no verdict is recorded and nothing is posted: the release is not a
+verdict yet, and nobody can update this Mac to it either. The run moves on to the other candidate at
+once, and the next hourly run looks again. Any other download failure (the registry unreachable, an
+integrity mismatch, a tarball without the binary) fails the run as before.
+
+That is not allowed to stay silent forever. The first time a release's build for this Mac is missing
+is recorded in `.unavailable[<version>].firstSeen`. Once it has been missing for
+`CANARY_ERROR_RETRY_HOURS` (6), the release is recorded as a mod `error` whose warning says the Mac
+build has never been downloadable, and it is retried on the error cadence like any other error. The
+entry is cleared when the build downloads.
 
 ## The mod leg
 
@@ -87,11 +92,13 @@ Only a failing `mod-*` leg is evidence about the mod. A gate that never got that
 about it, so it is never a page. A `fail` always pages: nothing asks npm whether clodex has shipped
 the mod any more.
 
-`CANARY_LOCK_STALE_MIN` is how long a run normally takes at most: 60 minutes for the sync and the
-download with its retries, plus the gate's ceiling, `CANARY_MOD_TIMEOUT` (1800 s), so 91 by default.
-A lock whose owner has died is taken over only once it is that old. A lock held by a live canary run
-is never taken over; past that age the canary only says how long the run has held it, which is not
-proof that it hung.
+`CANARY_LOCK_STALE_MIN` is the default warning and stale-owner threshold: 60 minutes for the sync
+and a download with its retries, plus the gate's ceiling, `CANARY_MOD_TIMEOUT` (1800 s), so 91 by
+default. It is not a hard maximum: the sync is unbounded and a run may download for both tags. A lock
+whose owner has died is taken over only once it is that old. A lock held by a live canary run is
+never taken over; past that age the canary only says how long the lock has been held, and later how
+long ago it first warned, which is not proof that the run hung. Its advice to kill the run is
+conditional on `ps` showing it stuck and its run log not moving.
 
 ## What it posts
 
@@ -108,18 +115,36 @@ mentions patching or platform builds.
   `~/.local/bin/claude`'s link target, and only when that is an x.y.z version; otherwise the alert
   says it is unknown.
 - **error:** one `:warning:` line saying the mod could not be tested, what the gate reported, when it
-  retries, and the gate log. It is sent for the **first** error a release gets only. A retry that
-  errors again has nothing new to say, and a gate that stays broken still surfaces once with every
-  new release, roughly daily. A retry that passes posts the pass line.
+  retries, and the gate log. It is sent for the **first** error a release gets only, remembered in
+  `.warnedErrors[<version>]` apart from the verdict, so the release stays quiet when it errors again
+  later, even after a different verdict in between (a re-test after a fix merged, say). A gate that
+  stays broken still surfaces once with every new release, roughly daily. A retry that passes posts
+  the pass line.
+
+A failure alert says what happened to the investigation: a thread was started, the slot was held by
+another investigation (or an unconfirmed launch), or the launch failed. Any later re-test is stated
+as a condition, never a promise: it happens only if the release is still the newest (after a fix
+merges) or still polled (when a held slot frees). A failure whose investigation was held back can
+therefore get a second alert, when its re-test starts a thread: that is a new fact.
 
 **No message is lost.** A verdict's message is composed first and saved with the verdict, in the
 same write, as `.notices[<version>]` in `state.json`: `text`, `delivered: false`. It is then sent,
-and marked delivered only once Slack has taken it. Every run starts by sending any message still
-owed, before it can exit early or hold off behind an investigation, and without running the gate
-again. `--no-slack` is not delivery: the message stays owed to the next run that may post. A run
-that dies after Slack took a message but before marking it sends it again: at least once. A release
-recorded before the outbox existed has no entry and counts as delivered, so upgrading replays
-nothing; the retired AOT outbox, `.aotNotices`, is not read.
+and marked delivered only once Slack has taken it. Every run sends any message still owed right after
+it takes the lock and validates the state, before the release-testing checks, housekeeping, the
+in-flight deferral or any "nothing to do" exit, and without running the gate again. Only an
+unreadable state, a lock another run holds, and `--status`/`--help` come before it. `--no-slack` is
+not delivery: the message stays owed to the next run that may post.
+
+Delivery is at least once. A run that dies after Slack took a message but before marking it sends it
+again, and so does a send whose acknowledgement was lost (Slack posted it, `slack.py` reported a
+failure). Neither `slack.py` nor its transport takes an idempotency key, so such a repeat is accepted.
+
+There is one slot per release, and **the newest verdict wins it**: a message still owed for an older
+verdict on the same release is replaced, not queued, because only the release's current state is
+worth telling. If the replaced message was a failure alert whose investigation was started, the new
+message adds one clause naming that thread, so its existence is not lost. A release recorded before
+the outbox existed has no entry and counts as delivered, so upgrading replays nothing; the retired
+AOT outbox, `.aotNotices`, is not read.
 
 Messages about the canary itself (it broke, a run has held its lock unusually long, the network is
 down, a newer release is held off behind a running investigation) go out directly, on their own
