@@ -114,6 +114,12 @@ release_action() { # release_action <version> <prev>
     none|retriage) echo test; return 0 ;;
   esac
   if [ "${opt_force:-0}" -eq 1 ]; then echo test; return 0; fi
+  # A failure that did not page because the mod had not shipped is owed as soon as it has, whatever
+  # the patch verdict's own retry cadence says: a partial one would otherwise hold it back for hours,
+  # long enough for a newer release to take its place and the failure never to page.
+  if [ "$2" = partial ] && mod_leg_due "$1" && [ "$MOD_DUE" = after-ship ]; then
+    echo "mod-after-ship $MOD_PUBLISHED"; return 0
+  fi
   if [ "$2" = partial ]; then
     # A partial run established nothing about the platforms it could not reach, so it is not a
     # verdict and must not close the version off — but neither may it re-download 700 MB every hour
@@ -159,9 +165,11 @@ run_packed_gate() { # run_packed_gate <records-dir> <claude-binary> <log>
 
 # classify_mod_result <exit> <records-dir>: sets MOD_STATUS and MOD_FAILED (a JSON array of
 # "<leg>: <check>" names). Only evidence about the mod may say the mod is broken: `fail` needs the
-# gate's exit 1 AND a summary with a failing `mod-*` leg. A summary that failed only elsewhere (the
-# structural leg's npm install during an npm outage, say) never reached the mod, so it is an `error`
-# like an exit 1 with no summary, a gate that died. MOD_FAILED names what failed either way.
+# gate's exit 1, a summary whose structural leg passed, AND a failing `mod-*` leg. The structural
+# leg involves no Claude Code at all, so its failure (the npm install during an npm outage, say) is
+# never the release's doing, and a mod leg after it fails only because it had nothing to launch.
+# That is an `error`, like an exit 1 with no summary, a gate that died. MOD_FAILED names what
+# failed either way.
 classify_mod_result() {
   local rc="$1" summary="$2/summary.json"
   MOD_FAILED="$(jq -c '[.legs[]? | select(.status != "pass") | .leg as $l
@@ -170,7 +178,8 @@ classify_mod_result() {
   if [ "$rc" = 0 ] && [ "$(jq -r '.status // ""' "$summary" 2>/dev/null)" = pass ]; then
     MOD_STATUS=pass
   elif [ "$rc" = 1 ] &&
-       jq -e 'any(.legs[]?; (.leg | type) == "string" and (.leg | startswith("mod-")) and .status == "fail")' \
+       jq -e 'any(.legs[]?; .leg == "structural" and .status == "pass")
+              and any(.legs[]?; (.leg | type) == "string" and (.leg | startswith("mod-")) and .status == "fail")' \
          "$summary" >/dev/null 2>&1; then
     MOD_STATUS=fail
   else

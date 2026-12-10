@@ -215,7 +215,21 @@ fi
 # it, or a slow one is reported as stuck: 90 minutes covers sync, build, downloads and the patch
 # matrix, as it did before the mod leg, plus the mod leg's own ceiling and timeout(1)'s 30 s kill
 # grace, which it runs at most once (run_mod_leg). With the default 1800 s ceiling that is 121.
-CANARY_LOCK_STALE_MIN="${CANARY_LOCK_STALE_MIN:-$(( 90 + (CANARY_MOD_TIMEOUT + 30 + 59) / 60 ))}"
+# CANARY_MOD_TIMEOUT goes to timeout(1), which also takes a unit; the arithmetic needs seconds. A
+# value neither understands stops every run at once with a reason, rather than at the lock.
+case "$CANARY_MOD_TIMEOUT" in
+  *[!0-9smh]*|''|[smh]*|*[smh]?*)
+    printf 'clodex-patch-canary: CANARY_MOD_TIMEOUT must be whole seconds, or a whole number followed by s, m or h: %s\n' \
+      "$CANARY_MOD_TIMEOUT" >&2
+    exit 1 ;;
+esac
+case "$CANARY_MOD_TIMEOUT" in
+  *h) CANARY_MOD_TIMEOUT_S=$(( ${CANARY_MOD_TIMEOUT%h} * 3600 )) ;;
+  *m) CANARY_MOD_TIMEOUT_S=$(( ${CANARY_MOD_TIMEOUT%m} * 60 )) ;;
+  *s) CANARY_MOD_TIMEOUT_S=${CANARY_MOD_TIMEOUT%s} ;;
+  *)  CANARY_MOD_TIMEOUT_S=$CANARY_MOD_TIMEOUT ;;
+esac
+CANARY_LOCK_STALE_MIN="${CANARY_LOCK_STALE_MIN:-$(( 90 + (10#$CANARY_MOD_TIMEOUT_S + 30 + 59) / 60 ))}"
 
 # ---------------------------------------------------------------------- helpers
 
@@ -1846,8 +1860,11 @@ fi
 FINGERPRINT_BEFORE="$(real_state_fingerprint)"
 prepare_sandbox
 if [ -n "$MOD_ONLY_WORK" ]; then
-  mv "$MOD_ONLY_WORK/mod" "$WORK/mod" 2>/dev/null || log "WARN: could not move the mod leg's binary into $WORK"
-  rm -rf "$MOD_ONLY_WORK"
+  if mv "$MOD_ONLY_WORK/mod" "$WORK/mod" 2>/dev/null; then
+    rm -rf "$MOD_ONLY_WORK"
+  else
+    log "WARN: could not move the mod leg's binary into $WORK; it stays in $MOD_ONLY_WORK/mod"
+  fi
 fi
 PLATFORMS_PENDING=0
 run_platform_matrix "$VERSION" "$FIRST_SEEN"

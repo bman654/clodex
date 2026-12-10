@@ -1559,17 +1559,22 @@ classify_case "packed gate exit 2 is an error, not a fail" 2 NONE error '[]'
 classify_case "exit 2 is an error even beside a failing summary" 2 "$FAIL_SUMMARY" error \
   '["mod-1-ab12: routed tag","mod-1-ab12: rollback"]'
 classify_case "a timeout is an error" 124 NONE error '[]'
-# An npm outage fails the structural leg's install and nothing after it: the gate exits 1 with a
-# failing summary, but no evidence about the mod. That is an error to retry, never a page.
-NPM_OUTAGE_SUMMARY='{"status":"fail","legs":[{"leg":"structural","status":"fail","failed":["install"]}]}'
-classify_case "exit 1 whose only failing leg is structural (npm outage) is an error, not a fail" 1 \
-  "$NPM_OUTAGE_SUMMARY" error '["structural: install"]'
+# An npm outage fails the structural leg's install; the gate's mod leg then fails too, because it
+# had no mod to launch (its `structural leg` check). This is the summary the gate writes for it:
+# no evidence about the mod, so an error to retry, never a page.
+NPM_OUTAGE_SUMMARY='{"status":"fail","legs":[{"leg":"structural","status":"fail","failed":["install"]},{"leg":"mod-1-ab12","status":"fail","failed":["structural leg"]}]}'
+classify_case "an npm outage (structural install failed, so the mod leg had nothing to launch) is an error" 1 \
+  "$NPM_OUTAGE_SUMMARY" error '["structural: install","mod-1-ab12: structural leg"]'
+classify_case "exit 1 whose only failing leg is structural is an error, not a fail" 1 \
+  '{"status":"fail","legs":[{"leg":"structural","status":"fail","failed":["install"]}]}' error '["structural: install"]'
 classify_case "exit 1 with a mod leg that passed and a failing skew leg is an error" 1 \
   '{"status":"fail","legs":[{"leg":"mod-1-ab12","status":"pass","failed":[]},{"leg":"skew","status":"fail","failed":["refused"]}]}' \
   error '["skew: refused"]'
-classify_case "exit 1 with a failing mod leg beside a failing structural leg is a fail" 1 \
-  '{"status":"fail","legs":[{"leg":"structural","status":"fail","failed":["clodex --help"]},{"leg":"mod-1-ab12","status":"fail","failed":["structural leg"]}]}' \
-  fail '["structural: clodex --help","mod-1-ab12: structural leg"]'
+classify_case "a failing mod leg beside a failing structural leg is an error: the structural leg runs no Claude Code" 1 \
+  '{"status":"fail","legs":[{"leg":"structural","status":"fail","failed":["clodex --help"]},{"leg":"mod-1-ab12","status":"fail","failed":["routed tag"]}]}' \
+  error '["structural: clodex --help","mod-1-ab12: routed tag"]'
+classify_case "a failing mod leg with no structural leg recorded is an error" 1 \
+  '{"status":"fail","legs":[{"leg":"mod-1-ab12","status":"fail","failed":["routed tag"]}]}' error '["mod-1-ab12: routed tag"]'
 classify_case "exit 0 with no summary is an error, not a pass" 0 NONE error '[]'
 classify_case "exit 0 beside a failing summary is an error" 0 "$FAIL_SUMMARY" error \
   '["mod-1-ab12: routed tag","mod-1-ab12: rollback"]'
@@ -1589,6 +1594,19 @@ stale_min() { # stale_min [NAME=VALUE...] — the threshold a fresh source of th
 matrix_check "the stuck-lock threshold covers the matrix and one gate at its ceiling" 121 "$(stale_min)"
 matrix_check "the stuck-lock threshold follows a longer gate ceiling" 151 "$(stale_min CANARY_MOD_TIMEOUT=3600)"
 matrix_check "an explicit CANARY_LOCK_STALE_MIN still wins" 45 "$(stale_min CANARY_LOCK_STALE_MIN=45)"
+matrix_check "a ceiling given with a unit, as timeout(1) takes it, is converted" "121 121 151" \
+  "$(stale_min CANARY_MOD_TIMEOUT=1800s) $(stale_min CANARY_MOD_TIMEOUT=30m) $(stale_min CANARY_MOD_TIMEOUT=1h)"
+bad_timeout() { # bad_timeout <value>: sourcing the canary with it stops, saying why
+  local out
+  out="$( ( unset CANARY_LOCK_STALE_MIN; export CANARY_MOD_TIMEOUT="$1"
+            CANARY_SOURCE_ONLY=1 . "$CANARY" >/dev/null; echo reached-the-lock ) 2>&1 || true )"
+  case "$out" in
+    *"CANARY_MOD_TIMEOUT must be whole seconds"*) case "$out" in *reached-the-lock*) echo "did not stop" ;; *) echo stopped ;; esac ;;
+    *) echo "did not stop" ;;
+  esac
+}
+matrix_check "a ceiling neither timeout(1) nor the arithmetic reads stops the run with a reason" \
+  "stopped stopped stopped" "$(bad_timeout 1.5) $(bad_timeout 30x) $(bad_timeout 1h2)"
 
 shipped_case() { # shipped_case <name> <published|FAIL> <want yes|no>
   local got=no published="$2"
@@ -1907,7 +1925,7 @@ fetch_platform_binary() { mkdir -p "$3"; : > "$3/claude"; PLATFORM_BINARY="$3/cl
 # call in the same run, which a run that keeps its first result never makes.
 run_packed_gate() {
   local rc="${MF_MOD_RC:-0}"
-  local fail_summary='{"status":"fail","legs":[{"leg":"mod-1-ab12","status":"fail","failed":["routed tag"]}]}'
+  local fail_summary='{"status":"fail","legs":[{"leg":"structural","status":"pass","failed":[]},{"leg":"mod-1-ab12","status":"fail","failed":["routed tag"]}]}'
   if grep -q '^GATE' "$ROOT/calls.log" && [ -n "${MF_MOD_RC_AGAIN:-}" ]; then rc="$MF_MOD_RC_AGAIN"; fi
   printf 'GATE %s %s\n' "$VERSION" "$MAIN_SHA" >> "$ROOT/calls.log"
   case "$rc" in
@@ -2471,6 +2489,19 @@ MF_VERSION=9.9.9 MF_VERDICT=pass MF_MOD_RC=1 MF_CLODEX=2.23.0 mf_run unpaged-fix
 [ "$MF_RC" -eq 0 ] && grep -q 'already triaged (pass)' "$MF_ROOT/out.log" && ! grep -q '^GATE' "$MF_ROOT/calls.log" &&
   [ ! -s "$MF_ROOT/slack.log" ] && r=0 || r=1
 mf_check "a passing re-run settles the release" "$r"
+
+# A partial patch verdict has its own, slower retry cadence; it must not hold back a failure that is
+# owed now that the mod has shipped.
+PARTIAL_UNPAGED_STATE="$(jq -n -c --argjson e "$NOW_EPOCH" --argjson h "$((NOW_EPOCH - 3600))" '{versions: {"9.9.9": {status: "partial",
+  at: "2026-12-01T10:00:00Z", atEpoch: $h, mod: {status: "fail", atEpoch: $e, paged: false, clodexPublished: "2.22.1",
+  failedChecks: ["mod-1-ab12: routed tag"]}}}, baseline: null, inflight: null, deferred: {}, pending: {}}')"
+MF_VERSION=9.9.9 MF_VERDICT=pass MF_MOD_RC=1 MF_CLODEX=2.23.0 mf_run unpaged-partial "$PARTIAL_UNPAGED_STATE" '[]'
+[ "$MF_RC" -eq 0 ] && grep -q '^GATE 9.9.9' "$MF_ROOT/calls.log" && grep -qx start "$MF_ROOT/t3calls.log" &&
+  [ "$(mf_state '.versions["9.9.9"].mod.paged')" = true ] && r=0 || r=1
+mf_check "an unpaged mod failure on a partial release is re-run as soon as the mod ships, not after its retry wait" "$r"
+MF_VERSION=9.9.9 MF_VERDICT=pass MF_MOD_RC=1 MF_CLODEX=2.22.1 mf_run unpaged-partial-waiting "$PARTIAL_UNPAGED_STATE" '[]'
+[ "$MF_RC" -eq 0 ] && ! grep -q '^GATE' "$MF_ROOT/calls.log" && grep -q 'incomplete coverage' "$MF_ROOT/out.log" && r=0 || r=1
+mf_check "... while before it ships the partial release keeps its retry wait" "$r"
 
 # ---------------------------------------- the full re-test keeps the failure it was started for
 
