@@ -120,3 +120,89 @@ describe('clodex install-vscode-launcher extension version check (#257)', () => 
     expect(snapshotTree(join(userHome, '.vscode'))).toEqual(before);
   });
 });
+
+describe('clodex install-vscode-launcher leaves out drift advice for an extension the mod covers', () => {
+  function writeConfig(config: object): void {
+    mkdirSync(env.CLODEX_HOME!, { recursive: true });
+    writeFileSync(join(env.CLODEX_HOME!, 'config.json'), JSON.stringify(config));
+  }
+
+  it('says nothing about a 2.1.340 extension against a patched 2.1.337, at 2.1.324 exactly too', () => {
+    writeSucceedingCsc();
+    writeManifest('2.1.337');
+    installFakeExtension(userHome, '.vscode', '2.1.340', { platform: 'win32-x64' });
+    expect(run('win32')).toMatchObject({ code: 0, stderr: '' });
+
+    vi.restoreAllMocks();
+    installFakeExtension(userHome, '.vscode', '2.1.324', { platform: 'win32-x64' });
+    expect(run('win32')).toMatchObject({ code: 0, stderr: '' });
+  });
+
+  it('still warns about a 2.1.323 extension', () => {
+    writeSucceedingCsc();
+    writeManifest('2.1.267');
+    installFakeExtension(userHome, '.vscode', '2.1.323', { platform: 'win32-x64' });
+
+    const { stderr } = run('win32');
+
+    expect(stderr).toContain('clodex: warning: VS Code\'s Claude Code extension is 2.1.323');
+    expect(stderr).toContain('  claude install 2.1.323\n  clodex patch');
+  });
+
+  const PATCH_ADVICE = /clodex patch\n|clodex patch$|claude install|npm install/m;
+
+  it('tells you to switch the mod back on in the clodex home it was given, never to patch 2.1.340', () => {
+    writeSucceedingCsc();
+    writeManifest('2.1.337');
+    writeConfig({ claudeMod: 'off' });
+    installFakeExtension(userHome, '.vscode', '2.1.340', { platform: 'win32-x64' });
+
+    const { stderr } = run('win32');
+
+    expect(stderr).toContain('clodex: warning: VS Code\'s Claude Code extension is 2.1.340');
+    expect(stderr).toContain(`  - remove \`"claudeMod": "off"\` from ${join(env.CLODEX_HOME!, 'config.json')}`);
+    expect(stderr).not.toMatch(PATCH_ADVICE);
+  });
+
+  it('names CLODEX_CLAUDE_MOD from its environment, not the process\'s', () => {
+    writeSucceedingCsc();
+    writeManifest('2.1.337');
+    env.CLODEX_CLAUDE_MOD = 'off';
+    installFakeExtension(userHome, '.vscode', '2.1.340', { platform: 'win32-x64' });
+
+    const { stderr } = run('win32');
+
+    expect(stderr).toContain('VS Code\'s Claude Code extension is 2.1.340');
+    expect(stderr).toContain('  - unset CLODEX_CLAUDE_MOD (it is `off` here)');
+    expect(stderr).not.toMatch(PATCH_ADVICE);
+  });
+
+  it('keeps install-and-patch advice below 2.1.324 with the mod off', () => {
+    writeSucceedingCsc();
+    writeManifest('2.1.267');
+    writeConfig({ claudeMod: 'off' });
+    installFakeExtension(userHome, '.vscode', '2.1.323', { platform: 'win32-x64' });
+
+    const { stderr } = run('win32');
+
+    expect(stderr).toContain('  claude install 2.1.323\n  clodex patch');
+    expect(stderr).not.toContain('switch the mod back on');
+  });
+
+  it('gives mixed editors their own remedies with the mod off', () => {
+    writeSucceedingCsc();
+    writeManifest('2.1.267');
+    writeConfig({ claudeMod: 'off' });
+    installFakeExtension(userHome, '.vscode', '2.1.340', { platform: 'win32-x64' });
+    installFakeExtension(userHome, '.cursor', '2.1.300', { platform: 'win32-x64' });
+
+    const { stderr } = run('win32');
+    const warnings = stderr.split('clodex: warning: ').filter(Boolean);
+    const vscode = warnings.find(text => text.startsWith('VS Code\'s'))!;
+    const cursor = warnings.find(text => text.startsWith('Cursor\'s'))!;
+
+    expect(vscode).toContain('switch the mod back on');
+    expect(vscode).not.toMatch(PATCH_ADVICE);
+    expect(cursor).toContain('  claude install 2.1.300\n  clodex patch');
+  });
+});

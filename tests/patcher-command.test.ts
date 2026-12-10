@@ -7,6 +7,7 @@
 // backup selection, restore, and the manifest — without touching a real install.
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { stripVTControlCharacters } from 'node:util';
 import * as p from '@clack/prompts';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -27,6 +28,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  getPatchLockPath,
   getPatchManifestPath,
   runLaunchPatchCheck,
   runPatchCommand,
@@ -35,6 +37,7 @@ import {
 } from '../src/patcher.js';
 import { installProvenancePath, readInstallProvenance } from '../src/patch-backup.js';
 import { LEGACY_LAUNCHERS, NATIVE_LAUNCHERS } from './helpers/npm-launchers.js';
+import { buildFakeNativeClaude, type BunModuleFixture, type BunBlobOptions } from './bun-blob-fixture.js';
 
 const NATIVE_PLACEHOLDER_BYTES = readFileSync(fileURLToPath(
   new URL('./fixtures/claude-native-placeholder-2.1.266.exe', import.meta.url),
@@ -175,7 +178,7 @@ beforeEach(() => {
   logs = [];
   for (const level of ['info', 'warn', 'error', 'success', 'step', 'message'] as const) {
     vi.spyOn(p.log, level).mockImplementation((message?: unknown) => {
-      logs.push(`${level}: ${String(message)}`);
+      logs.push(`${level}: ${stripVTControlCharacters(String(message))}`);
     });
   }
 });
@@ -367,7 +370,9 @@ describe('runPatchCommand version resolution', () => {
     expect(output).toMatch(/could not determine whether the platform-native package is installed/);
     expect(output).toContain('node node_modules/@anthropic-ai/claude-code/install.cjs');
     expect(output).toContain('reinstall Claude Code without `--ignore-scripts` / `--omit=optional`');
-    expect(output).toContain('Then run `clodex patch` again');
+    // No package.json says which Claude Code this is, so it counts as 2.1.324 or later, which
+    // needs no patch.
+    expect(output).not.toContain('clodex patch` again');
     expect(output).toContain('set TWEAKCC_CC_INSTALLATION_PATH');
     expect(output).not.toMatch(/Could not determine the version/);
     expect(readFileSync(program)).toEqual(before);
@@ -560,6 +565,24 @@ describe('runPatchCommand npm launcher resolution', () => {
     expect(candidateDirsIn(binDir)).toEqual([]);
     expect(candidateDirsIn(dirname(program))).toEqual([]);
     expect(hoisted.readContentCalls).toEqual([]);
+  });
+
+  it.each([
+    ['2.1.340', false],
+    ['2.1.323', true],
+  ])('advises re-patching an incomplete npm install of %s only below 2.1.324', async (version, advised) => {
+    const { program } = installNpmClaude(version, PRISTINE_BUNDLE, 'missing');
+    writeNativePlaceholder(program);
+    process.env.TWEAKCC_CC_INSTALLATION_PATH = program;
+
+    expect(await runPatchCommand({})).toBe(1);
+
+    const output = logs.join('\n');
+    expect(output).toMatch(/npm install is incomplete/);
+    expect(output).toContain('Reinstall Claude Code without `--ignore-scripts` / `--omit=optional`.');
+    if (advised) expect(output).toContain('Then run `clodex patch` again.');
+    else expect(output).not.toContain('clodex patch` again');
+    expect(readPatchManifest()).toBeNull();
   });
 
   it('refuses --restore without consuming an existing manifest or pristine backup', async () => {
@@ -2094,5 +2117,314 @@ describe('runPatchCommand backup directory integrity', () => {
     // Backups are published temp-then-rename, so no `.tmp-*` may survive.
     expect(backupFiles().filter(name => name.includes('.tmp-'))).toEqual([]);
     expect(bundleOf(real)).toContain('"sol"');
+  });
+});
+
+describe('runPatchCommand on Claude Code versions the mod covers', () => {
+  // Issue #356: from 2.1.339 Claude Code is AOT-compiled — its Bun module table still lists
+  // JavaScript modules, every one of them empty — so there is nothing to patch, and tweakcc's
+  // extraction fails with "Could not extract JS". The fake below has no bundle sentinel, so a
+  // run that reaches the mocked tweakcc fails the same way.
+  const AOT_MODULES: BunModuleFixture[] = [
+    { name: '/$bunfs/root/cli', contents: '' },
+    { name: '/$bunfs/root/chunk-a.js', contents: '' },
+    { name: '/$bunfs/root/mermaid.min.js', contents: 'vendored()', loader: 5 },
+    { name: '/$bunfs/root/addon.node', contents: 'ELF', loader: 10 },
+  ];
+
+  function installBunClaude(version: string, modules: BunModuleFixture[], options: BunBlobOptions = {}): string {
+    const real = join(home, '.local', 'share', 'claude', 'versions', version);
+    mkdirSync(dirname(real), { recursive: true });
+    writeFileSync(real, buildFakeNativeClaude(version, modules, options), { mode: 0o755 });
+    chmodSync(real, 0o755);
+    const link = join(home, '.local', 'bin', 'claude');
+    mkdirSync(dirname(link), { recursive: true });
+    if (existsSync(link)) rmSync(link);
+    symlinkSync(real, link);
+    return realpathSync(real);
+  }
+
+  function setConfig(extra: Record<string, unknown>): void {
+    const path = join(clodexHome, 'config.json');
+    writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, 'utf8')), ...extra }));
+  }
+
+  const MOD_ON_LINE = 'info: No patch is needed: clodex loads its Claude Code mod automatically when '
+    + '`clodex claude` or `clodex-claude` launches Claude Code 2.1.324 or newer, and warns at launch if '
+    + 'it cannot. If a `clodex server` '
+    + 'started before you updated clodex is still running, restart it once so agents can use clodex '
+    + 'models.';
+  const DEPRECATED_LINE = 'warn: `clodex patch` is deprecated and will be removed in a future release.';
+
+  beforeEach(() => { delete process.env.CLODEX_CLAUDE_MOD; });
+  afterEach(() => { delete process.env.CLODEX_CLAUDE_MOD; });
+
+  it('exits 0 on an AOT build with an explanation, writing nothing and never reaching tweakcc', async () => {
+    const real = installBunClaude('2.1.340', AOT_MODULES);
+    const before = readFileSync(real);
+    const configBefore = readFileSync(join(clodexHome, 'config.json'), 'utf8');
+
+    // --enable-local-patches would save a preference first on the old path.
+    expect(await runPatchCommand({ localPatches: true })).toBe(0);
+
+    expect(logs).toEqual([
+      'info: Claude Code 2.1.340 is compiled ahead of time and contains no JavaScript to patch.',
+      MOD_ON_LINE,
+      DEPRECATED_LINE,
+    ]);
+    expect(hoisted.readContentCalls).toEqual([]);
+    expect(readFileSync(real)).toEqual(before);
+    expect(backupFiles()).toEqual([]);
+    expect(readPatchManifest()).toBeNull();
+    expect(existsSync(getPatchManifestPath())).toBe(false);
+    expect(existsSync(getPatchLockPath())).toBe(false);
+    expect(readFileSync(join(clodexHome, 'config.json'), 'utf8')).toBe(configBefore);
+  });
+
+  it('still answers with exit 0 on an AOT build whose --version cannot run', async () => {
+    // Readable but not executable: the version probe fails, and the bytes still say AOT.
+    const real = installBunClaude('2.1.340', AOT_MODULES);
+    chmodSync(real, 0o644);
+    const before = readFileSync(real);
+    const configBefore = readFileSync(join(clodexHome, 'config.json'), 'utf8');
+
+    expect(await runPatchCommand({ localPatches: true })).toBe(0);
+
+    expect(logs).toEqual([
+      `info: The Claude Code at ${real} is compiled ahead of time and contains no JavaScript to patch.`,
+      MOD_ON_LINE,
+      DEPRECATED_LINE,
+    ]);
+    expect(hoisted.readContentCalls).toEqual([]);
+    expect(readFileSync(real)).toEqual(before);
+    expect(backupFiles()).toEqual([]);
+    expect(existsSync(getPatchManifestPath())).toBe(false);
+    expect(existsSync(getPatchLockPath())).toBe(false);
+    expect(readFileSync(join(clodexHome, 'config.json'), 'utf8')).toBe(configBefore);
+  });
+
+  it('still fails on a JavaScript build whose --version cannot run', async () => {
+    const real = installBunClaude('2.1.340', [
+      { name: '/$bunfs/root/cli', contents: '' },
+      { name: '/$bunfs/root/chunk-a.js', contents: 'console.log(1)' },
+    ]);
+    chmodSync(real, 0o644);
+
+    expect(await runPatchCommand({})).toBe(1);
+
+    expect(logs.join('\n')).toMatch(/Could not determine the version of/);
+    expect(logs.join('\n')).not.toMatch(/compiled ahead of time|deprecated/);
+  });
+
+  it('reads a Windows module table whose entry is B:/~BUN/root/cli as AOT', async () => {
+    installBunClaude('2.1.340', [
+      { name: 'B:/~BUN/root/cli', contents: '' },
+      { name: 'B:/~BUN/root/chunk-a.js', contents: '' },
+    ]);
+
+    expect(await runPatchCommand({})).toBe(0);
+
+    expect(logs).toContain(MOD_ON_LINE);
+    expect(hoisted.readContentCalls).toEqual([]);
+    expect(readPatchManifest()).toBeNull();
+  });
+
+  it('says the mod is switched off in config.json, and never that it loads', async () => {
+    installBunClaude('2.1.340', AOT_MODULES);
+    setConfig({ claudeMod: 'off' });
+
+    expect(await runPatchCommand({})).toBe(0);
+
+    expect(logs).toEqual([
+      'info: Claude Code 2.1.340 is compiled ahead of time and contains no JavaScript to patch.',
+      'warn: From Claude Code 2.1.324, clodex\'s Claude Code mod replaces `clodex patch` so agents can use '
+        + 'clodex models, but the mod is switched off. To switch it back on, remove `"claudeMod": "off"` '
+        + `from ${join(clodexHome, 'config.json')}.`,
+      DEPRECATED_LINE,
+    ]);
+    expect(readPatchManifest()).toBeNull();
+    expect(existsSync(getPatchLockPath())).toBe(false);
+  });
+
+  it('names CLODEX_CLAUDE_MOD when the environment switches the mod off over config.json', async () => {
+    installBunClaude('2.1.340', AOT_MODULES);
+    setConfig({ claudeMod: 'on' });
+    process.env.CLODEX_CLAUDE_MOD = ' OFF ';
+
+    expect(await runPatchCommand({})).toBe(0);
+
+    // The value as the user set it, trimmed: any of 0, false, no and off switches it off.
+    const output = logs.join('\n');
+    expect(output).toContain('but the mod is switched off. To switch it back on, unset CLODEX_CLAUDE_MOD '
+      + '(it is `OFF` here) wherever it is set, or set it to `on`.');
+    expect(output).not.toMatch(/loads its Claude Code mod/);
+  });
+
+  it('lets the environment switch the mod on over config.json', async () => {
+    installBunClaude('2.1.340', AOT_MODULES);
+    setConfig({ claudeMod: 'off' });
+    process.env.CLODEX_CLAUDE_MOD = 'on';
+
+    expect(await runPatchCommand({})).toBe(0);
+
+    expect(logs).toContain(MOD_ON_LINE);
+  });
+
+  it('never gates --restore on an AOT build', async () => {
+    installBunClaude('2.1.340', AOT_MODULES);
+
+    await runPatchCommand({ restore: true });
+
+    expect(logs.join('\n')).not.toMatch(/compiled ahead of time/);
+  });
+
+  it('takes the patch path when one JavaScript module has a payload', async () => {
+    installBunClaude('2.1.340', [
+      { name: '/$bunfs/root/cli', contents: '' },
+      { name: '/$bunfs/root/chunk-a.js', contents: 'console.log(1)' },
+    ]);
+
+    expect(await runPatchCommand({})).toBe(1);
+
+    // clodex reads this table itself and gets as far as the first patch site.
+    expect(logs).toContain('info:   FAIL PATCH 1: Agent tool model enum — anchor not found');
+    expect(logs.join('\n')).not.toMatch(/compiled ahead of time|deprecated/);
+  });
+
+  it('takes the patch path when the module table cannot be read', async () => {
+    const real = installBunClaude('2.1.340', AOT_MODULES, { entryNameOutOfBounds: true });
+
+    expect(await runPatchCommand({})).toBe(1);
+
+    // tweakcc reads a candidate copy of the install, beside it.
+    expect(hoisted.readContentCalls.length).toBeGreaterThan(0);
+    expect(hoisted.readContentCalls.every(path => path.startsWith(dirname(real)))).toBe(true);
+    expect(logs.join('\n')).not.toMatch(/compiled ahead of time|deprecated/);
+  });
+
+  it('patches 2.1.324 and then says the mod covers it and `clodex patch` is deprecated', async () => {
+    const real = installClaude('2.1.324');
+
+    expect(await runPatchCommand({})).toBe(0);
+
+    expect(bundleOf(real)).toContain('"sol"');
+    expect(readPatchManifest()?.claudeVersion).toBe('2.1.324');
+    expect(logs.slice(-2)).toEqual([
+      'warn: clodex loads its Claude Code mod automatically when `clodex claude` or `clodex-claude` '
+        + 'launches Claude Code 2.1.324 or newer, and warns at launch if it cannot, but it never loads '
+        + 'the mod into a binary that carries a clodex patch, as '
+        + 'this one now does. Run `clodex patch --restore` to return Claude Code to stock so the mod '
+        + 'can load instead.',
+      DEPRECATED_LINE,
+    ]);
+
+    // The re-run that finds the patch current says it again.
+    logs.length = 0;
+    expect(await runPatchCommand({})).toBe(0);
+    expect(logs.join('\n')).toMatch(/already patched/);
+    expect(logs.slice(-1)).toEqual([DEPRECATED_LINE]);
+  });
+
+  it('warns after a patch on 2.1.324 with the mod off without saying the mod loads', async () => {
+    installClaude('2.1.324');
+    setConfig({ claudeMod: 'off' });
+
+    expect(await runPatchCommand({})).toBe(0);
+
+    expect(logs.slice(-2)).toEqual([
+      'warn: From Claude Code 2.1.324, clodex\'s Claude Code mod replaces `clodex patch` so agents can use '
+        + 'clodex models, but the mod is switched off. To switch it back on, remove `"claudeMod": "off"` '
+        + `from ${join(clodexHome, 'config.json')}.`,
+      DEPRECATED_LINE,
+    ]);
+  });
+
+  it('patches 2.1.323 without a deprecation warning', async () => {
+    const real = installClaude('2.1.323');
+
+    expect(await runPatchCommand({})).toBe(0);
+    expect(await runPatchCommand({})).toBe(0);
+
+    expect(bundleOf(real)).toContain('"sol"');
+    expect(logs.join('\n')).not.toMatch(/deprecated|clodex's Claude Code mod|compiled ahead of time/);
+  });
+});
+
+// From the mod's floor the recovery advice stops at reinstalling Claude Code: clodex loads its
+// Claude Code mod into the stock binary, so nothing sends the user back to `clodex patch`. Below
+// the floor the advice is unchanged.
+describe('runPatchCommand recovery advice by Claude Code version', () => {
+  const mentionsPatch = /`clodex patch`(?! --restore)/;
+  const errors = () => logs.filter(line => line.startsWith('error: ')).join('\n');
+
+  it.each([
+    ['2.1.337', /Reinstall Claude Code to get a pristine binary\.$/, false],
+    ['2.1.323', /Reinstall Claude Code to get a pristine binary, then run `clodex patch`\.$/, true],
+  ])('--restore of %s whose manifest names a deleted backup', async (version, advice, patchAdvice) => {
+    const real = installClaude(version);
+    expect(await runPatchCommand({})).toBe(0);
+    const patched = readFileSync(real);
+    rmSync(readPatchManifest()!.backupPath!);
+    logs.length = 0;
+
+    expect(await runPatchCommand({ restore: true })).toBe(1);
+    expect(readFileSync(real)).toEqual(patched);
+    expect(errors()).toMatch(/and clodex cannot use it/);
+    expect(errors()).toMatch(advice);
+    expect(mentionsPatch.test(errors())).toBe(patchAdvice);
+  });
+
+  it.each([
+    ['2.1.337', /reinstall Claude Code to get a pristine one\. If it was never patched/, false],
+    ['2.1.323', /reinstall Claude Code to get a pristine one and run `clodex patch` again\./, true],
+  ])('--restore of %s with no backup at all', async (version, advice, patchAdvice) => {
+    installClaude(version);
+    expect(await runPatchCommand({ restore: true })).toBe(1);
+    expect(errors()).toMatch(advice);
+    expect(mentionsPatch.test(errors())).toBe(patchAdvice);
+  });
+
+  it.each([
+    ['2.1.337', /Remove it, and reinstall Claude Code to get a pristine binary\.$/, false],
+    ['2.1.323', /Remove it \(or reinstall Claude Code\), then run `clodex patch`\.$/, true],
+  ])('a legacy backup of %s that holds another version', async (version, advice, patchAdvice) => {
+    const real = installClaude(version, `${PRISTINE_BUNDLE}\n/*ccpatch:ctx*/var _ccw=({})[""];`);
+    const before = readFileSync(real);
+    mkdirSync(tweakccDir, { recursive: true });
+    writeFakeClaude(join(tweakccDir, `claude-${version}.orig`), '2.1.215');
+
+    expect(await runPatchCommand({})).toBe(1);
+    expect(readFileSync(real)).toEqual(before);
+    expect(errors()).toMatch(/Refusing to use .*it reports version 2\.1\.215/);
+    expect(errors()).toMatch(advice);
+    expect(mentionsPatch.test(errors())).toBe(patchAdvice);
+  });
+
+  it.each([
+    ['2.1.337', /entries afterwards, reinstall Claude Code\.$/, false],
+    ['2.1.323', /entries afterwards, reinstall Claude Code and run `clodex patch` again\.$/, true],
+  ])('a %s binary that looks patched by an older clodex', async (version, advice, patchAdvice) => {
+    installClaude(version, `${PRISTINE_BUNDLE}\nvar d="Additional custom models: sol.";`);
+    expect(await runPatchCommand({})).toBe(0);
+    const warning = logs.find(line => line.includes('older than the effort patch sites')) ?? '';
+    expect(warning).toMatch(advice);
+    expect(mentionsPatch.test(warning)).toBe(patchAdvice);
+  });
+
+  it.each([
+    ['2.1.337', /Delete \S+ and reinstall Claude Code\.$/, false],
+    ['2.1.323', /Delete \S+, reinstall Claude Code, then run `clodex patch`\.$/, true],
+  ])('a backup of %s whose bytes are already patched', async (version, advice, patchAdvice) => {
+    const staging = join(home, 'poisoned-claude');
+    writeFakeClaude(staging, version, `${PRISTINE_BUNDLE}\n/*ccpatch:effort*/var _ccc={};`);
+    const poisoned = readFileSync(staging);
+    mkdirSync(tweakccDir, { recursive: true });
+    writeFileSync(join(tweakccDir, `claude-${version}-${sha256OfBuffer(poisoned).slice(0, 16)}.orig`), poisoned, { mode: 0o755 });
+    installClaude(version, `${PRISTINE_BUNDLE}\n/*ccpatch:ctx*/var _ccw=({})[""];`);
+
+    expect(await runPatchCommand({})).toBe(1);
+    expect(errors()).toMatch(/already carry a clodex patch/);
+    expect(errors()).toMatch(advice);
+    expect(mentionsPatch.test(errors())).toBe(patchAdvice);
   });
 });

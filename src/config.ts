@@ -18,8 +18,8 @@ function readJsonFile(path: string): UserPreferences | null {
   }
 }
 
-function readConfig(): UserPreferences {
-  return readJsonFile(getConfigPath()) ?? {};
+function readConfig(env?: Parameters<typeof getConfigPath>[0]): UserPreferences {
+  return readJsonFile(getConfigPath(env)) ?? {};
 }
 
 function writeConfig(config: UserPreferences): void {
@@ -70,8 +70,9 @@ async function updateConfigAsync<T>(
   }, { lockPath: `${configPath}.lock` });
 }
 
-export function loadPreferences(): UserPreferences {
-  const config = readConfig();
+/** `env` chooses the clodex home (`CLODEX_HOME`); the process's own by default. */
+export function loadPreferences(env?: Parameters<typeof getConfigPath>[0]): UserPreferences {
+  const config = readConfig(env);
   return {
     lastModel: config.lastModel,
     lastProvider: config.lastProvider,

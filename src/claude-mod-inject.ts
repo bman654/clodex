@@ -57,9 +57,12 @@ export const MOD_SEED_ENV = 'CLODEX_MOD_SEED';
 export const MOD_LOADED_ENV = 'CLODEX_MOD_LOADED';
 export const WINDOW_ENV = 'CLAUDE_CODE_MAX_CONTEXT_TOKENS';
 
-/** Why a launch carries no mod. */
+/**
+ * Why a launch carries no mod. A switched-off launch carries the launched binary's version as far
+ * as the launcher read it (null when unknown), so its advice follows the binary it starts.
+ */
 export type ClaudeModSkip =
-  | { reason: 'switch-off' }
+  | { reason: 'switch-off'; version: string | null }
   | { reason: 'below-floor'; version: string }
   | { reason: 'patched'; patchState: 'current' | 'stale-config' }
   | { reason: 'no-mod' };
@@ -69,12 +72,62 @@ export type ClaudeModPlan =
   | ({ kind: 'skip' } & ClaudeModSkip);
 
 /**
+ * The mod switch and what set it. `off` names every setting that says off, as the user wrote it:
+ * `env` decided, but `config` is listed too when config.json also says off, because unsetting the
+ * environment variable alone would leave the mod off.
+ */
+export type ClaudeModSwitch =
+  | { kind: 'on' }
+  | { kind: 'off'; env: string | null; config: unknown };
+
+/**
  * The mod switch: `CLODEX_CLAUDE_MOD` for one process, `claudeMod` in config.json for all, the
  * variable first. `0`, `false`, `no` and `off` in any case turn the mod off (`readModSwitch`, the
  * mod's own reading of the variable); a value that is neither on nor off is ignored.
  */
+export function readClaudeModSwitch(env: NodeJS.ProcessEnv, configured: unknown): ClaudeModSwitch {
+  const raw = env[CLAUDE_MOD_SWITCH_ENV];
+  const fromEnv = readModSwitch(raw);
+  const configOff = readModSwitch(configured) === 'off';
+  if (fromEnv === 'on') return { kind: 'on' };
+  if (fromEnv === 'off') return { kind: 'off', env: raw!, config: configOff ? configured : undefined };
+  return configOff ? { kind: 'off', env: null, config: configured } : { kind: 'on' };
+}
+
 export function claudeModSwitchedOff(env: NodeJS.ProcessEnv, configured: unknown): boolean {
-  return (readModSwitch(env[CLAUDE_MOD_SWITCH_ENV]) ?? readModSwitch(configured)) === 'off';
+  return readClaudeModSwitch(env, configured).kind === 'off';
+}
+
+function configSetting(value: unknown): string {
+  return `\`"claudeMod": ${JSON.stringify(value)}\``;
+}
+
+/** How to switch the mod back on, one step per setting that holds it off. */
+export function claudeModSwitchOnSteps(
+  modSwitch: Extract<ClaudeModSwitch, { kind: 'off' }>,
+  configPath: string,
+): string[] {
+  return [
+    ...(modSwitch.env !== null
+      ? [`unset ${CLAUDE_MOD_SWITCH_ENV} (it is \`${modSwitch.env.trim()}\` here) wherever it is set, `
+        + 'or set it to `on`']
+      : []),
+    ...(modSwitch.config !== undefined ? [`remove ${configSetting(modSwitch.config)} from ${configPath}`] : []),
+  ];
+}
+
+/**
+ * One line for a launcher that would otherwise advise `clodex patch` on Claude Code
+ * ${CLAUDE_MOD_FLOOR} or newer with the mod switched off: the mod replaces the patch there, so the
+ * remedy is switching it back on.
+ */
+export function claudeModSwitchedOffAdvice(
+  modSwitch: Extract<ClaudeModSwitch, { kind: 'off' }>,
+  configPath: string,
+): string {
+  return `from Claude Code ${CLAUDE_MOD_FLOOR}, clodex's Claude Code mod replaces \`clodex patch\` so `
+    + 'agents can use clodex models, but the mod is switched off. To switch it back on, '
+    + `${claudeModSwitchOnSteps(modSwitch, configPath).join(', and ')}.`;
 }
 
 function versionParts(version: string): number[] {
@@ -100,7 +153,7 @@ export function planClaudeMod(facts: {
   patchState: 'current' | 'stale-config' | 'not-patched';
   shipped: ShippedClaudeMod | null;
 }): ClaudeModPlan {
-  if (facts.switchedOff) return { kind: 'skip', reason: 'switch-off' };
+  if (facts.switchedOff) return { kind: 'skip', reason: 'switch-off', version: facts.version };
   if (facts.version !== null && !reachesClaudeModFloor(facts.version)) return { kind: 'skip', reason: 'below-floor', version: facts.version };
   if (facts.patchState !== 'not-patched') return { kind: 'skip', reason: 'patched', patchState: facts.patchState };
   if (facts.shipped === null) return { kind: 'skip', reason: 'no-mod' };

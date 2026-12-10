@@ -11,6 +11,15 @@ There are two levels of setup, and they solve different problems:
 | [Proxy env vars](#1-route-the-extension-through-clodex) | clodex models **work** in the extension |
 | [Launcher](#2-launch-the-extensions-claude-code-through-clodex) | the extension launches Claude Code **through `clodex-claude`**, which follows your running server on its own — no proxy values to copy into VS Code settings — and runs your **clodex-patched install** in place of the bundled binary, so clodex models appear in the extension's **model picker** |
 
+On Claude Code 2.1.324 and later the launcher also loads [clodex's Claude Code
+mod](../README.md#clodexs-claude-code-mod) into the extension's own Claude Code, so agents in the
+chat panel can use clodex models with no patch at all, unless the mod is switched off or the
+launcher runs your patched install instead. The mod adds no picker rows: those still come only from
+a clodex-patched install, and `clodex patch` is deprecated. The picker setup below is for Claude
+Code below 2.1.324, which needs the patch. A binary that was already patched at a version before
+2.1.339 keeps its rows, but clodex does not recommend patching 2.1.324 or later, and 2.1.339 and
+later is compiled ahead of time and cannot be patched at all.
+
 Only the launcher level changes the picker. `clodex-claude` replaces the extension's bundled,
 unpatched Claude Code with your verified clodex-patched install exactly as it does on macOS and
 Linux (see the [VS Code setup in
@@ -192,12 +201,18 @@ Reload the window. `clodex server --proxy` still has to be running — the launc
 Open a new chat: the model picker now lists your clodex favorites and aliases, provided the CLI you
 patched and the extension ship the same Claude Code build. When they drift apart (the extension and
 the CLI update separately), the picker falls back to the bundled list and the **Claude VSCode**
-output channel shows a `From claude: clodex-claude: running ...` line; update the CLI to the
-extension's version and re-run `clodex patch`.
+output channel shows a `From claude: clodex-claude: running ...` line. Below Claude Code 2.1.324,
+update the CLI to the extension's version and re-run `clodex patch`. From 2.1.324, with the mod
+switched on, `clodex-claude` loads clodex's Claude Code mod into the extension's own `claude.exe`
+instead, so agents can use clodex models without the patch; moving the CLI to match would only
+trade the mod for a patched binary.
 
 You do not have to find that line yourself: `clodex patch` and `clodex install-vscode-launcher`
 read the installed extension's version and, when it differs from the Claude Code clodex patched,
-say so with the commands to run, for example:
+say so. Below 2.1.324 they print the commands to run, for example the ones below. From 2.1.324
+they say nothing while the mod is switched on; with it switched off they tell you to switch it
+back on (unset `CLODEX_CLAUDE_MOD=off`, or remove `"claudeMod": "off"` from config.json) rather
+than to install and patch the extension's version, which from 2.1.339 cannot be patched.
 
 ```
 VS Code's Claude Code extension is 2.1.276, but the Claude Code clodex patched is 2.1.267 (C:\Users\<you>\AppData\Roaming\npm\node_modules\@anthropic-ai\claude-code\bin\claude.exe).
@@ -231,8 +246,8 @@ These were read from the extension's own code rather than observed in a running 
 
 - **A post-update activation health/telemetry probe is skipped.** This is not the VS Code
   marketplace updater and does not show that extension auto-updates stop. The extension can still
-  update separately from the CLI, so keep the CLI you patch aligned with the extension you run —
-  `clodex patch` prints the exact version to install when they differ:
+  update separately from the CLI, so below Claude Code 2.1.324 keep the CLI you patch aligned with
+  the extension you run — `clodex patch` prints the exact version to install when they differ:
 
   ```powershell
   npm install -g @anthropic-ai/claude-code@<extension version>
@@ -244,8 +259,9 @@ These were read from the extension's own code rather than observed in a running 
   configured mode still wins. If permission prompts behave unexpectedly under a wrapper, remove the
   wrapper setting while narrowing it down.
 
-Re-running `clodex patch` after each Claude Code CLI update is required regardless of the wrapper —
-the patch applies to specific bytes.
+If you use the patched install for the picker below Claude Code 2.1.324, re-running `clodex patch`
+after each Claude Code CLI update is required regardless of the wrapper — the patch applies to
+specific bytes. From 2.1.324 the mod replaces the patch and needs nothing re-run after an update.
 
 ### Previous manual workaround
 
@@ -282,12 +298,16 @@ printed, with backslashes escaped in JSON.
 **Models route but the picker is empty** — with the step 1 settings alone that is expected: the
 extension launches its own bundled binary. With the launcher, open View → Output → **Claude VSCode**
 and look for a `From claude: clodex-claude: running ...` line: it names the reason (usually the
-extension and the installed CLI are different Claude Code builds). Run `clodex patch`: if the
-versions differ it says so and prints the commands to align them —
-`npm install -g @anthropic-ai/claude-code@<extension version>`, then `clodex patch` again. No
+extension and the installed CLI are different Claude Code builds). With an extension at 2.1.324 or
+later and the mod switched on, that is expected: the mod gives agents clodex models, but it adds no
+picker rows. With the extension at 2.1.324 or later and the mod switched off, switch the mod back
+on instead of patching. With the extension below 2.1.324, align the CLI to the extension first —
+`npm install -g @anthropic-ai/claude-code@<extension version>` — and then run `clodex patch`
+(`clodex patch` also names the mismatch and prints the install command when the two differ). No
 line at all is not proof either way: a missing or unreadable patch manifest is deliberately silent.
-Run `clodex patch`, and check that `CLODEX_HOME`, if you set it, is also set under
-`claudeCode.environmentVariables` so the wrapper reads the same manifest.
+Below 2.1.324, run `clodex patch` to write one, and check that `CLODEX_HOME`, if you set it, is also
+set under `claudeCode.environmentVariables` so the wrapper reads the same manifest (and, from
+2.1.324, the same mod switch in config.json).
 
 **`CLODEX_CLAUDE_PATH` points at `clodex-claude` or `claude` without an extension, or at a `.ps1`** —
 Node cannot spawn those on Windows at all. Point it at the `.cmd` or at the program's `.exe`.

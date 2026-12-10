@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   BACKUP_SHA_PREFIX_LENGTH,
+  afterReinstall,
   backupVersionTag,
   contentAddressedBackupPath,
   isPatchedClaudeSource,
@@ -828,5 +829,84 @@ describe('planRestoreOnly', () => {
       const plan = planRestoreOnly(facts({ backups: [mine(), damaged], manifest: null }));
       expect(plan).toMatchObject({ action: 'restore', backupPath: mine().path });
     });
+  });
+});
+
+// From the mod's floor clodex loads its Claude Code mod into a stock binary, so advice to reinstall
+// stops there; below it, the reinstalled binary still needs `clodex patch`, as before.
+describe('reinstall advice by Claude Code version', () => {
+  const AT_FLOOR = '2.1.337';
+  const BELOW = '2.1.220';
+  const mentionsPatch = /`clodex patch`(?! --restore)/;
+
+  function conflicting(version: string): string {
+    const plan = planInspectedPristineSource(facts({
+      version,
+      backups: [
+        candidate({ path: contentAddressedBackupPath(version, PRISTINE, '/backups') }),
+        candidate({ path: legacyBackupPath(version, '/backups'), kind: 'legacy', sha256: OTHER_VERSION }),
+      ],
+    }), { patched: true });
+    expect(plan.action).toBe('error');
+    return (plan as { message: string }).message;
+  }
+
+  function contradicted(version: string): string {
+    const own = candidate({ path: contentAddressedBackupPath(version, PRISTINE, '/backups'), installs: ['/install/claude'] });
+    const other = candidate({
+      path: contentAddressedBackupPath(version, OTHER_INSTALL_PRISTINE, '/backups'),
+      sha256: OTHER_INSTALL_PRISTINE,
+      installs: ['/install/claude'],
+    });
+    const plan = planRestoreOnly(facts({
+      version,
+      backups: [other, own],
+      manifest: { binaryPath: '/install/claude', backupPath: own.path, pristineSha256: PRISTINE },
+    }));
+    expect(plan.action).toBe('error');
+    return (plan as { message: string }).message;
+  }
+
+  function noBackup(version: string): string {
+    const plan = planInspectedPristineSource(facts({ version }), { patched: true });
+    expect(plan.action).toBe('error');
+    return (plan as { message: string }).message;
+  }
+
+  function backupGone(version: string): string {
+    const plan = planPristineSource(facts({
+      version,
+      manifest: {
+        binaryPath: '/install/claude',
+        backupPath: contentAddressedBackupPath(version, PRISTINE, '/backups'),
+        patchedSha256: PATCHED,
+        pristineSha256: PRISTINE,
+      },
+    }));
+    expect(plan.action).toBe('error');
+    return (plan as { message: string }).message;
+  }
+
+  it('stops at the reinstall from the floor', () => {
+    expect(conflicting(AT_FLOOR)).toMatch(/Reinstall the Claude Code at \/install\/claude instead: a pristine install needs no backup\.$/);
+    expect(contradicted(AT_FLOOR)).toMatch(/and delete both: a pristine install needs no backup\.$/);
+    expect(noBackup(AT_FLOOR)).toContain('reinstall Claude Code to get a pristine one. If it was never patched');
+    expect(backupGone(AT_FLOOR)).toMatch(/Reinstall Claude Code to get a pristine binary\.$/);
+    for (const message of [conflicting(AT_FLOOR), contradicted(AT_FLOOR), noBackup(AT_FLOOR), backupGone(AT_FLOOR)]) {
+      expect(message).not.toMatch(mentionsPatch);
+    }
+  });
+
+  it('treats an unknown version as at the floor', () => {
+    expect(afterReinstall(null, ', then run `clodex patch`')).toBe('');
+  });
+
+  it('keeps the patch advice below the floor', () => {
+    expect(conflicting(BELOW)).toMatch(/a pristine install needs no backup, and `clodex patch` will record its own\.$/);
+    expect(contradicted(BELOW)).toMatch(/a pristine install needs no backup, and `clodex patch` will record its own\.$/);
+    expect(noBackup(BELOW)).toContain('reinstall Claude Code to get a pristine one and run `clodex patch` again.');
+    expect(backupGone(BELOW)).toMatch(/Reinstall Claude Code to get a pristine binary, then run `clodex patch`\.$/);
+    expect(afterReinstall('2.1.323', 'tail')).toBe('tail');
+    expect(afterReinstall('2.1.324', 'tail')).toBe('');
   });
 });

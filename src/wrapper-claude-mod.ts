@@ -11,9 +11,11 @@ import { bridgeFilePath, readBridgeSeed } from './claude-mod-bridge.js';
 import {
   claudeModSetupFailed,
   claudeModSwitchedOff,
+  claudeModSwitchedOffAdvice,
   isQueryOnlyLaunch,
   planClaudeMod,
   reachesClaudeModFloor,
+  readClaudeModSwitch,
   scrubInheritedModEnv,
   withClaudeModEnv,
   withPluginDirArg,
@@ -21,12 +23,13 @@ import {
 } from './claude-mod-inject.js';
 import { materialiseClaudeMod, readShippedClaudeMod } from './claude-mod-package.js';
 import { planClaudeSpawn } from './claude-spawn.js';
-import { claudeVersionForLaunch } from './claude-version-cache.js';
+import { cachedClaudeVersion, claudeVersionForLaunch } from './claude-version-cache.js';
 import { loadPreferences } from './config.js';
+import { getConfigPath } from './paths.js';
 import { sha256File } from './patch-backup.js';
 import { readPatchManifest } from './patch-manifest.js';
 import type { ServerRuntimeState } from './server-runtime.js';
-import type { WrapperTargetReason } from './wrapper-target.js';
+import { WRAPPER_FALLBACK_PATCH_ADVICE, type WrapperTargetReason } from './wrapper-target.js';
 
 export const SERVER_PREDATES_MOD_NOTICE = 'clodex-claude: the running clodex server predates this clodex; '
   + 'restart it to use clodex models in agents';
@@ -140,19 +143,51 @@ export async function wrapperClaudeModLaunch(options: {
   };
 }
 
+function configuredSwitch(): unknown {
+  try {
+    return loadPreferences().claudeMod;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The remedy the VS Code fallback notice gives a launch the mod is not loaded into. The patch is
+ * the answer only below the mod's floor. From the floor:
+ *  - with the mod switched off, the remedy is switching it back on;
+ *  - with it on but not set up (`inject` not loaded, `no-mod`), `MOD_SETUP_FAILED_NOTICE` speaks,
+ *    and with it left out of a patched binary there is no patch to advise either: no remedy.
+ * A version that cannot be read is taken as at the floor, as the plan takes it: patch advice is
+ * wrong on every release the mod covers, and with the switch on this launch would carry the mod.
+ * A switched-off plan's version comes from the version cache alone, never a probe, so this advice
+ * never holds up the chat; a cache miss is an unknown version.
+ */
+export function wrapperFallbackAdvice(
+  launch: Pick<WrapperLaunch, 'plan'>,
+  inherited: NodeJS.ProcessEnv,
+): string | null {
+  const { plan } = launch;
+  if (plan.kind === 'skip' && plan.reason === 'below-floor') return WRAPPER_FALLBACK_PATCH_ADVICE;
+  if (plan.kind !== 'skip' || plan.reason !== 'switch-off') return null;
+  if (!reachesClaudeModFloor(plan.version)) return WRAPPER_FALLBACK_PATCH_ADVICE;
+  const modSwitch = readClaudeModSwitch(inherited, configuredSwitch());
+  return modSwitch.kind === 'off' ? claudeModSwitchedOffAdvice(modSwitch, getConfigPath(inherited)) : null;
+}
+
 async function decide(options: {
   claudePath: string;
   args: readonly string[];
   inherited: NodeJS.ProcessEnv;
   substitution: WrapperTargetReason | undefined;
 }): Promise<{ plan: ClaudeModPlan; version: string | null }> {
-  let configured: unknown;
-  try {
-    configured = loadPreferences().claudeMod;
-  } catch {
-    configured = undefined;
+  // Switched off, the version only picks the fallback notice's advice: read from the cache, never
+  // probed, so a stalling `--version` cannot hold up the launch (`wrapperFallbackAdvice`). The
+  // launch reports the same cached version; the substitution gate never reads it here, since a
+  // switched-off launch does not load the mod.
+  if (claudeModSwitchedOff(options.inherited, configuredSwitch())) {
+    const version = cachedClaudeVersion(options.claudePath);
+    return { plan: { kind: 'skip', reason: 'switch-off', version }, version };
   }
-  if (claudeModSwitchedOff(options.inherited, configured)) return { plan: { kind: 'skip', reason: 'switch-off' }, version: null };
   const version = isQueryOnlyLaunch(options.args) ? null : await claudeVersionForLaunch(options.claudePath);
   if (version !== null && !reachesClaudeModFloor(version)) return { plan: { kind: 'skip', reason: 'below-floor', version }, version };
   const plan = planClaudeMod({

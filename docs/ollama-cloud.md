@@ -8,7 +8,7 @@ Clodex can expose Ollama Cloud models alongside Claude and OpenAI/Codex models i
 clodex providers add
 ```
 
-Choose **Ollama Cloud API key** and paste a key from <https://ollama.com>. Then use `clodex models` to add models to favorites and `clodex patch` to make them selectable in Claude Code.
+Choose **Ollama Cloud API key** and paste a key from <https://ollama.com>. Then use `clodex models` to add models to favorites. On Claude Code 2.1.324 and later, clodex's Claude Code mod lets agents use them; on older versions, run `clodex patch` to make them selectable in Claude Code.
 
 Models are served through the OpenAI-compatible SDK at `https://ollama.com/v1/chat/completions` (Bearer key). Every catalog model carries that address, so `providers add`, its key check, and launched sessions always use it. A model-list refresh (`clodex providers refresh-models`) instead uses the provider's stored `api.url` in `providers.json`, which `providers add` sets to the same address.
 

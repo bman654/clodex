@@ -211,7 +211,7 @@ describe('the decision', () => {
   it('decides in order: switch, floor, patch, a shipped mod', () => {
     const facts = { switchedOff: false, version: '2.1.340', patchState: 'not-patched' as const, shipped };
     expect(planClaudeMod(facts)).toEqual({ kind: 'inject', mod: shipped });
-    expect(planClaudeMod({ ...facts, switchedOff: true })).toEqual({ kind: 'skip', reason: 'switch-off' });
+    expect(planClaudeMod({ ...facts, switchedOff: true })).toEqual({ kind: 'skip', reason: 'switch-off', version: '2.1.340' });
     expect(planClaudeMod({ ...facts, version: '2.1.323' })).toEqual({ kind: 'skip', reason: 'below-floor', version: '2.1.323' });
     expect(planClaudeMod({ ...facts, patchState: 'stale-config' })).toEqual({ kind: 'skip', reason: 'patched', patchState: 'stale-config' });
     expect(planClaudeMod({ ...facts, shipped: null })).toEqual({ kind: 'skip', reason: 'no-mod' });

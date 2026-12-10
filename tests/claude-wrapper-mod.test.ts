@@ -678,13 +678,17 @@ describe('clodex-claude wrapper loads the Claude Code mod', () => {
 });
 
 describe('clodex-claude VS Code fallback with the mod', () => {
-  /** The handed-in VS Code binary, re-versioned so its bytes no longer match the pristine source. */
-  async function refusedFixture(version: string): Promise<{ handedInPath: string; port: number }> {
+  /**
+   * The handed-in VS Code binary, re-versioned so its bytes no longer match the pristine source;
+   * `null` makes its `--version` fail.
+   */
+  async function refusedFixture(version: string | null): Promise<{ handedInPath: string; port: number }> {
     const port = await startServer('proxy', { baseWindow: 500_000 });
     const fixture = await createPatchedWrapperFixture({ testRoot, clodexHome, sentinel: patchFixture.sentinel });
     const original = readFileSync(fixture.handedInPath, 'utf8');
-    expect(original).toContain('2.1.273 (Claude Code)');
-    writeFileSync(fixture.handedInPath, original.replace('2.1.273 (Claude Code)', `${version} (Claude Code)`), { mode: 0o755 });
+    expect(original).toContain('echo "2.1.273 (Claude Code)"; exit 0');
+    const answer = version === null ? 'exit 1' : `echo "${version} (Claude Code)"; exit 0`;
+    writeFileSync(fixture.handedInPath, original.replace('echo "2.1.273 (Claude Code)"; exit 0', answer), { mode: 0o755 });
     chmodSync(fixture.handedInPath, 0o755);
     return { handedInPath: fixture.handedInPath, port };
   }
@@ -702,7 +706,7 @@ describe('clodex-claude VS Code fallback with the mod', () => {
     });
   });
 
-  it('keeps the re-patch notice when the mod could not be put in place', async () => {
+  it('says only that the mod could not be set up when it could not be put in place, no fallback notice', async () => {
     const { handedInPath } = await refusedFixture('2.1.340');
     // Files where every copy of this build would be published.
     for (let copy = 0; copy <= 9; copy++) {
@@ -713,10 +717,7 @@ describe('clodex-claude VS Code fallback with the mod', () => {
 
     expect(result).toMatchObject({ code: 0, signal: null });
     expect(JSON.parse(result.stdout)).toMatchObject({ identity: 'extension-bundle', args });
-    const lines = result.stderr.trimEnd().split('\n');
-    expect(lines).toHaveLength(2);
-    expect(lines[0]).toContain(`running ${JSON.stringify(handedInPath)}`);
-    expect(lines[1]).toBe(MOD_SETUP_FAILED_NOTICE);
+    expect(result.stderr.trimEnd().split('\n')).toEqual([MOD_SETUP_FAILED_NOTICE]);
   });
 
   it('keeps the re-patch notice when the binary is below the mod floor', async () => {
@@ -728,6 +729,96 @@ describe('clodex-claude VS Code fallback with the mod', () => {
     expect(JSON.parse(result.stdout)).toMatchObject({ identity: 'extension-bundle', args });
     expect(result.stderr.trimEnd().split('\n')).toHaveLength(1);
     expect(result.stderr).toContain(`running ${JSON.stringify(handedInPath)}`);
+    expect(result.stderr).toContain('; align the VS Code and Claude Code builds, then run `clodex patch` again.');
+  });
+
+  describe('with the mod switched off', () => {
+    const args = ['--output-format', 'stream-json', 'space value'];
+    const switchOn = 'from Claude Code 2.1.324, clodex\'s Claude Code mod replaces `clodex patch` so agents '
+      + 'can use clodex models, but the mod is switched off. To switch it back on, ';
+
+    async function fallbackLine(
+      version: string | null,
+      env: NodeJS.ProcessEnv,
+      config: Record<string, unknown> = {},
+    ): Promise<string> {
+      const { handedInPath } = await refusedFixture(version);
+      const configPath = join(clodexHome, 'config.json');
+      const saved = existsSync(configPath) ? JSON.parse(readFileSync(configPath, 'utf8')) as object : {};
+      writeFileSync(configPath, JSON.stringify({ ...saved, ...config }));
+      const result = await run([handedInPath, ...args], { ...vscode, ...env });
+      expect(result).toMatchObject({ code: 0, signal: null });
+      expect(JSON.parse(result.stdout)).toMatchObject({ identity: 'extension-bundle', args });
+      const lines = result.stderr.trimEnd().split('\n');
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain(`running ${JSON.stringify(handedInPath)}`);
+      return lines[0]!;
+    }
+
+    it('says how to switch it back on at the floor, never to patch', async () => {
+      const line = await fallbackLine('2.1.340', { CLODEX_CLAUDE_MOD: 'off' });
+      expect(line).toContain(`; ${switchOn}unset CLODEX_CLAUDE_MOD (it is \`off\` here) wherever it is `
+        + 'set, or set it to `on`.');
+      expect(line).not.toMatch(/run `clodex patch`/);
+    });
+
+    it('names config.json when that is what switched it off', async () => {
+      const line = await fallbackLine('2.1.324', {}, { claudeMod: 'no' });
+      expect(line).toContain(`; ${switchOn}remove \`"claudeMod": "no"\` from ${join(clodexHome, 'config.json')}.`);
+      expect(line).not.toMatch(/run `clodex patch`/);
+    });
+
+    it('reads a version it cannot probe as at the floor, so says how to switch it back on', async () => {
+      const line = await fallbackLine(null, { CLODEX_CLAUDE_MOD: '0' });
+      expect(line).toContain(`; ${switchOn}unset CLODEX_CLAUDE_MOD (it is \`0\` here)`);
+      expect(line).not.toMatch(/run `clodex patch`/);
+    });
+
+    /** Record `version` in the version cache for the file at `path`, as a launch that probed it would. */
+    function cacheVersion(path: string, version: string): void {
+      const real = realpathSync(path);
+      const stat = statSync(real, { bigint: true });
+      writeFileSync(join(clodexHome, 'claude-versions.json'), JSON.stringify({ entries: [{
+        path: real,
+        dev: String(stat.dev),
+        ino: String(stat.ino),
+        size: String(stat.size),
+        mtimeNs: String(stat.mtimeNs),
+        ctimeNs: String(stat.ctimeNs),
+        version,
+      }] }));
+    }
+
+    it('keeps the re-patch advice below the floor, as the version cache records it', async () => {
+      const { handedInPath } = await refusedFixture('2.1.323');
+      cacheVersion(handedInPath, '2.1.323');
+      const result = await run([handedInPath, ...args], { ...vscode, CLODEX_CLAUDE_MOD: 'off' });
+      expect(result).toMatchObject({ code: 0, signal: null });
+      const lines = result.stderr.trimEnd().split('\n');
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain('; align the VS Code and Claude Code builds, then run `clodex patch` again.');
+      expect(lines[0]).not.toContain('switched off');
+    });
+
+    it('never runs the binary for its version, so reads one the cache does not hold as at the floor', async () => {
+      const line = await fallbackLine('2.1.323', { CLODEX_CLAUDE_MOD: 'off' });
+      expect(line).toContain(`; ${switchOn}unset CLODEX_CLAUDE_MOD (it is \`off\` here)`);
+      expect(line).not.toMatch(/run `clodex patch`/);
+    });
+
+    it('is not held up by a binary whose --version stalls', async () => {
+      const { handedInPath } = await refusedFixture('2.1.340');
+      const original = readFileSync(handedInPath, 'utf8');
+      const stalled = original.replace('echo "2.1.340 (Claude Code)"; exit 0', 'sleep 30; exit 0');
+      expect(stalled).not.toBe(original);
+      writeFileSync(handedInPath, stalled, { mode: 0o755 });
+      const started = Date.now();
+      const result = await run([handedInPath, ...args], { ...vscode, CLODEX_CLAUDE_MOD: 'off' });
+      expect(Date.now() - started).toBeLessThan(4_000);
+      expect(result).toMatchObject({ code: 0, signal: null });
+      expect(JSON.parse(result.stdout)).toMatchObject({ identity: 'extension-bundle', args });
+      expect(result.stderr).toContain(`; ${switchOn}unset CLODEX_CLAUDE_MOD`);
+    });
   });
 
   it('puts the flag in front of the suggestion helper and keeps it silent', async () => {

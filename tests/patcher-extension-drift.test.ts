@@ -103,6 +103,7 @@ beforeEach(() => {
   process.env.TWEAKCC_CONFIG_DIR = join(home, '.tweakcc');
   delete process.env.CLODEX_CLAUDE_PATH;
   delete process.env.TWEAKCC_CC_INSTALLATION_PATH;
+  delete process.env.CLODEX_CLAUDE_MOD;
   // The fix command depends on `npm root -g`; answer it from a fake npm, never the host's.
   writeFakeNpm(join(home, 'fake-bin'), npmGlobalRoot());
   process.env.PATH = `${join(home, 'fake-bin')}:${originalPath}`;
@@ -124,6 +125,7 @@ afterEach(() => {
   process.env.PATH = originalPath;
   delete process.env.TWEAKCC_CONFIG_DIR;
   delete process.env.TWEAKCC_CC_INSTALLATION_PATH;
+  delete process.env.CLODEX_CLAUDE_MOD;
   rmSync(home, { recursive: true, force: true });
 });
 
@@ -227,6 +229,150 @@ describe('clodex patch warns when an editor extension and the patched Claude Cod
     logs.length = 0;
 
     expect(await runPatchCommand({ restore: true })).toBe(0);
+
+    expect(driftWarnings()).toEqual([]);
+  });
+});
+
+describe('clodex patch leaves out drift advice for an extension the Claude Code mod covers', () => {
+  function switchModOffInConfig(): void {
+    const path = join(home, '.clodex', 'config.json');
+    writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, 'utf8')), claudeMod: 'off' }));
+  }
+
+  it('says nothing about a 2.1.340 extension when a patchable 2.1.337 CLI is patched', async () => {
+    // Following the advice would swap a patchable CLI for an unpatchable one and still not bring
+    // back the picker rows; clodex-claude loads the mod into the extension's own binary instead.
+    installNativeClaude('2.1.337');
+    installFakeExtension(home, '.vscode', '2.1.340');
+
+    expect(await runPatchCommand({})).toBe(0);
+
+    expect(readPatchManifest()?.claudeVersion).toBe('2.1.337');
+    expect(driftWarnings()).toEqual([]);
+    expect(logs.filter(line => line.includes('clodex patch\n') || line.includes('claude install'))).toEqual([]);
+  });
+
+  it('is silent from 2.1.324 exactly, and on the already-patched run too', async () => {
+    installNativeClaude('2.1.267');
+    installFakeExtension(home, '.vscode', '2.1.324');
+
+    expect(await runPatchCommand({})).toBe(0);
+    expect(await runPatchCommand({})).toBe(0);
+
+    expect(logs.some(line => line.includes('already patched with the current model config'))).toBe(true);
+    expect(driftWarnings()).toEqual([]);
+  });
+
+  it('still warns about a 2.1.323 extension, which the mod does not cover', async () => {
+    installNativeClaude('2.1.267');
+    installFakeExtension(home, '.vscode', '2.1.323');
+
+    expect(await runPatchCommand({})).toBe(0);
+
+    expect(driftWarnings()).toHaveLength(1);
+    expect(driftWarnings()[0]).toContain('To fix it, run:\n  claude install 2.1.323\n  clodex patch');
+  });
+
+  it('warns about one editor and not the other when only one is below 2.1.324', async () => {
+    installNativeClaude('2.1.267');
+    installFakeExtension(home, '.vscode', '2.1.330');
+    installFakeExtension(home, '.cursor', '2.1.300');
+
+    expect(await runPatchCommand({})).toBe(0);
+
+    expect(driftWarnings()).toHaveLength(1);
+    expect(driftWarnings()[0]).toContain('Cursor\'s Claude Code extension is 2.1.300');
+  });
+
+  const PATCH_ADVICE = /clodex patch\n|clodex patch$|claude install|npm install/m;
+
+  it('tells you to switch the mod back on in config.json, never to install and patch 2.1.340', async () => {
+    // The reported trap: following install-and-patch here swaps a patched 2.1.337 CLI for an
+    // AOT 2.1.340 that `clodex patch` cannot touch.
+    installNativeClaude('2.1.337');
+    installFakeExtension(home, '.vscode', '2.1.340');
+    switchModOffInConfig();
+
+    expect(await runPatchCommand({})).toBe(0);
+
+    expect(driftWarnings()).toHaveLength(1);
+    const [warning] = driftWarnings();
+    expect(warning).toContain('VS Code\'s Claude Code extension is 2.1.340');
+    expect(warning).toContain('but the mod is switched off. To fix it, switch the mod back on:\n'
+      + `  - remove \`"claudeMod": "off"\` from ${join(home, '.clodex', 'config.json')}`);
+    expect(warning).not.toContain('CLODEX_CLAUDE_MOD');
+    expect(warning).not.toMatch(PATCH_ADVICE);
+  });
+
+  it('names CLODEX_CLAUDE_MOD when the environment switched it off, at 2.1.324 exactly', async () => {
+    installNativeClaude('2.1.337');
+    installFakeExtension(home, '.vscode', '2.1.324');
+    process.env.CLODEX_CLAUDE_MOD = 'off';
+
+    expect(await runPatchCommand({})).toBe(0);
+
+    expect(driftWarnings()).toHaveLength(1);
+    const [warning] = driftWarnings();
+    expect(warning).toContain('To fix it, switch the mod back on:\n'
+      + '  - unset CLODEX_CLAUDE_MOD (it is `off` here) wherever it is set, or set it to `on`');
+    expect(warning).not.toContain('claudeMod');
+    expect(warning).not.toMatch(PATCH_ADVICE);
+    // The patched CLI is newer than the extension: updating the extension to it stays valid advice.
+    expect(warning).toContain('Or update the extension in VS Code to 2.1.337.');
+  });
+
+  it('names both settings when both switched it off', async () => {
+    installNativeClaude('2.1.337');
+    installFakeExtension(home, '.vscode', '2.1.340');
+    switchModOffInConfig();
+    process.env.CLODEX_CLAUDE_MOD = 'off';
+
+    expect(await runPatchCommand({})).toBe(0);
+
+    const [warning] = driftWarnings();
+    expect(warning).toContain('  - unset CLODEX_CLAUDE_MOD');
+    expect(warning).toContain('  - remove `"claudeMod": "off"`');
+    expect(warning).not.toMatch(PATCH_ADVICE);
+  });
+
+  it('keeps install-and-patch advice below 2.1.324 with the mod switched off', async () => {
+    installNativeClaude('2.1.267');
+    installFakeExtension(home, '.vscode', '2.1.323');
+    switchModOffInConfig();
+
+    expect(await runPatchCommand({})).toBe(0);
+
+    expect(driftWarnings()).toHaveLength(1);
+    expect(driftWarnings()[0]).toContain('To fix it, run:\n  claude install 2.1.323\n  clodex patch');
+    expect(driftWarnings()[0]).not.toContain('switch the mod back on');
+  });
+
+  it('gives each editor its own remedy when the mod is off: mod for 2.1.330, patch for 2.1.300', async () => {
+    installNativeClaude('2.1.267');
+    installFakeExtension(home, '.vscode', '2.1.330');
+    installFakeExtension(home, '.cursor', '2.1.300');
+    process.env.CLODEX_CLAUDE_MOD = 'off';
+
+    expect(await runPatchCommand({})).toBe(0);
+
+    const warnings = driftWarnings();
+    expect(warnings).toHaveLength(2);
+    const vscode = warnings.find(line => line.includes('VS Code\'s Claude Code extension is 2.1.330'))!;
+    const cursor = warnings.find(line => line.includes('Cursor\'s Claude Code extension is 2.1.300'))!;
+    expect(vscode).toContain('switch the mod back on');
+    expect(vscode).not.toMatch(PATCH_ADVICE);
+    expect(cursor).toContain('To fix it, run:\n  claude install 2.1.300\n  clodex patch');
+    expect(cursor).not.toContain('switch the mod back on');
+  });
+
+  it('says nothing about 2.1.340 when CLODEX_CLAUDE_MOD=on overrides `off` in config.json', async () => {
+    installNativeClaude('2.1.337');
+    installFakeExtension(home, '.vscode', '2.1.340');
+    switchModOffInConfig();
+    process.env.CLODEX_CLAUDE_MOD = 'on';
+
+    expect(await runPatchCommand({})).toBe(0);
 
     expect(driftWarnings()).toEqual([]);
   });

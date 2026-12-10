@@ -309,6 +309,27 @@ export interface BunModuleSnapshot {
 }
 
 /**
+ * The table's JavaScript modules — index, name and blob-relative range — or null when a range
+ * falls outside the blob. Bounds-checked against the blob's own recorded size, like every other
+ * derived offset here: a misparsed length is a `Buffer.alloc` of up to 4 GB, and a misparse has
+ * to degrade to "no bundle" rather than to a throw from inside a read.
+ */
+function javaScriptModuleRanges(
+  parsed: BunModuleNames,
+): { index: number; name: string; range: BunModuleRange }[] | null {
+  const modules: { index: number; name: string; range: BunModuleRange }[] = [];
+  for (let index = 0; index < parsed.names.length; index++) {
+    if (parsed.loaders[index] !== BUN_JAVASCRIPT_LOADER) continue;
+    const range = parsed.contents[index]!;
+    if (range.offset < 0 || range.length < 0 || range.offset + range.length > parsed.byteCount) {
+      return null;
+    }
+    modules.push({ index, name: parsed.names[index]!, range });
+  }
+  return modules;
+}
+
+/**
  * Every module Bun will execute as JavaScript, in blob order, or null when the blob cannot be read.
  *
  * Claude Code 2.1.242 split its bundle: what used to be one ~28 MB module is now a ~20 KB entry
@@ -325,29 +346,32 @@ export function readBunJavaScriptModules(path: string): BunModuleSnapshot[] | nu
   try {
     const parsed = readBunModuleNames(fd, statSync(path).size);
     if (!parsed) return null;
+    const ranges = javaScriptModuleRanges(parsed);
+    if (!ranges) return null;
     const modules: BunModuleSnapshot[] = [];
-    for (let index = 0; index < parsed.names.length; index++) {
-      if (parsed.loaders[index] !== BUN_JAVASCRIPT_LOADER) continue;
-      const range = parsed.contents[index]!;
-      // Bounds-checked against the blob's own recorded size, like every other derived offset here:
-      // a misparsed length is a `Buffer.alloc` of up to 4 GB, and a misparse has to degrade to "no
-      // bundle" rather than to a throw from inside a read.
-      if (range.offset < 0 || range.length < 0 || range.offset + range.length > parsed.byteCount) {
-        return null;
-      }
+    for (const { index, name, range } of ranges) {
       const bytes = range.length === 0
         ? Buffer.alloc(0)
         : readAt(fd, range.length, parsed.blobAt + range.offset);
       if (!bytes) return null;
-      modules.push({
-        index,
-        name: parsed.names[index]!,
-        source: bytes.toString('utf8'),
-        byteLength: bytes.length,
-      });
+      modules.push({ index, name, source: bytes.toString('utf8'), byteLength: bytes.length });
     }
     return modules;
   } finally {
     closeSync(fd);
   }
+}
+
+/**
+ * The same modules as `readBunJavaScriptModules`, with each payload's length and none of its
+ * bytes: enough to tell an AOT-compiled build (every JavaScript payload empty) from one with a
+ * bundle, without decoding ~77 MB of source to find out.
+ */
+export function readBunJavaScriptModuleLengths(
+  path: string,
+): { index: number; name: string; byteLength: number }[] | null {
+  const parsed = readBunModuleTable(path);
+  if (!parsed) return null;
+  const ranges = javaScriptModuleRanges(parsed);
+  return ranges && ranges.map(({ index, name, range }) => ({ index, name, byteLength: range.length }));
 }

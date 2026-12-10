@@ -234,13 +234,32 @@ the mod cannot route it refuses with a reason; it never lets a tagged agent run 
   model's window. A caller's own value, even one equal to the seed, is never marked, so neither the
   mod nor a nested launch's scrub touches it. Subagents compact at the
   session's value.
-- **Launch-time patch check** (`runLaunchPatchCheck`): silent when the mod is loaded (actually
-  materialised: a launch whose mod folder could not be written keeps the old prompt); when the
-  binary is patched, silent if current and one notice if made for an older configuration;
-  otherwise as before, except that an AOT build is never offered a patch.
+- **Launch-time patch check** (`runLaunchPatchCheck`): silent when the mod is loaded; when the
+  binary is patched, silent if current and one notice if made for an older configuration, telling
+  the user to restore it. A bare `clodex patch --restore` restores the patch target
+  (`TWEAKCC_CC_INSTALLATION_PATH`, then `~/.local/bin/claude`, then PATH), which `CLODEX_CLAUDE_PATH`
+  can make a different file from the launched one, so the notice prefixes
+  `TWEAKCC_CC_INSTALLATION_PATH=<quoted launched path>` when they differ (PowerShell syntax on
+  Windows; `restoreCommandFor`). The launched binary's version decides everything: at 2.1.324 or
+  later, or unknown, a planned mod that could not be set up (not materialised, or `no-mod`) has its
+  own warning and the check adds nothing; with the mod switched off it says how to switch it back on
+  (`claudeModSwitchedOffAdvice`). Below the floor, as before, except that a patch target at 2.1.324
+  or later is never offered the patch and nothing is said about it. The launched binary's version is
+  read once, by the plan; the check reuses it when the launched binary is the patch target, and
+  reads nothing at all with stdout reserved for an agent. The `clodex-claude` VS Code fallback
+  notice follows the same rule (`wrapperFallbackAdvice`).
+- **`clodex patch` on versions the mod covers** (`src/patch-deprecation.ts`). On an AOT build
+  (`isAotCompiledClaudeBinary`, the same predicate as the launch check) it explains that there is
+  nothing to patch and exits 0, after target resolution and the `--restore` dispatch and before the
+  local-patch preference, the lock, any backup or the manifest. After a patch, or the "already
+  patched" no-op, on 2.1.324 or later it warns that the mod covers this version and leaves a patched
+  binary out, and that `clodex patch` is deprecated. Every line follows the mod switch, so none says
+  the mod loads when it is off.
 - **Wrapper notices.** A server that answers but published no bridge file (it predates the mod)
-  gets one stderr line on a chat launch. The VS Code fallback notice, which says to re-run
-  `clodex patch`, is not shown when the mod is loaded, again only once it is materialised.
+  gets one stderr line on a chat launch. The VS Code fallback notice, which below 2.1.324 says to
+  re-run `clodex patch`, is not shown when the mod is loaded, again only once it is materialised,
+  nor when the mod was wanted but could not be set up (that launch's setup-failure warning is the
+  only line).
 - **The Bash env file** (`src/bash-env-file.ts`, `claude-mod/env.sh`). A proxy-mode launch that
   carries the mod — from `clodex claude --proxy` or the wrapper with a proxy server — sets
   `CLAUDE_ENV_FILE` to `env.sh` in the materialised mod folder, which Claude Code sources before
@@ -424,9 +443,11 @@ children carry child-session markers; background pty wrappers instead lose the `
 entrypoint. Both shapes therefore keep their handed-in executable. The extension and installed CLI
 update independently: while their source artifacts differ, the wrapper deliberately launches the
 extension's bundled copy and the picker may omit clodex entries. After either channel updates,
-align the builds and re-run `clodex patch`; re-run it after favorites or patch configuration changes
-as well. Equal version labels are not enough because supported same-version distributions have
-shipped different bytes.
+below Claude Code 2.1.324, align the builds and re-run `clodex patch`; re-run it after favorites or
+patch configuration changes as well. From 2.1.324 the wrapper loads the mod into the handed-in
+binary instead, and its fallback notice never advises the patch (`wrapperFallbackAdvice`). Equal
+version labels are not enough because supported same-version distributions have shipped different
+bytes.
 
 The wrapper stays silent about that drift beyond its one output-channel line, by design: it runs on
 every spawn and must stay fast and fail-open. The loud warning lives in the two user-run commands

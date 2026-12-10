@@ -2,8 +2,11 @@ import { describe, it, expect } from 'vitest';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { classifyBunJavaScript } from '../src/bun-aot.js';
 import {
   listBunModuleNames,
+  readBunJavaScriptModuleLengths,
+  readBunJavaScriptModules,
   readBunModuleTable,
   tweakccRecognizesModuleName,
 } from '../src/bun-module-table.js';
@@ -154,5 +157,72 @@ describe('Bun module table reader', () => {
     ]) {
       expect(tweakccRecognizesModuleName(name)).toBe(false);
     }
+  });
+});
+
+describe('readBunJavaScriptModuleLengths', () => {
+  const FIXTURES: Record<string, Buffer> = {
+    'a JavaScript build': Buffer.concat([Buffer.from('container'), buildBunBlob([
+      { name: '/$bunfs/root/chunk.js', contents: 'export const x = 1' },
+      { name: '/$bunfs/root/cli', contents: 'import "./chunk.js"' },
+      { name: '/$bunfs/root/image-processor.node', contents: 'native helper', loader: 10 },
+    ], { entryPointId: 1 })]),
+    'one non-empty module among empty ones': Buffer.concat([Buffer.from('container'), buildBunBlob([
+      { name: '/$bunfs/root/cli', contents: '' },
+      { name: '/$bunfs/root/chunk-a.js', contents: 'x' },
+    ])]),
+    'an AOT build with an asset': Buffer.concat([Buffer.from('container'), buildBunBlob([
+      { name: 'B:/~BUN/root/cli', contents: '' },
+      { name: 'B:/~BUN/root/chunk-a.js', contents: '' },
+      { name: 'B:/~BUN/root/mermaid.min.js', contents: 'vendored', loader: 10 },
+    ])]),
+    'a file with no module table': Buffer.from('this is not a bun binary at all'.repeat(100)),
+  };
+
+  for (const [label, bytes] of Object.entries(FIXTURES)) {
+    it(`reports the same modules and lengths as the full reader, and the same AOT verdict: ${label}`, () => {
+      withBinary(bytes, path => {
+        const full = readBunJavaScriptModules(path);
+        const lengths = readBunJavaScriptModuleLengths(path);
+        expect(lengths).toEqual(full && full.map(({ index, name, byteLength }) => ({ index, name, byteLength })));
+        expect(classifyBunJavaScript(lengths, 0)).toEqual(classifyBunJavaScript(full, 0));
+      });
+    });
+  }
+
+  it('rejects, in both readers, an empty JavaScript payload whose offset lies beyond the blob', () => {
+    // Every name, loader and length is valid, so only the payload's own bounds check can refuse
+    // it; without that check an empty payload is never read, and the table would pass for AOT.
+    const blob = buildBunBlob([
+      { name: 'B:/~BUN/root/cli', contents: '' },
+      { name: 'B:/~BUN/root/chunk-a.js', contents: '' },
+    ]);
+    const offsetsAt = blob.length - (32 + BUN_TRAILER.length);
+    const blobAt = offsetsAt - Number(blob.readBigUInt64LE(offsetsAt));
+    const structBytes = 52;
+    const contentsAt = blobAt + blob.readUInt32LE(offsetsAt + 8) + structBytes + 8;
+    expect(blob.readUInt32LE(contentsAt + 4)).toBe(0);
+    blob.writeUInt32LE(0xfffffff0, contentsAt);
+    withBinary(Buffer.concat([Buffer.from('container'), blob]), path => {
+      expect(readBunModuleTable(path)?.names).toEqual(['B:/~BUN/root/cli', 'B:/~BUN/root/chunk-a.js']);
+      expect(readBunModuleTable(path)?.contents[1]).toEqual({ offset: 0xfffffff0, length: 0 });
+      expect(readBunJavaScriptModules(path)).toBeNull();
+      expect(readBunJavaScriptModuleLengths(path)).toBeNull();
+      expect(classifyBunJavaScript(readBunJavaScriptModuleLengths(path), 0).aotCompiled).toBe(false);
+    });
+  });
+
+  it('calls only the all-empty build AOT', () => {
+    const verdicts = Object.fromEntries(Object.entries(FIXTURES).map(([label, bytes]) => {
+      let aot = false;
+      withBinary(bytes, path => { aot = classifyBunJavaScript(readBunJavaScriptModuleLengths(path), 0).aotCompiled; });
+      return [label, aot];
+    }));
+    expect(verdicts).toEqual({
+      'a JavaScript build': false,
+      'one non-empty module among empty ones': false,
+      'an AOT build with an asset': true,
+      'a file with no module table': false,
+    });
   });
 });

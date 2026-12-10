@@ -18,6 +18,7 @@ export type WrapperTargetReason =
 export interface WrapperTargetDecision {
   path: string;
   reason: WrapperTargetReason;
+  /** What happened, without a remedy: the wrapper adds one with `withFallbackAdvice`. */
   notice?: string;
 }
 
@@ -120,8 +121,20 @@ function fallbackNotice(
   const version = claudeVersion ? ` for patched Claude ${claudeVersion}` : '';
   return `clodex-claude: running ${JSON.stringify(handedInPath)} because ${detail}${version}; `
     + `the patched install ${JSON.stringify(candidatePath)} was not selected, so clodex model-picker `
-    + `entries may be absent; manifest=${JSON.stringify(manifestPath)}; align the VS Code and Claude `
-    + 'Code builds, then run `clodex patch` again.';
+    + `entries may be absent; manifest=${JSON.stringify(manifestPath)}`;
+}
+
+/**
+ * The fallback notice's remedy where the patch is still the answer: a Claude Code below the mod's
+ * floor. The wrapper chooses the remedy (`wrapperFallbackAdvice`), because only it knows the mod
+ * switch and the launched binary's version.
+ */
+export const WRAPPER_FALLBACK_PATCH_ADVICE = 'align the VS Code and Claude Code builds, then run '
+  + '`clodex patch` again.';
+
+/** The fallback notice as said: the remedy after it, or a full stop where there is none to give. */
+export function withFallbackAdvice(notice: string, advice: string | null): string {
+  return advice === null ? `${notice}.` : `${notice}; ${advice}`;
 }
 
 function fallback(
