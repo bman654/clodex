@@ -93,8 +93,9 @@ point at a closed port), and puts the gate's `security`/`open`/`xdg-open` stand-
 Before each launch the gate resolves all three in that launch's own environment and stops unless
 each is the stand-in; a missing stand-in stops it at setup. On macOS Claude Code asks `security` for
 credentials at startup, which with a scratch home would show a "Keychain Not Found" dialog per
-launch; each launch logs its stand-in calls to a file of its own, and the gate stops if that launch
-made none. Every process runs in its own process group, killed when it ends, when it times out, and
+launch; each launch logs its stand-in calls to a file of its own. If a launch made none, no further
+launch starts: the gate ends there with that leg failed (exit 1), since a Claude Code that never
+asked for credentials either failed before it got that far or read them some other way. Every process runs in its own process group, killed when it ends, when it times out, and
 when the gate exits or is interrupted. It never uses port 17645, so a running `clodex server` is
 unaffected.
 

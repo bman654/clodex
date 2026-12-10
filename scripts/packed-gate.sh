@@ -136,8 +136,9 @@ if [ -n "$FROM_COMMIT" ]; then
   git -C "$REPO_DIR" archive "$REV" | tar -x -C "$SCRATCH/src" || die 'git archive failed'
   # The build gets the same bare environment as npm, plus where corepack keeps pnpm and pnpm keeps
   # its store, so nothing is downloaded again. --ignore-scripts: `prepare` is husky, and pnpm builds
-  # no dependency scripts here.
-  BUILD_PATH="$(dirname "$(command -v pnpm)"):$BUILD_PATH"
+  # no dependency scripts here. pnpm's folder goes last: it can hold another `node` (Homebrew's),
+  # which must not shadow the one the gate runs under.
+  BUILD_PATH="$BUILD_PATH:$(dirname "$(command -v pnpm)")"
   BUILD_ENV_EXTRA=(
     "COREPACK_HOME=${COREPACK_HOME:-$HOME/.cache/node/corepack}"
     "COREPACK_ENABLE_DOWNLOAD_PROMPT=0"

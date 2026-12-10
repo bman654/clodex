@@ -83,12 +83,27 @@ claude_launch() {
 }
 
 # after_launch HOME_DIR NAME LABEL: the launch exited 0 with a successful result, and (macOS) it
-# was the shim that answered for the keychain. Stops the gate when it was not.
+# was the shim that answered for the keychain. When it was not, no further Claude Code may start,
+# so the run ends there: a failed verdict (end_run_early), not a setup error. The cause is either a
+# Claude Code or launcher that failed before it read credentials, or one that read them some other
+# way; both are the release under test's doing, and both need a person.
 after_launch() {
   check "$3: exited 0 with a result" 'exit status 0 and a successful stream-json result' -- launch_succeeded "$1" "$2"
   if ! check "$3: keychain shim in use" 'this launch called the `security` shim (macOS)' -- shim_in_use "$1" "$2"; then
-    die 'Claude Code did not reach the `security` shim: stopping before another launch'
+    log 'Claude Code did not reach the `security` shim: no further launch'
+    end_run_early
   fi
+}
+
+# end_run_early: end the current leg with what it has recorded, write the summary (it fails: the leg
+# that called this recorded a failure) and exit 1. Legs not yet begun are not run, so the summary
+# covers only legs that ended.
+end_run_early() {
+  local extra=${LEG_EXTRA:-}
+  [ -n "$extra" ] || extra='{}'
+  leg_end "$extra"
+  write_summary "$SOURCE_JSON"
+  exit 1
 }
 
 # claude_version CLAUDE ROOT: CLAUDE_VERSION, the binary's version line, from a launch like any
@@ -111,6 +126,7 @@ mod_leg() { # INDEX CLAUDE
   version=$CLAUDE_VERSION
   local extra
   extra="$(jq -nc --arg c "$claude" --arg v "$version" --arg id "$MOD_ID" '{claude: {path: $c, version: $v}, modBuildId: $id}')"
+  LEG_EXTRA=$extra
   check 'claude --version' "the binary answers its version: '$version'" -- test -n "$version"
   if [ -z "$MOD_ID" ]; then
     record 'structural leg' fail 'the structural leg found no usable mod; nothing to launch'
@@ -197,6 +213,7 @@ skew_leg() { # CLAUDE PREVIOUS_VERSION
   claude_version "$claude" "$root"
   version=$CLAUDE_VERSION
   extra="$(jq -nc --arg c "$claude" --arg v "$version" --arg p "$previous" '{claude: {path: $c, version: $v}, previous: $p}')"
+  LEG_EXTRA=$extra
   if ! check 'claude --version' "the binary answers its version: '$version'" -- test -n "$version"; then
     leg_end "$extra"
     return
