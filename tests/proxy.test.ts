@@ -602,9 +602,8 @@ describe('catalog model aliases', () => {
   });
 
   it('does not echo the requested id when the request fell back to the default route', async () => {
-    // The alias did not resolve, so the default route answered. Echoing the
-    // requested id here would report a model the request never reached, and
-    // patched Claude Code keys its context window off that id.
+    // A stock Claude id has no route here, so the default route answered.
+    // Echoing the requested id would report a model the request never reached.
     const defaultRoute: ProxyRoute = {
       aliasId: 'anthropic-test-provider__default-model',
       realModelId: 'default-model',
@@ -624,7 +623,7 @@ describe('catalog model aliases', () => {
     const handle = await startProxyCatalog([defaultRoute], defaultRoute.aliasId, false);
     try {
       const res = await postToProxy(handle.port, handle.token, {
-        model: 'some-unconfigured-model',
+        model: 'claude-haiku-5-5',
         max_tokens: 100,
         messages: [{ role: 'user', content: 'hi' }],
         stream: false,
@@ -636,7 +635,23 @@ describe('catalog model aliases', () => {
       // The response reports what actually answered, not what was asked for.
       const body = JSON.parse(res.body) as { model: string };
       expect(body.model).toBe('default-model');
-      expect(body.model).not.toBe('some-unconfigured-model');
+      expect(body.model).not.toBe('claude-haiku-5-5');
+
+      // Only a stock Claude id falls back. A bare unknown name, and an alias-shaped
+      // `claude-` name, are refused without reaching the default route.
+      for (const model of ['some-unconfigured-model', 'claude-review']) {
+        const refused = await postToProxy(handle.port, handle.token, {
+          model,
+          max_tokens: 100,
+          messages: [{ role: 'user', content: 'hi' }],
+          stream: false,
+        });
+        expect(refused.status, model).toBe(400);
+        expect(JSON.parse(refused.body).error.message).toBe(
+          `clodex does not serve '${model}': no model or alias by that name is configured (the alias may have been removed). Run \`clodex models --list\`.`,
+        );
+      }
+      expect(fetchMock).toHaveBeenCalledOnce();
     } finally {
       handle.close();
     }

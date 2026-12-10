@@ -286,6 +286,22 @@ Manage favorite models (max 20) and short aliases. Favorites feed the endpoint-m
 | `--json` | Print resolved metadata for saved favorites as JSON (ids, aliases, context stop and windows, output limit, pricing boundary, effort levels). A model saved under several aliases lists them all in `aliases`, in saved order; `alias` is the first. Diagnostics go to stderr so stdout stays parseable |
 | `--help`, `--version` | Help / version |
 
+Alias names may not be Claude's own model words (`opus`, `haiku`, …) or look like an Anthropic
+model id (`claude-opus-9`); a name like `claude-review` is fine. An alias saved before this rule
+keeps working.
+
+If you remove an alias that a session or agent still uses, clodex refuses requests for it with
+"clodex does not serve '…'" instead of answering them with another model. In the default proxy
+mode a removed name that starts with `claude-` goes to Anthropic, which refuses it. A
+`clodex claude --endpoint` launch of one model serves your aliases for that model and refuses an
+alias for any other model, saying it is configured but this launch serves only the one model.
+
+clodex also refuses an agent whose prompt begins with a `[model: …]` routing tag that nothing in
+the session acted on, including a near miss such as `[Model: sol]` or `[model: sol] please`,
+rather than run it on another model. If you typed such a line by accident, reword it. The tag is
+the first line that is not blank, and it counts only when it starts in the first column: an indented
+code sample such as `    [model: string]` is ordinary prompt text.
+
 #### Daybreak aliases
 
 OpenAI's [Daybreak](https://developers.openai.com/api/docs/guides/daybreak) cybersecurity access
@@ -433,7 +449,7 @@ version rejections. Update clodex to a release supporting the required version t
 available again. Saved favorites and aliases are preserved but unavailable while their models
 are hidden: a patched model picker can still list them, and choosing one gets an error from
 clodex instead of reaching OpenAI ("model route … is unavailable" in the default proxy mode,
-"Unknown model" in endpoint mode). Older caches without this metadata need a refresh for newly
+"clodex does not serve …" from `clodex server --endpoint`). Older caches without this metadata need a refresh for newly
 discovered models. Known built-in models use their seeded minimums when absent from the cache
 and their seeded flags when discovery omits them. Models not using Responses-Lite do not send
 this version header and are not hidden by this check. This check does not establish your

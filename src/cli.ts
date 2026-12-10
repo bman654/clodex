@@ -27,7 +27,7 @@ import { loadRegistry } from './registry/io.js';
 import { projectProviderCachedModels } from './registry/materialize.js';
 import { needsFirstRunSetup, runFirstRunWizard } from './first-run.js';
 import { MAX_MODEL_CATALOG } from './constants.js';
-import { startProxy, startProxyCatalog } from './proxy.js';
+import { singleModelProxyRoute, startProxyCatalog } from './proxy.js';
 import { CONTEXT_GUARD_HELP_BODY, CONTEXT_GUARD_HELP_TITLE } from './context-guard.js';
 import type { ProxyHandle, ProxyModelAlias, ProxyRoute } from './proxy.js';
 import {
@@ -35,7 +35,7 @@ import {
   makeRouteResolver,
   oauthRouteRefreshToken,
   resolveCatalogModelAliases,
-  singleModelDaybreakAliases,
+  singleModelAliases,
   singleModelSdkRoute,
 } from './catalog.js';
 import { endpointServerAnswersModelId, runServerCommand } from './server/index.js';
@@ -775,6 +775,30 @@ export function reportInactiveCatalogAliases(modelAliases: ProxyModelAlias[]): v
     `${warningLines.length} saved model alias${warningLines.length === 1 ? '' : 'es'} inactive. `
     + 'Saved entries were preserved.\n'
     + warningLines.join('\n'),
+  );
+}
+
+/**
+ * The private gateway of a one-model `clodex claude --endpoint` launch, translated or
+ * Anthropic-format. Both go through here so neither can start without the saved aliases: an alias
+ * for the launched model is served on it, and one for another model is refused as configured but
+ * not served, never answered by the launch model.
+ */
+function startSingleModelGateway(
+  route: ProxyRoute,
+  savedAliases: unknown,
+  providerId: string,
+  modelId: string,
+  trace: boolean,
+): Promise<ProxyHandle> {
+  return startProxyCatalog(
+    [route],
+    route.aliasId,
+    trace,
+    undefined,
+    undefined,
+    undefined,
+    singleModelAliases(savedAliases, route, { providerId, modelId }),
   );
 }
 
@@ -1679,10 +1703,9 @@ export async function runClaudeCommand(parsed: ParsedArgs): Promise<number> {
     // The passthrough proxy owns upstream authentication for OAuth and strips it
     // entirely for explicitly anonymous Anthropic endpoints.
     try {
-      proxyHandle = await startProxy(
+      const route = singleModelProxyRoute(
         selectedModel.baseUrl ?? 'https://api.anthropic.com',
         selectedModel.id,
-        trace,
         selectedModel.contextWindow,
         {
           providerId: activeProvider.id,
@@ -1697,6 +1720,7 @@ export async function runClaudeCommand(parsed: ParsedArgs): Promise<number> {
         },
         launchApiKey ?? '',
       );
+      proxyHandle = await startSingleModelGateway(route, prefs.modelAliases, activeProvider.id, selectedModel.id, trace);
       if (!isAgentStdoutMode()) p.log.info(`Anthropic proxy started on port ${proxyHandle.port}`);
     } catch (err) {
       p.log.error(`Failed to start Anthropic proxy: ${err instanceof Error ? err.message : String(err)}`);
@@ -1720,19 +1744,7 @@ export async function runClaudeCommand(parsed: ParsedArgs): Promise<number> {
   } else {
     try {
       const route = singleModelSdkRoute(activeProvider, selectedModel, launchApiKey ?? '');
-      proxyHandle = await startProxyCatalog(
-        [route],
-        route.aliasId,
-        trace,
-        undefined,
-        undefined,
-        undefined,
-        singleModelDaybreakAliases(
-          prefs.modelAliases,
-          route,
-          { providerId: activeProvider.id, modelId: selectedModel.id },
-        ),
-      );
+      proxyHandle = await startSingleModelGateway(route, prefs.modelAliases, activeProvider.id, selectedModel.id, trace);
       if (!isAgentStdoutMode()) {
         p.log.info(
           `SDK adapter proxy started on port ${proxyHandle.port}` +

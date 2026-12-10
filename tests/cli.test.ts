@@ -4,7 +4,7 @@ import * as p from '@clack/prompts';
 import { parseArgs, rootHelpText, claudeHelpText, serverHelpText, modelsHelpText, patchHelpText, installVscodeLauncherHelpText, main, runClaudeCommand } from '../src/cli.js';
 import { VERSION } from '../src/constants.js';
 import { fetchProviderCatalog, resolveLocalProviderApiKey, selectionWarningAlreadyPrinted } from '../src/provider-catalog.js';
-import { startProxy } from '../src/proxy.js';
+import { startProxyCatalog } from '../src/proxy.js';
 import { launchClaude } from '../src/launch.js';
 
 vi.mock('../src/launch.js', async importOriginal => {
@@ -18,7 +18,7 @@ vi.mock('../src/launch.js', async importOriginal => {
 
 vi.mock('../src/proxy.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../src/proxy.js')>();
-  return { ...actual, startProxy: vi.fn() };
+  return { ...actual, startProxyCatalog: vi.fn(actual.startProxyCatalog) };
 });
 
 vi.mock('../src/first-run.js', async importOriginal => {
@@ -430,7 +430,7 @@ describe('main dispatch', () => {
     const close = vi.fn();
     vi.mocked(fetchProviderCatalog).mockResolvedValue(catalog);
     vi.mocked(resolveLocalProviderApiKey).mockResolvedValue('opencode-api-key');
-    vi.mocked(startProxy).mockResolvedValue({ port: 43123, token: 'proxy-token', close });
+    vi.mocked(startProxyCatalog).mockResolvedValueOnce({ port: 43123, token: 'proxy-token', close });
     vi.mocked(launchClaude).mockResolvedValue(0);
 
     const code = await runClaudeCommand(parseArgs([
@@ -441,17 +441,22 @@ describe('main dispatch', () => {
     ]));
 
     expect(code).toBe(0);
-    expect(startProxy).toHaveBeenCalledWith(
-      'https://api.opencode.ai',
-      'opencode-go/qwen3.8-max',
-      false,
-      undefined,
-      expect.objectContaining({
+    // One route to the provider, plus the saved aliases (none here) like every one-model launch.
+    expect(startProxyCatalog).toHaveBeenCalledWith(
+      [expect.objectContaining({
+        aliasId: 'opencode-go/qwen3.8-max',
+        upstreamUrl: 'https://api.opencode.ai',
+        apiKey: 'opencode-api-key',
         authType: 'api',
         modelFormat: 'anthropic',
         compatibility,
-      }),
-      'opencode-api-key',
+      })],
+      'opencode-go/qwen3.8-max',
+      false,
+      undefined,
+      undefined,
+      undefined,
+      [],
     );
     expect(launchClaude).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -495,7 +500,7 @@ describe('main dispatch', () => {
     ]));
 
     expect(code).toBe(0);
-    expect(startProxy).not.toHaveBeenCalled();
+    expect(startProxyCatalog).not.toHaveBeenCalled();
     expect(launchClaude).toHaveBeenCalledWith(
       expect.objectContaining({
         ANTHROPIC_BASE_URL: 'https://api.anthropic.com',

@@ -5,6 +5,7 @@ import {
   formatGatewayAnthropicModels,
   formatOpenAIModels,
   gatewayDisplayName,
+  gatewayProviderId,
   supportsDirectOpenAIChatCompletions,
   type GatewayModelOptions,
   type ModelCatalog,
@@ -28,6 +29,9 @@ import { oauthRefreshFailureMessage } from '../oauth/refresh-http.js';
 import { chatGptPlanTerminalCode, withChatGptPlanErrorHint } from '../chatgpt-plan-errors.js';
 import { reportPricingBoundaryCrossing } from '../pricing-boundary.js';
 import { routeUnavailableMessage } from '../route-unavailable.js';
+import { routeIdentityKey, routeUnavailableRefusal, tagBackstopRefusal, unservedModelMessage } from '../model-refusals.js';
+import { unservedModelText } from '../../claude-mod/hooks/tag.js';
+import type { AnthropicMessagesEndpoint } from '../anthropic-endpoints.js';
 import {
   injectClaudeCodeBillingSystemLine,
   injectClaudeIdentity,
@@ -306,7 +310,20 @@ async function handleAnthropicMessages(
     return;
   }
 
-  const model = lookupModel(res, options.catalog, body.model);
+  // An agent whose prompt still opens with a model tag was routed by nothing; refuse it before
+  // the passthrough/translated split.
+  const backstop = tagBackstopRefusal(body, 'messages', req.headers, id => {
+    // The catalog's own lookup: a Daybreak alias resolves to a copy carrying its program.
+    const model = options.catalog.get(id);
+    return model && routeIdentityKey(`${gatewayProviderId(model)}:${model.id}`, model.accessPrograms);
+  });
+  if (backstop) {
+    plog(`tagged agent request refused: model=${body.model}`);
+    sendJson(res, 400, { type: 'error', error: { type: 'invalid_request_error', message: backstop } });
+    return;
+  }
+
+  const model = lookupModel(res, options.catalog, body.model, { endpoint: 'messages', headers: req.headers });
   if (!model) {
     plog(`model not found: ${body.model}`);
     return;
@@ -652,7 +669,7 @@ async function handleAnthropicCountTokens(
     return;
   }
 
-  const model = lookupModel(res, options.catalog, body.model);
+  const model = lookupModel(res, options.catalog, body.model, { endpoint: 'count_tokens', headers: req.headers });
   if (!model) {
     plog(`model not found: ${body.model}`);
     return;
@@ -955,7 +972,18 @@ function refuseNonClaudeCodeSiwc(
   return true;
 }
 
-function lookupModel(res: ServerResponse, catalog: ModelCatalog, modelId: unknown): ServerModelInfo | null {
+/** The Anthropic-format request a refusal answers; absent for OpenAI-format clients. */
+interface AnthropicRefusalContext {
+  endpoint: AnthropicMessagesEndpoint;
+  headers: IncomingMessage['headers'];
+}
+
+function lookupModel(
+  res: ServerResponse,
+  catalog: ModelCatalog,
+  modelId: unknown,
+  anthropic?: AnthropicRefusalContext,
+): ServerModelInfo | null {
   if (typeof modelId !== 'string') {
     sendJson(res, 400, { error: { message: 'Request body must include a model string' } });
     return null;
@@ -964,9 +992,17 @@ function lookupModel(res: ServerResponse, catalog: ModelCatalog, modelId: unknow
   const model = catalog.get(modelId);
   if (!model) {
     const refusal = catalog.refusal?.(modelId);
-    sendJson(res, 400, {
-      error: { message: refusal ? routeUnavailableMessage(modelId, refusal) : `Unknown model: ${modelId}` },
-    });
+    let message: string;
+    if (refusal) {
+      message = anthropic
+        ? routeUnavailableRefusal(modelId, refusal, anthropic.endpoint, anthropic.headers)
+        : routeUnavailableMessage(modelId, refusal);
+    } else {
+      message = anthropic
+        ? unservedModelMessage(modelId, anthropic.endpoint, anthropic.headers)
+        : unservedModelText(modelId);
+    }
+    sendJson(res, 400, { error: { message } });
     return null;
   }
 

@@ -1,18 +1,10 @@
 import type { ModelAlias } from './types.js';
 import { stripOneMContextSuffix } from './context-model-id.js';
+import { CLAUDE_MODEL_WORDS, isStockClaudeId } from '../claude-mod/hooks/tag.js';
 
 const MODEL_ALIAS_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
-// Derived from Claude Code v2.1.220's built-in model resolver and sentinels.
-const RESERVED_MODEL_ALIASES = new Set([
-  'sonnet',
-  'opus',
-  'haiku',
-  'fable',
-  'best',
-  'default',
-  'opusplan',
-  'inherit',
-]);
+// Claude Code's built-in model words and sentinels.
+const RESERVED_MODEL_ALIASES = new Set(CLAUDE_MODEL_WORDS);
 
 export interface NormalizedModelAliases {
   aliases: ModelAlias[];
@@ -238,6 +230,12 @@ export function parseModelAliasAssignment(value: string): ModelAlias | { error: 
   }
   if (isReservedModelAlias(name)) {
     return { error: 'That alias name is reserved by the client.' };
+  }
+  // An Anthropic-shaped name would be answered by the launch model on an endpoint launch once the
+  // alias is removed, instead of being refused. Only new aliases are checked: one already saved
+  // keeps loading and routing.
+  if (isStockClaudeId(name)) {
+    return { error: 'That alias name is reserved: it has the shape of an Anthropic model id.' };
   }
 
   const rawTarget = value.slice(separator + 1).trim();

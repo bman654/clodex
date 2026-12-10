@@ -269,7 +269,7 @@ describe('the per-launch endpoint gateway', () => {
   it('gates messages and count_tokens on the client, for ids, aliases and the default fallback', async () => {
     await withCatalog(0, async (port, token, [siwcId, codexId]) => {
       const auth = { 'x-api-key': token };
-      for (const model of [siwcId!, 'sol', 'unknown-model-falls-back-to-default']) {
+      for (const model of [siwcId!, 'sol', 'claude-haiku-5-5']) {
         expect((await request(port, 'POST', '/v1/messages', { ...auth, ...uaHeaders('curl/8.7.1') }, messages(model))).status).toBe(403);
         expect((await request(port, 'POST', '/v1/messages/count_tokens', { ...auth }, messages(model))).status).toBe(403);
         expect((await request(port, 'POST', '/v1/messages', { ...auth, ...uaHeaders(CLAUDE_CODE_UA) }, messages(model))).status).toBe(200);

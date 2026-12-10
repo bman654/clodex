@@ -50,6 +50,22 @@ describe('model aliases', () => {
     }
   });
 
+  it('refuses to create an alias shaped like an Anthropic model id, but still loads a saved one', () => {
+    // Removed, such an alias would be answered by an endpoint launch's own model, not refused.
+    for (const name of ['claude-opus-9', 'Claude-Haiku-5-5', 'claude-3-5-sonnet', 'claude-mythos-preview']) {
+      expect(parseModelAliasAssignment(`${name}=clodex:provider:model`), name).toEqual({
+        error: 'That alias name is reserved: it has the shape of an Anthropic model id.',
+      });
+    }
+    expect(parseModelAliasAssignment('claude-review=clodex:provider:model')).toEqual({
+      name: 'claude-review', providerId: 'provider', modelId: 'model',
+    });
+
+    const saved = normalizeModelAliases([{ name: 'claude-opus-9', providerId: 'provider', modelId: 'model' }]);
+    expect(saved.rejections).toEqual([]);
+    expect(saved.aliases).toEqual([{ name: 'claude-opus-9', providerId: 'provider', modelId: 'model' }]);
+  });
+
   it('collapses equivalent case variants and rejects ambiguous collisions', () => {
     const normalized = normalizeModelAliases([
       { name: 'LuNa', providerId: 'one', modelId: 'model-a' },

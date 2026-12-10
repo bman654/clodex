@@ -13,6 +13,7 @@ import {
 } from './model-aliases.js';
 import { isSdkMigratedNpm } from './provider-factory.js';
 import { resolveAliasDaybreak } from './daybreak.js';
+import { quote } from '../claude-mod/hooks/tag.js';
 import { aliasModelId, singleModelProxyRoute } from './proxy.js';
 import type { ProxyModelAlias, ProxyRoute } from './proxy.js';
 import type {
@@ -175,35 +176,26 @@ export function resolveCatalogModelAliases(
 }
 
 /**
- * Daybreak aliases for a single-model launch. That launch answers every model id
- * it does not know with its one model, so without these entries a Daybreak alias
- * would be served without its program. An alias for the launched model gets its
- * program (or its refusal); one for any other model is refused, and so is a
- * saved name that normalization rejected while it asked for Daybreak in any
- * form (conflicting duplicates, a non-boolean `daybreak`).
- * Other aliases keep the single-model fallback they always had.
+ * Saved aliases for a single-model launch. An alias for the launched model is served on it, with
+ * its Daybreak program (or its refusal). An alias for any other model is refused with "configured,
+ * but this launch serves only <model>", and a saved name normalization rejected is refused with
+ * its reason, so neither reads as an alias that does not exist. Stock Claude ids still ride the
+ * launch's single-model fallback.
  */
-export function singleModelDaybreakAliases(
+export function singleModelAliases(
   modelAliases: unknown,
   route: ProxyRoute,
   target: FavoriteModel,
 ): ProxyModelAlias[] {
-  const normalized = normalizeModelAliases(modelAliases);
-  const daybreakNames = new Set([
-    ...normalized.aliases.filter(alias => alias.daybreak).map(alias => alias.name),
-    ...normalized.rejected
-      .filter(alias => alias.daybreak !== undefined && alias.daybreak !== false)
-      .map(alias => canonicalModelAliasName(alias.name)),
-  ]);
-  if (daybreakNames.size === 0) return [];
   const resolveRoute = (providerId: string, modelId: string) => (
     providerId === target.providerId && modelId === target.modelId ? route : undefined
   );
   return resolveCatalogModelAliases(modelAliases, resolveRoute, [route])
-    .filter(alias => daybreakNames.has(alias.name))
     .map(alias => (
       alias.unavailableReason === 'target unavailable'
-        ? { ...alias, unavailableReason: `this launch serves only ${modelAliasTarget(target)}` }
+        // The launch id is quoted on its own, so an id carrying a phrase Claude Code classifies
+        // errors by drops only itself from the refusal, not the explanation.
+        ? { ...alias, unavailableReason: `it is configured, but this launch serves only ${quote(modelAliasTarget(target))}` }
         : alias
     ));
 }

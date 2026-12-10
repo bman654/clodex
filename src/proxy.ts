@@ -12,7 +12,14 @@ import {
   stripOneMContextSuffix,
 } from './context-model-id.js';
 import { reportPricingBoundaryCrossing } from './pricing-boundary.js';
-import { routeUnavailableMessage } from './route-unavailable.js';
+import {
+  routeIdentityKey,
+  routeUnavailableRefusal,
+  tagBackstopRefusal,
+  unservedModelMessage,
+  type RouteIdentity,
+} from './model-refusals.js';
+import { passesWithoutRoute } from '../claude-mod/hooks/tag.js';
 import type { AccessPrograms, CyberAccessProgram } from './daybreak.js';
 import {
   getProxyDebugLogPath,
@@ -357,6 +364,30 @@ export async function startProxyCatalog(
     }
   }
   const defaultRoute = lookupRoute(byAlias, defaultAliasId) ?? routes[0]!;
+  /** A configured clodex id or alias this launch cannot serve: refused, never answered by fallback. */
+  const isConfiguredButUnavailable = (id: string): boolean => {
+    const key = normalizeRouteLookupId(id);
+    return key.startsWith('clodex:') || configuredAliasNames.has(key);
+  };
+  /**
+   * The route a request for `id` is served on: its own, or the launch model's when `id` is a Claude
+   * id with no route (an agent run on `haiku` goes out as claude-haiku-…). `undefined` when the
+   * request is refused. The request path below makes the same three decisions in the same order.
+   */
+  const servingRoute = (id: string): ProxyRoute | undefined => {
+    const route = lookupRoute(byAlias, id);
+    if (route) return route;
+    if (isConfiguredButUnavailable(id)) return undefined;
+    return passesWithoutRoute('endpoint', normalizeRouteLookupId(id)) ? defaultRoute : undefined;
+  };
+  // The tag backstop compares a follow-up's tag with the model the agent runs on by the route each
+  // is actually served on, the launch-model fallback included: a native Haiku agent on a one-model
+  // Qwen launch runs on Qwen, so a follow-up tagged for Qwen names its own model. A Daybreak alias's
+  // copy carries its program, so it is a different route from its plain target.
+  const routeIdentity: RouteIdentity = id => {
+    const route = servingRoute(id);
+    return route && routeIdentityKey(route.aliasId, route.accessPrograms);
+  };
 
   const plog = makeProxyLog(debug, debugLogPath);
   const contextGuardMode = loadContextGuardMode(message => plog(message));
@@ -427,6 +458,15 @@ export async function startProxyCatalog(
         return;
       }
 
+      // An agent whose prompt still opens with a model tag was routed by nothing; refuse it
+      // before any route, the launch-model fallback included, can answer it.
+      const backstop = tagBackstopRefusal(anthropicBody, messagesEndpoint, req.headers, routeIdentity);
+      if (backstop) {
+        plog(() => `tagged agent request refused: model=${anthropicBody.model}`);
+        anthropicError(res, 400, backstop);
+        return;
+      }
+
       const originalModel = anthropicBody.model;
       const clientWantsStream = Boolean(anthropicBody.stream);
       const relayRequestIdRaw = req.headers['x-relay-request-id'];
@@ -437,19 +477,33 @@ export async function startProxyCatalog(
         ? lookupRoute(byAlias, originalModel)
         : undefined;
       const configuredModelUnavailable = typeof originalModel === 'string'
-        && (
-          normalizeRouteLookupId(originalModel).startsWith('clodex:')
-          || configuredAliasNames.has(normalizeRouteLookupId(originalModel))
-        );
+        && isConfiguredButUnavailable(originalModel);
       if (!resolvedRoute && configuredModelUnavailable) {
         anthropicError(
           res,
           400,
-          routeUnavailableMessage(
+          routeUnavailableRefusal(
             originalModel,
             unavailableAliasReasons.get(normalizeRouteLookupId(originalModel)),
+            messagesEndpoint,
+            req.headers,
           ),
         );
+        return;
+      }
+      // The launch model answers an id this launch has no route for only when it is certainly
+      // Anthropic's: an endpoint launch has no path to Anthropic, and a Claude id the session still
+      // names (an agent run on `haiku` goes out as claude-haiku-…) has to be answered by something.
+      // Anything else — a removed alias, `claude-review` included — is refused, never answered by
+      // a different model.
+      if (
+        !resolvedRoute
+        && typeof originalModel === 'string'
+        // The same key the route lookup uses, so `models/claude-haiku-5-5` passes as it did.
+        && !passesWithoutRoute('endpoint', normalizeRouteLookupId(originalModel))
+      ) {
+        plog(() => `unserved model refused: model=${originalModel}`);
+        anthropicError(res, 400, unservedModelMessage(originalModel, messagesEndpoint, req.headers));
         return;
       }
       const route = resolvedRoute ?? defaultRoute;

@@ -1,6 +1,7 @@
 // `clodex claude --endpoint --provider … --model …` (or print mode) serves ONE
-// model and answers every model id it does not know with it. A Daybreak alias
-// must not ride that fallback without its program. Runs the real launch path;
+// model and answers every stock Claude id it does not know with it. A saved alias for that
+// model is served on it (a Daybreak alias with its program); an alias for another model is
+// refused as configured but not served by this launch. Runs the real launch path;
 // the provider catalog, the child process and model generation are the seams.
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import http from 'node:http';
@@ -81,6 +82,7 @@ const SAVED_ALIASES: ModelAlias[] = [
   { name: 'blue', providerId: 'openai-oauth', modelId: 'gpt-6-luna', daybreak: true },
   { name: 'sol-blue', providerId: 'openai-oauth', modelId: 'gpt-6-sol', daybreak: true },
   { name: 'sol', providerId: 'openai-oauth', modelId: 'gpt-6-sol' },
+  { name: 'luna', providerId: 'openai-oauth', modelId: 'gpt-6-luna' },
 ];
 
 /** Launch gpt-6-luna on its own and send one request for `model` from the child. */
@@ -107,6 +109,12 @@ async function launchAndSend(
   ]));
   expect(code).toBe(0);
   return reply!;
+}
+
+function servedModelId(): unknown {
+  const model = vi.mocked(generateAnthropicResponse).mock.calls.at(-1)?.[0] as unknown as
+    { spec: { modelId?: unknown } } | undefined;
+  return model?.spec.modelId;
 }
 
 function servedProgram(): unknown {
@@ -154,8 +162,37 @@ describe('Daybreak aliases on a single-model endpoint launch', () => {
     expect(generateAnthropicResponse).not.toHaveBeenCalled();
   }, 60_000);
 
-  it('leave other aliases on the single-model fallback, without a program', async () => {
-    expect((await launchAndSend(['standard', 'daybreak_blue'], 'sol')).status).toBe(200);
+  it('leave a stock Claude id on the single-model fallback, without a program', async () => {
+    expect((await launchAndSend(['standard', 'daybreak_blue'], 'claude-haiku-5-5')).status).toBe(200);
     expect(servedProgram()).toBeUndefined();
+  }, 60_000);
+
+  // A saved alias for the launched model is served on it, as `main` served it.
+  it('serve a plain alias for the launched model, on that model', async () => {
+    const reply = await launchAndSend(['standard', 'daybreak_blue'], 'luna');
+    expect(reply.status).toBe(200);
+    expect(generateAnthropicResponse).toHaveBeenCalledOnce();
+    expect(servedModelId()).toBe('gpt-6-luna');
+    expect(servedProgram()).toBeUndefined();
+  }, 60_000);
+
+  // A saved alias for a model this launch does not serve is refused, not answered by the
+  // launched model, and the refusal says it exists rather than that it was removed.
+  it('refuse a plain alias for a model this launch does not serve, saying it is configured', async () => {
+    const reply = await launchAndSend(['standard', 'daybreak_blue'], 'sol');
+    expect(reply.status).toBe(400);
+    expect(reply.body.error?.message).toBe(
+      "Clodex model route 'sol' is unavailable: it is configured, but this launch serves only "
+      + 'clodex:openai-oauth:gpt-6-luna. Run `clodex models --list` to inspect saved routes and aliases.',
+    );
+    expect(reply.body.error?.message).not.toContain('removed');
+    expect(generateAnthropicResponse).not.toHaveBeenCalled();
+  }, 60_000);
+
+  it('refuse a name no alias has, saying it is not configured', async () => {
+    const reply = await launchAndSend(['standard', 'daybreak_blue'], 'gone');
+    expect(reply.status).toBe(400);
+    expect(reply.body.error?.message).toContain("clodex does not serve 'gone': no model or alias by that name is configured");
+    expect(generateAnthropicResponse).not.toHaveBeenCalled();
   }, 60_000);
 });

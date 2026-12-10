@@ -14,10 +14,67 @@ Both `clodex claude` and `clodex server` support:
 - **proxy** — selective MITM of `api.anthropic.com` (`src/http-proxy/`): Claude Code keeps its
   normal Anthropic auth; request model ids matching `clodex:{provider}:{model}`
   (`HTTP_PROXY_MODEL_PREFIX` in `src/http-proxy/routes.ts`) or saved aliases
-  (`src/model-aliases.ts`) route to OpenAI; everything else passes through untouched. Routed
+  (`src/model-aliases.ts`) route to OpenAI; any other `claude-…` id or Claude model word passes
+  through untouched, and any other id is refused locally (below). Routed
   requests go to the same per-launch gateway (`startProxyCatalog`) endpoint mode uses, and the MITM
   forwards the client's `User-Agent` with them: that gateway serves Sign in with ChatGPT (`chatgpt`)
   models to Claude Code only (`src/chatgpt-terms.ts`; see `registry-and-server.md`).
+
+### Refusals before any upstream
+
+All three Anthropic-format ingress points — `startProxyCatalog`, the MITM, and `clodex server`'s
+`/anthropic/v1/messages` — refuse two things with a 400 before choosing passthrough or
+translation. The texts and the id classes come from `claude-mod/hooks/tag.ts`, which Claude Code
+will also load as part of clodex's mod, so it imports nothing; the request-aware wording is
+`src/model-refusals.ts`.
+
+- **A model id nothing serves.** A route always wins. Without one, each gateway passes on only
+  what `passesWithoutRoute(mode, id)` allows. The MITM forwards any `claude-` id: Anthropic answers,
+  or refuses a removed `claude-…` alias with its own 404, never with another model. The private
+  endpoint answers only a *stock* Claude id (`isStockClaudeId`: `claude-<digit>…` or
+  `claude-<family>-<digit|preview>…`) with its launch model, because it has no path to Anthropic;
+  a removed alias, `claude-review` included, is refused rather than answered by a different model.
+  `clodex server --endpoint` has no fallback and refuses every unknown id. The asymmetry between
+  the MITM and the private endpoint is deliberate and pinned by tests.
+- **The tag backstop.** An agent request (`x-claude-code-agent-id`) whose own directive opens
+  with a `[model: …]` tag, well-formed or not, was routed by nothing, so it would run on whatever
+  model it names. "Opens with" means the first column of the first non-blank line, with only a
+  byte-order mark and blank lines (empty, or only spaces, tabs and `\r`) before it; a model that
+  opens a prompt with a newline still means its tag. An indented line (a Markdown code sample) is
+  prompt text, after blank lines or not. The same rule reads near misses and later messages. The
+  directive is a fork's Agent-call `prompt` (found by structure: a
+  `tool_result` paired with an `Agent` `tool_use` in the nearest earlier assistant message,
+  directly followed by a `<fork-boilerplate>` text block), otherwise the first non-reminder text
+  of `messages[0]`. It never reads quoted text or unwraps a workflow frame, so a tagged workflow
+  agent with no mod is outside its reach. Later messages to an existing agent (SendMessage, a
+  resume, the user typing to it) are read too: every text block of the latest user message, tool
+  results never. A block that is exactly one of Claude Code's delivery frames (`DELIVERY_FRAMES`:
+  the coordinator's `ous()` and the user's `trr()`, full opening and ending, bare or inside a
+  `<system-reminder>` / `<system-reminder id="…">` wrapper) gives the message it carries; any other
+  reminder is skipped; plain text is read as it is. A later message is refused only when its tag
+  names a model other than the request's wire model, compared by the gateway's own lookup
+  (`RouteIdentity`: same route and same route options, so a Daybreak alias differs from its plain
+  target). On the private endpoint that is the route each id is actually served on, the launch-model
+  fallback included, so a native `haiku` agent on a one-model Qwen launch runs on, and may be told
+  `[model: qwen]`. Not covered: a queued message Claude Code folds into a tool result's content, the
+  peer frame a subagent's SendMessage uses, and any frame Claude Code adds later.
+  `tests/tag-backstop-corpus.test.ts` scores it against hand-labelled captures from Claude Code
+  2.1.324 and 2.1.340.
+- **Refusals never echo prompt text.** Claude Code classifies an API error by substring
+  ("prompt is too long" in any case triggers compaction). A malformed tag's refusal quotes only
+  the key it appears to name; every quoted value is cut to id characters and 64 characters, and
+  `refusal()` in `tag.ts` drops the values (or falls back to a plain text) if the result still
+  holds a phrase from `CLASSIFIER_PHRASES`, which lists the phrases Claude Code 2.1.337's error
+  classifiers test. Re-derive that list when a new release changes them.
+- **A one-model endpoint launch** (`singleModelAliases`) serves every saved alias whose target is
+  the launched model, and refuses an alias for another model as "configured, but this launch
+  serves only …", never as an unknown id. Translated and Anthropic-format launches both start their
+  gateway through `startSingleModelGateway` in `src/cli.ts`, so neither can start without the
+  aliases. `tests/launch-alias-wiring.test.ts` drives every gateway-starting launch path.
+
+A refusal of a subagent's `messages` request ends "The agent was NOT started. Do not retry it on a
+different model; tell the user." Main-loop requests, token counts and OpenAI-format clients get the
+plain text.
 
 **Defaults:** `resolveBridgeMode(command, explicit, {persist})` in `src/config.ts` —
 `claudeBridgeMode`/`serverBridgeMode` prefs. An explicit `--endpoint`/`--proxy` applies to that run
