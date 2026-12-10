@@ -36,6 +36,26 @@ package → "Staged Packages" → Approve, or `npm stage approve <stage-id>` (in
 Publishing happens inside the release-please job deliberately: a tag created by the default
 `GITHUB_TOKEN` does not trigger another workflow.
 
+### When staging fails after the tag
+
+The release job tags first and stages last, so a staging failure leaves the tag and the GitHub
+Release in place with nothing on npm. v2.23.0 hit this: Sigstore answered `npm stage publish` with
+`TLOG_CREATE_ENTRY_ERROR (409) an equivalent entry already exists in the transparency log`.
+
+**"Re-run failed jobs" alone does nothing.** release-please has already labelled the release PR
+`autorelease: tagged`, so on the re-run it finds no release to create, and the staging steps run
+only on a run that created one. To stage again with the same workflow at the same commit:
+
+1. Check npm first (`npm stage list @bman654/clodex`, or the package's "Staged Packages" tab): a
+   failure late in the step may have staged the version after all.
+2. Delete the GitHub Release, **not the tag**: `gh release delete vX.Y.Z --yes`. Copy any notes you
+   added to it first; release-please recreates it with the generated changelog only.
+3. Put the release PR back to pending:
+   `gh pr edit <n> --remove-label "autorelease: tagged" --add-label "autorelease: pending"`.
+4. Re-run the failed `release` job (Actions → the run → Re-run jobs → Re-run failed jobs).
+   release-please creates the Release on the existing tag, which sets `release_created`, and the job
+   rebuilds and stages from the tag. The provenance names the original release commit.
+
 ## Before approving: the packed gate
 
 `scripts/packed-gate.sh` checks the package as npm will publish it, not the working tree: it installs
