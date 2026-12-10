@@ -144,6 +144,13 @@ holds 'clodex --help: banner, usage, exit 0' help_printed "$SCRATCH/help-ok" 0 9
 refuses 'clodex --help: the right text, exit 1' help_printed "$SCRATCH/help-ok" 1 9.9.9
 refuses 'clodex --help: an error naming clodex, exit 0' help_printed "$SCRATCH/help-crash" 0 9.9.9
 refuses 'clodex --help: another version' help_printed "$SCRATCH/help-ok" 0 9.9.8
+# As on Windows, where picocolors colours output that is not a terminal, with CRLF line ends.
+printf '\r\n\033[1mclodex\033[22m v9.9.9\r\nBridge Claude Code\r\n\r\n\033[1mUsage:\033[22m\r\n  clodex claude\r\n' > "$SCRATCH/help-colour"
+holds 'clodex --help: coloured, CRLF (Windows)' help_printed "$SCRATCH/help-colour" 0 9.9.9
+refuses '... another version, coloured' help_printed "$SCRATCH/help-colour" 0 9.9.8
+quiet_holder="$SCRATCH/quiet-holder"
+run_bounded 1 sleep 10 2> "$quiet_holder.err"
+holds "a stopped group's holder leaves nothing in COMMAND's stderr" test ! -s "$quiet_holder.err"
 
 home="$SCRATCH/home4"
 new_home "$home"

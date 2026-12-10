@@ -58,8 +58,11 @@ export interface World {
   env: Map<string, string>;
   files: Map<string, string>;
   alive: Set<number>;
-  /** The kill probe cannot run: Windows has no /bin/kill. */
-  noKill: boolean;
+  /**
+   * Where `/bin/kill` does not exist: `throws` when starting it fails, `cmd` as on Windows, where
+   * Claude Code runs it through cmd.exe and it exits 1 with cmd's "cannot find the path".
+   */
+  noKill: 'throws' | 'cmd' | undefined;
   /** Pids alive but owned by another user: kill -0 fails with EPERM. */
   otherUser: Set<number>;
   sessionModel: string | undefined;
@@ -95,7 +98,8 @@ export function engine(world: World) {
     process: {
       run: async (argv: readonly string[]) => {
         world.runs.push([...argv]);
-        if (world.noKill) throw new Error('spawn /bin/kill ENOENT');
+        if (world.noKill === 'throws') throw new Error('spawn /bin/kill ENOENT');
+        if (world.noKill === 'cmd') return { exitCode: 1, stderr: 'The system cannot find the path specified.\r\n' };
         expect(argv.slice(0, 2)).toEqual(['/bin/kill', '-0']);
         const pid = Number(argv[2]);
         if (world.alive.has(pid)) return { exitCode: 0, stderr: '' };
@@ -158,7 +162,7 @@ export interface Setup {
   bridgeText?: string;
   routes?: Record<string, Route>;
   alive?: boolean;
-  noKill?: boolean;
+  noKill?: 'throws' | 'cmd';
   env?: Record<string, string>;
   sessionModel?: string;
   settings?: Record<string, unknown>;
@@ -195,7 +199,7 @@ export function makeWorld(ownId: string, setup: Setup = {}): World {
     env,
     files,
     alive: new Set(setup.alive === false ? [] : [PID]),
-    noKill: setup.noKill ?? false,
+    noKill: setup.noKill,
     otherUser: new Set(),
     sessionModel: setup.sessionModel,
     toasts: [],

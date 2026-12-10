@@ -124,8 +124,13 @@ describe('clodex mod hooks', () => {
       await expectDeny(dead, spawnEvent('[model: sol]\ngo'), 'not running');
       expect(dead.runs).toContainEqual(['/bin/kill', '-0', String(PID)]);
 
-      const windows = m.world({ noKill: true });
+      const noKill = m.world({ noKill: 'throws' });
+      await expectRouted(noKill, spawnEvent('[model: sol]\ngo'), 'sol', 'go');
+
+      // Windows: cmd.exe runs the probe and exits 1 without saying the process is gone.
+      const windows = m.world({ noKill: 'cmd' });
       await expectRouted(windows, spawnEvent('[model: sol]\ngo'), 'sol', 'go');
+      expect(await m.describe(windows)).toContain('clodex-mod/1');
 
       const otherUser = m.world({ alive: false });
       otherUser.otherUser.add(PID);

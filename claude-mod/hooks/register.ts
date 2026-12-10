@@ -234,15 +234,17 @@ function describeText(bridge: Bridge, overrides: Overrides): string | undefined 
 // ── State ──────────────────────────────────────────────────────────────
 
 /**
- * Whether the gateway that wrote the bridge is still running. `kill -0` exits 0 for a live process
- * and fails with "Operation not permitted" for one owned by another user, which is alive too. Where
- * the probe cannot run at all (Windows has no `/bin/kill`), the bridge counts: a dead gateway then
- * shows as a connection error instead.
+ * Whether the gateway that wrote the bridge is still running. Only `kill -0` reporting that no such
+ * process exists counts as dead; a live process exits 0, and one owned by another user fails with
+ * "Operation not permitted" and is alive too. Where the probe cannot run at all the bridge counts,
+ * and a dead gateway then shows as a connection error instead. That is every Windows session:
+ * Claude Code runs `/bin/kill` through cmd.exe there, which does not fail to start but exits 1 with
+ * "The system cannot find the path specified." Reading that as "dead" refused every tag on Windows.
  */
 async function gatewayAlive($: Engine, pid: number): Promise<boolean> {
   try {
     const result = await $.process.run(['/bin/kill', '-0', String(pid)], { timeoutMs: 5000 });
-    return result.exitCode === 0 || /not permitted|EPERM/i.test(result.stderr);
+    return result.exitCode === 0 || !/no such process|ESRCH/i.test(result.stderr);
   } catch {
     return true;
   }

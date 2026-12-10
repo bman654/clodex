@@ -58,6 +58,9 @@ _group_holder() {
   # A trapped TERM ends `wait` early (status 143) while COMMAND may still be there: wait again.
   while wait "$cmd"; status=$?; [ "$status" -gt 128 ] && kill -0 "$cmd" 2>/dev/null; do :; done
   echo "$status" > "$file.tmp" && mv "$file.tmp" "$file"
+  # COMMAND's stderr file is the holder's too: keep bash's "Terminated  sleep 3600", printed when the
+  # group is stopped, out of it.
+  exec 2>/dev/null
   while :; do sleep 3600; done
 }
 
@@ -476,10 +479,19 @@ launch_succeeded() {
 # blank lines) with the installed version's banner and has the usage section.
 help_printed() {
   [ "$2" = 0 ] || { echo "exit $2" >&2; return 1; }
-  local first
-  first="$(tr -d '\r' < "$1" | grep -m1 -v '^[[:space:]]*$')"
+  local first plain
+  plain="$(plain_text < "$1")"
+  first="$(grep -m1 -v '^[[:space:]]*$' <<< "$plain")"
   [ "$first" = "clodex v$3" ] || { echo "first line '$first', want 'clodex v$3'" >&2; return 1; }
-  grep -qx 'Usage:' <(tr -d '\r' < "$1") || { echo 'no Usage: section' >&2; return 1; }
+  grep -qx 'Usage:' <<< "$plain" || { echo 'no Usage: section' >&2; return 1; }
+}
+
+# plain_text: stdin without carriage returns or SGR colour codes. picocolors colours output on
+# Windows even when it is not a terminal, so the banner there reads ESC[1mclodexESC[22m v….
+plain_text() {
+  local esc
+  esc="$(printf '\033')"
+  tr -d '\r' | sed "s/${esc}\[[0-9;]*m//g"
 }
 
 # ── The shipped mod and what launchers do with it ────────────────────────────────────────────────
