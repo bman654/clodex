@@ -80,8 +80,8 @@ CANARY_MAX_INFLIGHT_HOURS="${CANARY_MAX_INFLIGHT_HOURS:-24}"
 # stop every later run from ever testing a release.
 CANARY_BUILD_TIMEOUT="${CANARY_BUILD_TIMEOUT:-900}"
 CANARY_PATCH_TIMEOUT="${CANARY_PATCH_TIMEOUT:-1200}"
-# A lock older than this belonged to a run that died.
-CANARY_LOCK_STALE_MIN="${CANARY_LOCK_STALE_MIN:-90}"
+# CANARY_LOCK_STALE_MIN, when a held lock counts as stuck, is set once the mod leg's ceiling is
+# known: see below the libraries.
 CANARY_KEEP_LOGS="${CANARY_KEEP_LOGS:-200}"
 # How a condition that stops the canary working (a network outage, a stuck lock, no favourites) is
 # escalated: reported once when it appears, again and more loudly once it has lasted this long, then
@@ -210,6 +210,12 @@ if [ ! -f "$CANARY_MOD_LIB" ] && [ -L "${BASH_SOURCE[0]}" ]; then
 fi
 # shellcheck source=clodex-patch-canary-mod.sh
 . "$CANARY_MOD_LIB"
+
+# A lock held longer than this belongs to a run that died or hung. A healthy run must never reach
+# it, or a slow one is reported as stuck: 90 minutes covers sync, build, downloads and the patch
+# matrix, as it did before the mod leg, plus the mod leg's own ceiling and timeout(1)'s 30 s kill
+# grace, which it runs at most once (run_mod_leg). With the default 1800 s ceiling that is 121.
+CANARY_LOCK_STALE_MIN="${CANARY_LOCK_STALE_MIN:-$(( 90 + (CANARY_MOD_TIMEOUT + 30 + 59) / 60 ))}"
 
 # ---------------------------------------------------------------------- helpers
 
@@ -1768,6 +1774,10 @@ for CANDIDATE in $CANDIDATES; do
   ACTION="$(release_action "$CANDIDATE" "$PREV")"
   case "$ACTION" in
     test|mod) VERSION="$CANDIDATE"; RUN_KIND="$ACTION"; break ;;
+    "mod-after-ship "*)
+      # The lookup that made it due said the mod has shipped; the re-run pages on that, rather than
+      # on a second lookup that could fail and suppress the page again.
+      VERSION="$CANDIDATE" RUN_KIND=mod MOD_SHIPPED_PUBLISHED="${ACTION#mod-after-ship }"; break ;;
     *) log "${ACTION#skip }" ;;
   esac
 done
@@ -1781,8 +1791,13 @@ fi
 # ---- 2b. a settled release that still owes its mod verdict ----------------------------------
 # Only the mod leg runs; the patch verdict and its announcement stand. A failure that pages needs
 # the full evidence an investigation is given, so it re-opens the release for a whole re-test.
+MOD_ONLY_WORK=""
 if [ "$RUN_KIND" = mod ]; then
-  log "$VERSION is triaged ($PREV) but has no mod verdict yet — running only its mod leg"
+  if [ -n "$MOD_SHIPPED_PUBLISHED" ]; then
+    log "$VERSION's mod leg failed before clodex shipped the mod, and clodex $MOD_SHIPPED_PUBLISHED ships it — running its mod leg once more, which pages if it still fails"
+  else
+    log "$VERSION is triaged ($PREV) but owes a mod verdict — running only its mod leg"
+  fi
   sync_repo
   NODE_BIN_DIR="$(resolve_node_bin_dir)" || die "cannot find a node to run the packed gate with"
   export PATH="$NODE_BIN_DIR:$PATH"
@@ -1796,8 +1811,10 @@ if [ "$RUN_KIND" = mod ]; then
                                                     retriageReason: $why})' \
       --arg v "$VERSION" --arg why "its mod leg failed after the mod shipped"
     PREV=retriage RUN_KIND=test
-    # The whole re-test runs the mod leg again, in its own sandbox, beside the matrix.
-    rm -rf "$WORK"; WORK=""
+    # The whole re-test keeps this mod result and the commit it was found on: running the gate a
+    # second time could only swap a confirmed failure for a flaky error. Its sandbox takes over the
+    # pristine binary the failure was found with, which the investigation is pointed at.
+    MOD_ONLY_WORK="$WORK" WORK=""
   else
     slack "$(mod_notification_text "$VERSION")" || true
     KEEP_WORK="$opt_keep"
@@ -1807,7 +1824,9 @@ if [ "$RUN_KIND" = mod ]; then
 fi
 
 # ---- 3. clodex from a freshly fetched origin/main ---------------------------------------------
-sync_repo
+# Fetched once per run: a mod-only run that turned into this re-test already has its commit, and
+# its mod verdict is a verdict on that commit.
+[ -n "$MOD_ONLY_WORK" ] || sync_repo
 NODE_BIN_DIR="$(resolve_node_bin_dir)" || die "cannot find a node to build with"
 export PATH="$NODE_BIN_DIR:$PATH"
 log "node $("$NODE_BIN_DIR/node" -v) from $NODE_BIN_DIR"
@@ -1826,6 +1845,10 @@ fi
 
 FINGERPRINT_BEFORE="$(real_state_fingerprint)"
 prepare_sandbox
+if [ -n "$MOD_ONLY_WORK" ]; then
+  mv "$MOD_ONLY_WORK/mod" "$WORK/mod" 2>/dev/null || log "WARN: could not move the mod leg's binary into $WORK"
+  rm -rf "$MOD_ONLY_WORK"
+fi
 PLATFORMS_PENDING=0
 run_platform_matrix "$VERSION" "$FIRST_SEEN"
 FINGERPRINT_AFTER="$(real_state_fingerprint)"
@@ -1838,8 +1861,8 @@ if [ "$PLATFORMS_PENDING" -eq 1 ]; then
 fi
 
 # The mod leg, whatever the patch matrix found: an AOT release has nothing to patch, and that is
-# exactly where the mod is all clodex has. A --platforms run gets it only if it covers this Mac.
-MOD_STATUS=""
+# exactly where the mod is all clodex has. A --platforms run gets it only if it covers this Mac. A
+# re-test that a failing mod-only run turned into keeps that run's result (run_mod_leg).
 # grep without -q reads all of its input: with -q it can exit first, and under pipefail the writer's
 # SIGPIPE would silently skip the leg.
 if release_has_mod "$VERSION" && platform_names | grep -x "$(host_platform)" >/dev/null; then

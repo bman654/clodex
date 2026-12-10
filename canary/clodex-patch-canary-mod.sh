@@ -11,10 +11,15 @@
 # homes and its keychain/browser shim first on PATH, so nothing signs in and nothing real is touched.
 #
 # The mod leg has a verdict of its own, recorded beside the patch verdict as `.versions[v].mod`:
-#   pass   the gate exited 0
-#   fail   the gate exited 1 and wrote a summary naming what failed
-#   error  anything else (exit 2 is the gate's own setup error, 124 a timeout): a coverage hole,
-#          disclosed like the matrix's `error` legs, never a page
+#   pass   the gate exited 0 with a passing summary
+#   fail   the gate exited 1 and its summary has a failing `mod-*` leg: the mod itself broke
+#   error  anything else (exit 2 is the gate's own setup error, 124 a timeout, and a failing
+#          summary whose only failures are outside the mod legs is the gate's own environment, an
+#          npm outage say): a coverage hole, disclosed like the matrix's `error` legs, never a page
+#
+# The gate runs at most once per release in a run: a later step that wants the mod verdict (the full
+# re-test a paging mod-only run turns into) reuses the result, so a second attempt cannot replace a
+# confirmed `fail` with an `error`.
 #
 # Until a clodex release that ships the mod is published, a failing mod leg is recorded and
 # disclosed but does not page: users cannot be running it yet. From then on it is a failure exactly
@@ -28,6 +33,11 @@ CANARY_CLODEX_PKG="${CANARY_CLODEX_PKG:-@bman654/clodex}"
 # Ceiling on one packed-gate run: a build, a pack, an install and a handful of Claude Code launches
 # that each carry their own 180 s limit.
 CANARY_MOD_TIMEOUT="${CANARY_MOD_TIMEOUT:-1800}"
+
+# This run's mod result, and the release and commit it is for (see run_mod_leg).
+MOD_STATUS="" MOD_RAN_FOR=""
+# Set when this run already knows a clodex release that ships the mod is published (mod_shipped).
+MOD_SHIPPED_PUBLISHED=""
 
 # version_ge <a> <b>: a >= b for x.y.z versions. A prerelease sorts below its release. Anything that
 # does not parse is false, so a garbled version can neither start a mod leg nor count as shipped.
@@ -68,20 +78,35 @@ release_candidates() {
 # Is the mod leg owed for a release whose patch verdict is already settled? Once per release, so a
 # release recorded before the mod leg existed (an `aot-unpatchable` one, say) still gets it, and a
 # release that has it is not tested again. An `error` is a hole rather than a verdict, so it is
-# retried on the same slower cadence as a `partial` patch verdict.
+# retried on the same slower cadence as a `partial` patch verdict. A `fail` that did not page
+# because the mod had not shipped (or the lookup failed) is owed once more as soon as the mod has
+# shipped: current main may have fixed it, and if not, that result pages. Sets MOD_DUE to `once`,
+# `retry` or `after-ship`; for `after-ship`, MOD_PUBLISHED is the release that ships the mod.
 mod_leg_due() { # mod_leg_due <version>
   local mod age_h
+  MOD_DUE=""
   release_has_mod "$1" || return 1
   mod="$(state_read | jq -c --arg v "$1" '.versions[$v].mod // null')"
-  [ "$mod" != "null" ] || return 0
-  [ "$(printf '%s' "$mod" | jq -r '.status // ""')" = error ] || return 1
-  age_h=$(( ( $(now_epoch) - $(printf '%s' "$mod" | jq -r '.atEpoch // 0') ) / 3600 ))
-  [ "$age_h" -ge "$CANARY_PARTIAL_RETRY_HOURS" ]
+  if [ "$mod" = "null" ]; then MOD_DUE=once; return 0; fi
+  case "$(printf '%s' "$mod" | jq -r '"\(.status // "")/\(.paged // false)"')" in
+    error/*)
+      age_h=$(( ( $(now_epoch) - $(printf '%s' "$mod" | jq -r '.atEpoch // 0') ) / 3600 ))
+      [ "$age_h" -ge "$CANARY_PARTIAL_RETRY_HOURS" ] || return 1
+      MOD_DUE=retry ;;
+    # Not a loop: the re-run knows the mod has shipped (MOD_SHIPPED_PUBLISHED), so a `fail` from it
+    # is recorded paged and is never owed again; a `pass` or `error` is settled as any other.
+    fail/false)
+      mod_shipped || return 1
+      MOD_DUE=after-ship ;;
+    *) return 1 ;;
+  esac
 }
-
 # What this run does with <version>, given its recorded status <prev>:
 #   test         the whole release: the patch matrix and, from 2.1.324, the mod leg
 #   mod          only the mod leg: the patch verdict is settled, the mod verdict is owed
+#   mod-after-ship <published>
+#                only the mod leg, again: its failure did not page because the mod had not shipped,
+#                and <published> (a clodex release that ships it) now is
 #   skip <why>   nothing; the next candidate is considered
 release_action() { # release_action <version> <prev>
   local age_h
@@ -100,7 +125,10 @@ release_action() { # release_action <version> <prev>
     fi
     echo test; return 0
   fi
-  if mod_leg_due "$1"; then echo mod; return 0; fi
+  if mod_leg_due "$1"; then
+    if [ "$MOD_DUE" = after-ship ]; then echo "mod-after-ship $MOD_PUBLISHED"; else echo mod; fi
+    return 0
+  fi
   echo "skip $1 already triaged ($2) — nothing to do"
 }
 
@@ -108,9 +136,11 @@ release_action() { # release_action <version> <prev>
 
 # Is a clodex release that ships the mod published? Sets MOD_PUBLISHED to the newest published
 # version, or "unknown". Any doubt is "not shipped": paging on a mod nobody can install yet is the
-# failure this guards against, and a lookup error must not be what turns it on.
+# failure this guards against, and a lookup error must not be what turns it on. A run that already
+# established it has shipped (MOD_SHIPPED_PUBLISHED) does not ask again: a release stays published.
 mod_shipped() {
   local doc
+  if [ -n "${MOD_SHIPPED_PUBLISHED:-}" ]; then MOD_PUBLISHED="$MOD_SHIPPED_PUBLISHED"; return 0; fi
   MOD_PUBLISHED=unknown
   doc="$(registry_doc "$CANARY_CLODEX_PKG" 2>/dev/null)" || return 1
   MOD_PUBLISHED="$(printf '%s' "$doc" | jq -r '."dist-tags".latest // empty' 2>/dev/null)" || true
@@ -128,30 +158,38 @@ run_packed_gate() { # run_packed_gate <records-dir> <claude-binary> <log>
 }
 
 # classify_mod_result <exit> <records-dir>: sets MOD_STATUS and MOD_FAILED (a JSON array of
-# "<leg>: <check>" names). `fail` needs evidence — the gate's exit 1 AND a summary that says fail —
-# because only evidence may say clodex is broken; an exit 1 with no summary is a gate that died.
+# "<leg>: <check>" names). Only evidence about the mod may say the mod is broken: `fail` needs the
+# gate's exit 1 AND a summary with a failing `mod-*` leg. A summary that failed only elsewhere (the
+# structural leg's npm install during an npm outage, say) never reached the mod, so it is an `error`
+# like an exit 1 with no summary, a gate that died. MOD_FAILED names what failed either way.
 classify_mod_result() {
   local rc="$1" summary="$2/summary.json"
-  MOD_FAILED='[]'
-  case "$rc" in
-    0) MOD_STATUS=pass ;;
-    1)
-      if [ "$(jq -r '.status // ""' "$summary" 2>/dev/null)" = fail ]; then
-        MOD_STATUS=fail
-        MOD_FAILED="$(jq -c '[.legs[]? | select(.status != "pass") | .leg as $l
-                              | (.failed // [])[] | "\($l): \(.)"]' "$summary" 2>/dev/null || echo '[]')"
-      else
-        MOD_STATUS=error
-      fi ;;
-    *) MOD_STATUS=error ;;
-  esac
+  MOD_FAILED="$(jq -c '[.legs[]? | select(.status != "pass") | .leg as $l
+                        | (.failed // [])[] | "\($l): \(.)"]' "$summary" 2>/dev/null)" || MOD_FAILED='[]'
+  [ -n "$MOD_FAILED" ] || MOD_FAILED='[]'
+  if [ "$rc" = 0 ] && [ "$(jq -r '.status // ""' "$summary" 2>/dev/null)" = pass ]; then
+    MOD_STATUS=pass
+  elif [ "$rc" = 1 ] &&
+       jq -e 'any(.legs[]?; (.leg | type) == "string" and (.leg | startswith("mod-")) and .status == "fail")' \
+         "$summary" >/dev/null 2>&1; then
+    MOD_STATUS=fail
+  else
+    MOD_STATUS=error
+  fi
 }
 
 # Run the mod leg for <version> on this Mac's build. Sets MOD_STATUS (pass | fail | error),
 # MOD_FAILED, MOD_EXIT, MOD_DIR (records, summary and the gate's log, kept under the state dir so
-# they outlive the sandbox), MOD_PAGES (1 when a failure must page) and MOD_PUBLISHED.
+# they outlive the sandbox), MOD_PAGES (1 when a failure must page) and MOD_PUBLISHED. The pristine
+# binary it tested stays in $WORK/mod/<platform>.
+#
+# Once per release and commit per run: called again for the same pair, it keeps the result it has.
 run_mod_leg() { # run_mod_leg <version>
   local version="$1" platform binary rc
+  if [ -n "${MOD_RAN_FOR:-}" ] && [ "$MOD_RAN_FOR" = "$version $MAIN_SHA" ]; then
+    log "mod leg: keeping this run's $MOD_STATUS for $version on ${MAIN_SHA:0:12} — the gate runs once per release per run"
+    return 0
+  fi
   platform="$(host_platform)"
   MOD_DIR="$STATE_DIR/mod/$version-$(date +%Y%m%d-%H%M%S)"
   MOD_PAGES=0 MOD_PUBLISHED="" MOD_EXIT=""
@@ -184,6 +222,7 @@ run_mod_leg() { # run_mod_leg <version>
     if mod_shipped; then MOD_PAGES=1; fi
     log "newest published $CANARY_CLODEX_PKG: $MOD_PUBLISHED — this failure $( [ "$MOD_PAGES" -eq 1 ] && echo pages || echo 'does not page')"
   fi
+  MOD_RAN_FOR="$version $MAIN_SHA"
 }
 
 mod_failed_checks() { printf '%s' "${MOD_FAILED:-[]}" | jq -r 'if length == 0 then "none named — see the summary" else join("; ") end'; }
@@ -196,8 +235,10 @@ mod_result_line() { # mod_result_line <version>
     pass) printf "clodex's Claude Code mod works with %s on this Mac (%s)" "$1" "$platform" ;;
     fail) printf "clodex's Claude Code mod FAILED with %s on this Mac (%s): %s (summary: \`%s\`)" \
             "$1" "$platform" "$(mod_failed_checks)" "$MOD_DIR/records/summary.json" ;;
-    error) printf "the Claude Code mod leg could not run for %s on this Mac (%s; packed gate exit %s), so whether the mod works with it is untested — retried in %sh (log: \`%s\`)" \
-             "$1" "$platform" "$MOD_EXIT" "$CANARY_PARTIAL_RETRY_HOURS" "$MOD_DIR/packed-gate.log" ;;
+    error) printf "the Claude Code mod leg could not run for %s on this Mac (%s; packed gate exit %s%s), so whether the mod works with it is untested — retried in %sh (log: \`%s\`)" \
+             "$1" "$platform" "$MOD_EXIT" \
+             "$( [ "${MOD_FAILED:-[]}" = '[]' ] || printf '; the gate reported: %s' "$(mod_failed_checks)")" \
+             "$CANARY_PARTIAL_RETRY_HOURS" "$MOD_DIR/packed-gate.log" ;;
   esac
 }
 

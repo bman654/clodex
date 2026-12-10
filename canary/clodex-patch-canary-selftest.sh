@@ -1556,8 +1556,39 @@ classify_case "exit 1 with a failing summary is a fail naming its checks" 1 "$FA
   '["mod-1-ab12: routed tag","mod-1-ab12: rollback"]'
 classify_case "exit 1 with no summary is an error, not a fail" 1 NONE error '[]'
 classify_case "packed gate exit 2 is an error, not a fail" 2 NONE error '[]'
-classify_case "exit 2 is an error even beside a failing summary" 2 "$FAIL_SUMMARY" error '[]'
+classify_case "exit 2 is an error even beside a failing summary" 2 "$FAIL_SUMMARY" error \
+  '["mod-1-ab12: routed tag","mod-1-ab12: rollback"]'
 classify_case "a timeout is an error" 124 NONE error '[]'
+# An npm outage fails the structural leg's install and nothing after it: the gate exits 1 with a
+# failing summary, but no evidence about the mod. That is an error to retry, never a page.
+NPM_OUTAGE_SUMMARY='{"status":"fail","legs":[{"leg":"structural","status":"fail","failed":["install"]}]}'
+classify_case "exit 1 whose only failing leg is structural (npm outage) is an error, not a fail" 1 \
+  "$NPM_OUTAGE_SUMMARY" error '["structural: install"]'
+classify_case "exit 1 with a mod leg that passed and a failing skew leg is an error" 1 \
+  '{"status":"fail","legs":[{"leg":"mod-1-ab12","status":"pass","failed":[]},{"leg":"skew","status":"fail","failed":["refused"]}]}' \
+  error '["skew: refused"]'
+classify_case "exit 1 with a failing mod leg beside a failing structural leg is a fail" 1 \
+  '{"status":"fail","legs":[{"leg":"structural","status":"fail","failed":["clodex --help"]},{"leg":"mod-1-ab12","status":"fail","failed":["structural leg"]}]}' \
+  fail '["structural: clodex --help","mod-1-ab12: structural leg"]'
+classify_case "exit 0 with no summary is an error, not a pass" 0 NONE error '[]'
+classify_case "exit 0 beside a failing summary is an error" 0 "$FAIL_SUMMARY" error \
+  '["mod-1-ab12: routed tag","mod-1-ab12: rollback"]'
+MOD_STATUS=error MOD_EXIT=1 MOD_DIR=/x MOD_FAILED='["structural: install"]'
+case "$(mod_result_line 9.9.9)" in
+  *"could not run for 9.9.9"*"exit 1; the gate reported: structural: install"*) r=0 ;; *) r=1 ;; esac
+matrix_check "an errored mod leg names what the gate reported" 0 "$r"
+unset MOD_STATUS MOD_EXIT MOD_DIR MOD_FAILED
+
+# The stuck-lock threshold: a healthy run is the 90 minutes a run took before the mod leg, plus one
+# gate at its ceiling and timeout(1)'s kill grace. Anything lower reports a slow healthy run stuck.
+stale_min() { # stale_min [NAME=VALUE...] — the threshold a fresh source of the canary settles on
+  ( unset CANARY_LOCK_STALE_MIN CANARY_MOD_TIMEOUT
+    [ $# -eq 0 ] || export "$@"
+    CANARY_SOURCE_ONLY=1 . "$CANARY" >/dev/null 2>&1; printf '%s' "$CANARY_LOCK_STALE_MIN" )
+}
+matrix_check "the stuck-lock threshold covers the matrix and one gate at its ceiling" 121 "$(stale_min)"
+matrix_check "the stuck-lock threshold follows a longer gate ceiling" 151 "$(stale_min CANARY_MOD_TIMEOUT=3600)"
+matrix_check "an explicit CANARY_LOCK_STALE_MIN still wins" 45 "$(stale_min CANARY_LOCK_STALE_MIN=45)"
 
 shipped_case() { # shipped_case <name> <published|FAIL> <want yes|no>
   local got=no published="$2"
@@ -1861,6 +1892,9 @@ registry_doc() {
     "$CANARY_CLODEX_PKG")
       printf 'CLODEX-LOOKUP\n' >> "$ROOT/calls.log"
       [ "${MF_CLODEX_FAIL:-0}" != 1 ] || return 1
+      # MF_CLODEX_FAIL_AFTER=n: the first n lookups answer, every later one fails.
+      [ -z "${MF_CLODEX_FAIL_AFTER:-}" ] ||
+        [ "$(grep -c '^CLODEX-LOOKUP$' "$ROOT/calls.log")" -le "$MF_CLODEX_FAIL_AFTER" ] || return 1
       printf '{"dist-tags":{"latest":"%s"}}\n' "${MF_CLODEX:-2.22.1}" ;;
     *) jq -nc --arg l "$MF_VERSION" --arg n "${MF_NEXT:-}" \
          '{"dist-tags": ({latest: $l} + (if $n != "" then {next: $n} else {} end))}' ;;
@@ -1869,18 +1903,29 @@ registry_doc() {
 # The mod leg's two external effects: the host download and the packed gate. Everything between
 # them (classification, paging policy, the record, the notices) is the real code.
 fetch_platform_binary() { mkdir -p "$3"; : > "$3/claude"; PLATFORM_BINARY="$3/claude"; }
+# MF_MOD_SUMMARY replaces the summary an exit 1 writes; MF_MOD_RC_AGAIN is the exit of any later
+# call in the same run, which a run that keeps its first result never makes.
 run_packed_gate() {
+  local rc="${MF_MOD_RC:-0}"
+  local fail_summary='{"status":"fail","legs":[{"leg":"mod-1-ab12","status":"fail","failed":["routed tag"]}]}'
+  if grep -q '^GATE' "$ROOT/calls.log" && [ -n "${MF_MOD_RC_AGAIN:-}" ]; then rc="$MF_MOD_RC_AGAIN"; fi
   printf 'GATE %s %s\n' "$VERSION" "$MAIN_SHA" >> "$ROOT/calls.log"
-  case "${MF_MOD_RC:-0}" in
+  case "$rc" in
     0) printf '{"status":"pass","legs":[]}\n' > "$1/summary.json" ;;
-    1) printf '{"status":"fail","legs":[{"leg":"mod-1-ab12","status":"fail","failed":["routed tag"]}]}\n' \
-         > "$1/summary.json" ;;
+    1) printf '%s\n' "${MF_MOD_SUMMARY:-$fail_summary}" > "$1/summary.json" ;;
   esac
   printf 'packed-gate: fixture\n' > "$3"
-  return "${MF_MOD_RC:-0}"
+  return "$rc"
 }
 real_state_fingerprint() { printf stable; }
-sync_repo() { MAIN_SHA=0123456789abcdef0123456789abcdef01234567; MAIN_SUBJECT=fixture; }
+# MF_MAIN_MOVES=1: origin/main has moved by the time of a second fetch in the same run.
+sync_repo() {
+  printf 'SYNC\n' >> "$ROOT/calls.log"
+  MAIN_SHA=0123456789abcdef0123456789abcdef01234567; MAIN_SUBJECT=fixture
+  if [ "${MF_MAIN_MOVES:-0}" = 1 ] && [ "$(grep -c '^SYNC$' "$ROOT/calls.log")" -gt 1 ]; then
+    MAIN_SHA=fedcba9876543210fedcba9876543210fedcba98
+  fi
+}
 resolve_node_bin_dir() { dirname "$(command -v node)"; }
 build_repo() { printf 'BUILD\n' >> "$ROOT/calls.log"; }
 prepare_sandbox() { WORK="$(mktemp -d "$CACHE_DIR/work.XXXXXX")"; CONFIG_FP=fixture; }
@@ -2351,7 +2396,7 @@ mf_check "an AOT release whose mod fails before it shipped says so in its one no
 
 # A settled release's mod-only run that fails after the mod shipped re-tests the whole release.
 MF_VERSION=9.9.9 MF_VERDICT=pass MF_AOT=all MF_MOD_RC=1 MF_CLODEX=2.23.0 mf_run aot-settled-shipped "$AOT_SETTLED_STATE" '[]'
-[ "$MF_RC" -eq 0 ] && grep -qx BUILD "$MF_ROOT/calls.log" && [ "$(grep -c '^GATE' "$MF_ROOT/calls.log")" -eq 2 ] &&
+[ "$MF_RC" -eq 0 ] && grep -qx BUILD "$MF_ROOT/calls.log" && [ "$(grep -c '^GATE' "$MF_ROOT/calls.log")" -eq 1 ] &&
   [ "$(mf_state '.versions["9.9.9"].status')" = fail ] && grep -qx start "$MF_ROOT/t3calls.log" &&
   [ "$(mf_state '.versions["9.9.9"].mod.status')" = fail ] && r=0 || r=1
 mf_check "a mod-only run that fails after the mod shipped re-tests and investigates the release" "$r"
@@ -2360,6 +2405,93 @@ MF_VERSION=9.9.9 MF_VERDICT=pass MF_AOT=all MF_MOD_RC=1 MF_CLODEX=2.22.1 mf_run 
   [ "$(mf_state '.versions["9.9.9"].status')" = aot-unpatchable ] &&
   [ "$(grep -c '^SLACK ' "$MF_ROOT/slack.log")" -eq 1 ] && grep -q 'Not paging' "$MF_ROOT/slack.log" && r=0 || r=1
 mf_check "a mod-only run that fails before the mod shipped only informs" "$r"
+
+# -------------------------------------------- the mod verdict needs evidence about the mod
+
+# An npm outage: the gate's install fails, it exits 1 with only the structural leg failing. Even
+# with the mod shipped, that is a hole to retry, not a page.
+MF_VERSION=9.9.9 MF_VERDICT=pass MF_MOD_RC=1 MF_MOD_SUMMARY="$NPM_OUTAGE_SUMMARY" MF_CLODEX=2.23.0 \
+  mf_run mod-npm-outage "$EMPTY_STATE" '[]'
+[ "$MF_RC" -eq 0 ] && [ "$(mf_state '.versions["9.9.9"].mod.status')" = error ] &&
+  [ "$(mf_state '.versions["9.9.9"].status')" = pass ] && ! grep -qx start "$MF_ROOT/t3calls.log" &&
+  [ "$(mf_state '.inflight')" = null ] && ! grep -q CLODEX-LOOKUP "$MF_ROOT/calls.log" &&
+  mf_state '.versions["9.9.9"].notes' | grep -q 'mod leg could not run for 9.9.9.*the gate reported: structural: install' &&
+  r=0 || r=1
+mf_check "an npm outage in the packed gate is a disclosed mod error, not an investigation" "$r"
+jq --argjson e "$((NOW_EPOCH - 7 * 3600))" '.versions["9.9.9"].mod.atEpoch = $e' "$MF_ROOT/state/state.json" \
+  > "$MF_ROOT/state/s.tmp" && mv "$MF_ROOT/state/s.tmp" "$MF_ROOT/state/state.json"
+MF_VERSION=9.9.9 MF_VERDICT=pass MF_MOD_RC=0 MF_CLODEX=2.23.0 mf_run mod-npm-outage KEEP KEEP
+[ "$MF_RC" -eq 0 ] && grep -q '^GATE 9.9.9' "$MF_ROOT/calls.log" &&
+  [ "$(mf_state '.versions["9.9.9"].mod.status')" = pass ] && r=0 || r=1
+mf_check "a mod leg errored by an npm outage is retried on the partial cadence" "$r"
+
+# ------------------------------------- a failure held back before the mod shipped, after it ships
+
+# The investigation a page started has finished, so the next run is not held back by it and
+# considers the release again.
+mf_threads_done() { jq 'map(.status = "completed")' "$MF_ROOT/threads.json" > "$MF_ROOT/threads.tmp" &&
+                    mv "$MF_ROOT/threads.tmp" "$MF_ROOT/threads.json"; }
+UNPAGED_FAIL_STATE="$(jq -n -c --argjson e "$NOW_EPOCH" '{versions: {"9.9.9": {status: "pass", at: "2026-12-01T10:00:00Z",
+  atEpoch: 1, mod: {status: "fail", atEpoch: $e, paged: false, clodexPublished: "2.22.1",
+  failedChecks: ["mod-1-ab12: routed tag"]}}}, baseline: null, inflight: null, deferred: {}, pending: {}}')"
+MF_VERSION=9.9.9 MF_VERDICT=pass MF_MOD_RC=1 MF_CLODEX=2.22.1 mf_run unpaged-waiting "$UNPAGED_FAIL_STATE" '[]'
+[ "$MF_RC" -eq 0 ] && ! grep -q '^GATE' "$MF_ROOT/calls.log" && [ ! -s "$MF_ROOT/slack.log" ] && r=0 || r=1
+mf_check "an unpaged mod failure is left alone while the mod has still not shipped" "$r"
+
+MF_VERSION=9.9.9 MF_VERDICT=pass MF_MOD_RC=1 MF_CLODEX=2.23.0 mf_run unpaged-shipped "$UNPAGED_FAIL_STATE" '[]'
+[ "$MF_RC" -eq 0 ] && [ "$(grep -c '^GATE' "$MF_ROOT/calls.log")" -eq 1 ] && grep -qx BUILD "$MF_ROOT/calls.log" &&
+  [ "$(mf_state '.versions["9.9.9"].status')" = fail ] && grep -qx start "$MF_ROOT/t3calls.log" &&
+  [ "$(mf_state '.versions["9.9.9"].mod.paged')" = true ] &&
+  [ "$(mf_state '.versions["9.9.9"].mod.clodexPublished')" = 2.23.0 ] && r=0 || r=1
+mf_check "an unpaged mod failure is re-run once the mod ships, and pages if it still fails" "$r"
+mf_threads_done
+MF_VERSION=9.9.9 MF_VERDICT=pass MF_MOD_RC=1 MF_CLODEX=2.23.0 mf_run unpaged-shipped KEEP KEEP
+[ "$MF_RC" -eq 0 ] && grep -q 'already triaged (fail)' "$MF_ROOT/out.log" && ! grep -q '^GATE' "$MF_ROOT/calls.log" &&
+  ! grep -qx start "$MF_ROOT/t3calls.log" && r=0 || r=1
+mf_check "a mod failure that paged after the re-run is not re-run again" "$r"
+
+# The lookup that found it due succeeded; a second one during the re-run fails. The page holds.
+MF_VERSION=9.9.9 MF_VERDICT=pass MF_MOD_RC=1 MF_CLODEX=2.23.0 MF_CLODEX_FAIL_AFTER=1 \
+  mf_run unpaged-flaky-lookup "$UNPAGED_FAIL_STATE" '[]'
+[ "$MF_RC" -eq 0 ] && [ "$(mf_state '.versions["9.9.9"].mod.paged')" = true ] &&
+  [ "$(mf_state '.versions["9.9.9"].status')" = fail ] && grep -qx start "$MF_ROOT/t3calls.log" && r=0 || r=1
+mf_check "the re-run of an unpaged failure pages on the lookup that made it due" "$r"
+mf_threads_done
+MF_VERSION=9.9.9 MF_VERDICT=pass MF_MOD_RC=1 MF_CLODEX=2.23.0 mf_run unpaged-flaky-lookup KEEP KEEP
+[ "$MF_RC" -eq 0 ] && grep -q 'already triaged (fail)' "$MF_ROOT/out.log" && ! grep -q '^GATE' "$MF_ROOT/calls.log" &&
+  r=0 || r=1
+mf_check "after that re-run the release is settled" "$r"
+
+MF_VERSION=9.9.9 MF_VERDICT=pass MF_MOD_RC=0 MF_CLODEX=2.23.0 mf_run unpaged-fixed "$UNPAGED_FAIL_STATE" '[]'
+[ "$MF_RC" -eq 0 ] && [ "$(grep -c '^GATE' "$MF_ROOT/calls.log")" -eq 1 ] && ! grep -qx BUILD "$MF_ROOT/calls.log" &&
+  [ "$(mf_state '.versions["9.9.9"].mod.status')" = pass ] && [ "$(mf_state '.versions["9.9.9"].status')" = pass ] &&
+  ! grep -qx start "$MF_ROOT/t3calls.log" && grep -q "mod works with 9.9.9" "$MF_ROOT/slack.log" && r=0 || r=1
+mf_check "an unpaged mod failure that main has since fixed passes on its re-run" "$r"
+MF_VERSION=9.9.9 MF_VERDICT=pass MF_MOD_RC=1 MF_CLODEX=2.23.0 mf_run unpaged-fixed KEEP KEEP
+[ "$MF_RC" -eq 0 ] && grep -q 'already triaged (pass)' "$MF_ROOT/out.log" && ! grep -q '^GATE' "$MF_ROOT/calls.log" &&
+  [ ! -s "$MF_ROOT/slack.log" ] && r=0 || r=1
+mf_check "a passing re-run settles the release" "$r"
+
+# ---------------------------------------- the full re-test keeps the failure it was started for
+
+# A settled AOT release, whose one AOT notice is long delivered, fails its mod leg after the mod
+# shipped. The re-test must keep that failure: a second gate run that errored (MF_MOD_RC_AGAIN)
+# would settle the all-AOT matrix with no investigation and the delivered notice would hide it.
+# Main has moved by the second fetch (MF_MAIN_MOVES): the re-test is a verdict on the first commit.
+MF_VERSION=9.9.9 MF_VERDICT=pass MF_AOT=all MF_MOD_RC=1 MF_MOD_RC_AGAIN=2 MF_CLODEX=2.23.0 MF_MAIN_MOVES=1 \
+  mf_run retest-keeps-fail "$AOT_SETTLED_STATE" '[]'
+SANDBOX="$(mf_state '.versions["9.9.9"].sandbox')"
+[ "$MF_RC" -eq 0 ] && [ "$(grep -c '^GATE' "$MF_ROOT/calls.log")" -eq 1 ] &&
+  [ "$(grep -c '^SYNC$' "$MF_ROOT/calls.log")" -eq 1 ] &&
+  [ "$(mf_state '.versions["9.9.9"].status')" = fail ] && grep -qx start "$MF_ROOT/t3calls.log" &&
+  [ "$(mf_state '.versions["9.9.9"].investigation')" = started ] &&
+  [ "$(mf_state '.versions["9.9.9"].mod.status')" = fail ] && [ "$(mf_state '.versions["9.9.9"].mod.paged')" = true ] &&
+  [ "$(mf_state '.versions["9.9.9"].mod.clodexSha')" = "$(mf_state '.versions["9.9.9"].clodexSha')" ] &&
+  mf_state '.versions["9.9.9"].reasons' | grep -q "mod FAILED with 9.9.9 on this Mac" &&
+  grep -qx ANNOUNCE "$MF_ROOT/calls.log" && ! grep -q 'AOT-compiled release' "$MF_ROOT/slack.log" &&
+  [ -f "$SANDBOX/mod/$(host_platform)/claude" ] && [ "$(ls -d "$MF_ROOT/cache"/work.* | wc -l)" -eq 1 ] &&
+  r=0 || r=1
+mf_check "the re-test keeps the mod failure it was started for, on the same commit, and investigates it" "$r"
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

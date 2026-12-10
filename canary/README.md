@@ -50,9 +50,12 @@ sandbox.
 
 | Packed gate | Mod verdict | What happens |
 | --- | --- | --- |
-| exit 0 | `pass` | said in the notice |
-| exit 1 with a failing `summary.json` | `fail` | see below |
-| exit 2 (setup error), a timeout, anything else | `error` | a coverage hole, disclosed in the notice; the leg alone is retried after `CANARY_PARTIAL_RETRY_HOURS` |
+| exit 0 with a passing `summary.json` | `pass` | said in the notice |
+| exit 1 with a failing `mod-*` leg in `summary.json` | `fail` | see below |
+| exit 1 whose summary fails only outside the `mod-*` legs (the install during an npm outage, say), exit 2 (setup error), a timeout, anything else | `error` | a coverage hole, disclosed in the notice with what the gate reported; the leg alone is retried after `CANARY_PARTIAL_RETRY_HOURS` |
+
+Only a failing `mod-*` leg is evidence about the mod. A gate that never got that far says nothing
+about it, so it is never a page.
 
 **Paging waits for the mod to ship.** The first clodex release that ships the mod is 2.23.0
 (`CANARY_MOD_SHIPS_IN`). While the newest published `@bman654/clodex` is older, a failing mod leg is
@@ -64,7 +67,18 @@ started (its prompt gets the gate's evidence and how to reproduce it), and the r
 A release triaged before the mod leg existed (an `aot-unpatchable` release, say) gets its mod leg
 once: the next run that sees the release on `next` or `latest` runs only the mod leg and sends one
 message about it. If that leg fails after the mod has shipped, the whole release is re-tested so the
-investigation gets the full matrix as evidence.
+investigation gets the full matrix as evidence. That re-test keeps the failure and the commit it
+was found on: within one run the gate runs at most once per release, so a second, flaky attempt
+cannot turn a confirmed `fail` into an `error` that settles the release quietly.
+
+A mod failure that did not page because the mod had not shipped yet (or the registry lookup failed)
+is owed once more as soon as a run sees the mod published: only its mod leg runs, against current
+`main`. If that passes, the release is settled; if it fails, it pages like any failure after the
+cutover, on the lookup that made it due, and is not re-run again. If it errors, it is retried
+like any other `error`.
+
+The gate's ceiling, `CANARY_MOD_TIMEOUT` (1800 s), is added to the 90 minutes the rest of a run is
+allowed before its lock counts as stuck, so `CANARY_LOCK_STALE_MIN` defaults to 121.
 
 The pass notification's update advice follows the same line: below 2.1.324 it says to re-run
 `clodex patch` after updating; from 2.1.324 it says no patch is needed, because clodex loads its mod
