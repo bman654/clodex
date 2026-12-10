@@ -260,6 +260,48 @@ describe('launch decision and patch check, by version and switch', () => {
     }
   });
 
+  describe('managed settings that let Claude Code run only managed mods', () => {
+    const remote = (settings: unknown): void => {
+      mkdirSync(join(home, '.claude'), { recursive: true });
+      writeFileSync(join(home, '.claude', 'remote-settings.json'), JSON.stringify(settings));
+    };
+    const limit = { pluginConfigs: { 'cc-plugin-sec-default@builtin': { options: { allowManagedModsOnly: true } } } };
+
+    it('reports, with the folder to install and the entry to enable, a mod they do not enable', async () => {
+      remote(limit);
+      const result = await launchCheck(installClaude('2.1.340'), false);
+      expect(result.mod).not.toBeNull();
+      expect(result.reported).toHaveLength(1);
+      expect(result.reported[0]).toMatch(/^clodex: Claude Code here runs only mods .*\(allowManagedModsOnly\)/);
+      expect(result.reported[0]).toContain(`install it from ${hoisted.shippedDir} (README.md there)`);
+      expect(result.reported[0]).toContain(`"clodex-${modId}@clodex": true`);
+      expect(result.said).toBe('');
+    });
+
+    it('says nothing when they enable this build, or the policy is off', async () => {
+      for (const settings of [
+        { ...limit, enabledPlugins: { [`clodex-${modId}@corp`]: true } },
+        { pluginConfigs: { 'cc-plugin-sec-default@builtin': { options: { allowManagedModsOnly: false } } } },
+      ]) {
+        remote(settings);
+        const result = await launchCheck(installClaude('2.1.340'), false);
+        expect(result.mod, JSON.stringify(settings)).not.toBeNull();
+        expect(result.reported).toEqual([]);
+      }
+    });
+
+    it('says nothing about it on a launch that carries no mod', async () => {
+      remote(limit);
+      const below = await launchCheck(installClaude('2.1.323'), false);
+      expect(below.plan.kind).toBe('skip');
+      expect(below.reported).toEqual([]);
+      process.env.CLODEX_CLAUDE_MOD = '0';
+      const off = await launchCheck(installClaude('2.1.340'), false);
+      expect(off.plan).toMatchObject({ kind: 'skip', reason: 'switch-off' });
+      expect(off.reported).toEqual([]);
+    });
+  });
+
   it('reports a package that carries no usable mod as the same failure', async () => {
     // The patch target is below the floor and unpatched, so only the `no-mod` guard keeps the check
     // from offering to patch it.

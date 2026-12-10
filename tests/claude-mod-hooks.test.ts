@@ -3,12 +3,12 @@
 // tag grammar itself is covered by claude-mod-tag.test.ts; the rules for resumed agents, delivered
 // messages and model names Claude Code reads as its own by claude-mod-hooks-resolve.test.ts.
 
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { register as sourceRegister } from '../claude-mod/hooks/register.js';
-import { buildClaudeMod, CLAUDE_MOD_ID_PLACEHOLDER, CLAUDE_MOD_VERSION_PLACEHOLDER } from '../scripts/build-claude-mod.mjs';
+import { buildClaudeMod, CLAUDE_MOD_FILES, CLAUDE_MOD_ID_PLACEHOLDER } from '../scripts/build-claude-mod.mjs';
 import {
   type Event,
   type RegisterFn,
@@ -759,8 +759,17 @@ describe('clodex mod hooks', () => {
 
     beforeAll(async () => {
       outDir = mkdtempSync(join(tmpdir(), 'clodex-mod-build-'));
-      newerId = buildClaudeMod({ outDir, version: '99.0.0' });
-      const loaded = await import(/* @vite-ignore */ join(outDir, 'hooks', 'register.ts')) as { register: RegisterFn };
+      // Another build: the same mod with one file changed, as the next release that changes it ships.
+      const source = join(outDir, 'source');
+      for (const file of CLAUDE_MOD_FILES) {
+        mkdirSync(join(source, file, '..'), { recursive: true });
+        writeFileSync(join(source, file), readFileSync(join(import.meta.dirname, '..', 'claude-mod', file)));
+      }
+      appendFileSync(join(source, 'hooks', 'tag.ts'), '\n// another build\n');
+      newerId = buildClaudeMod({ sourceDir: source, outDir: join(outDir, 'out') });
+      const loaded = await import(
+        /* @vite-ignore */ join(outDir, 'out', `clodex-${newerId}`, 'hooks', 'register.ts')
+      ) as { register: RegisterFn };
       newer = mod(record(loaded.register), newerId);
     });
 
@@ -768,7 +777,7 @@ describe('clodex mod hooks', () => {
       rmSync(outDir, { recursive: true, force: true });
     });
 
-    it('answers on entry to every hook, once, with its id and release', async () => {
+    it('answers on entry to every hook, once, with its id and the bridge contract', async () => {
       for (const [event, e] of [
         ['tool.call', { prompt: 'go' }],
         ['tool.describe', { tool: 'Agent' }],
@@ -779,8 +788,20 @@ describe('clodex mod hooks', () => {
         const world = newer.world({ id: 'aaaaaaaaaaaa', env: { CLODEX_MOD_LOADED: 'bbbbbbbbbbbb@1.0.0' } });
         await newer.drive(event, world, e as Event, () => ({ description: 'BASE' }));
         await newer.drive(event, world, e as Event, () => ({ description: 'BASE' }));
-        expect(world.env.get('CLODEX_MOD_LOADED'), event).toBe(`bbbbbbbbbbbb@1.0.0 ${newerId}@99.0.0`);
+        expect(world.env.get('CLODEX_MOD_LOADED'), event).toBe(`bbbbbbbbbbbb@1.0.0 ${newerId}@1`);
       }
+    });
+
+    it('answers in a form the builds of clodex 2.23.0 read, which skip an entry without an @', async () => {
+      // 2.23.0's reader, verbatim: a later build that wrote a bare id would never show itself to a
+      // 2.23.0 build loaded beside it, which would then refuse every tag in the session.
+      const read = (text: string | undefined): string[] => (text ?? '').split(' ').flatMap(entry => {
+        const at = entry.indexOf('@');
+        return at > 0 ? [entry.slice(0, at)] : [];
+      });
+      const world = newer.world({ env: { CLODEX_MOD_LOADED: 'bbbbbbbbbbbb@2.23.0' } });
+      await newer.drive('session.start', world, start, () => undefined);
+      expect(read(world.env.get('CLODEX_MOD_LOADED'))).toEqual(['bbbbbbbbbbbb', newerId]);
     });
 
     it('never routes while the build the environment names has not shown itself: it refuses tags with the restart command', async () => {
@@ -823,6 +844,54 @@ describe('clodex mod hooks', () => {
       const text = await expectDeny(stale, spawnEvent('[model: sol]\ngo'), 'claude daemon stop --any');
       expect(text).toContain('did not come from the clodex launch that loaded this mod');
       expect(text).not.toContain('teammate');
+    });
+
+    it('names an out-of-date managed copy, not a restart, where managed settings allow only managed mods', async () => {
+      const limit = (key: string, value: unknown) => ({ pluginConfigs: { [key]: { options: { allowManagedModsOnly: value } } } });
+      // Both names set: the full name wins, as in Claude Code.
+      const both = (older: unknown, full: unknown) => ({ pluginConfigs: {
+        'sec-default@builtin': { options: { allowManagedModsOnly: older } },
+        'cc-plugin-sec-default@builtin': { options: { allowManagedModsOnly: full } },
+      } });
+      // Under that policy Claude Code runs no copy but a managed one: the named build is never coming.
+      for (const policy of [
+        limit('cc-plugin-sec-default@builtin', true),
+        limit('sec-default@builtin', 'on'),
+        both(false, true),
+      ]) {
+        const world = m.world({ id: 'aaaaaaaaaaaa', sources: { policy } });
+        await startChain(world, m);
+        const texts = [
+          await expectDeny(world, spawnEvent('[model: sol]\ngo'), NOT_STARTED),
+          denyOf((await m.agent(world, { prompt: 'go', model: 'sol' })).spawn?.result),
+          await expectDeny(world, spawnEvent('go', { model: 'clodex:chatgpt:gpt-6.2-sol' })),
+        ];
+        for (const text of texts) {
+          expect(text, JSON.stringify(policy)).toContain('(allowManagedModsOnly)');
+          expect(text).toContain(`they enable clodex's mod build ${CLAUDE_MOD_ID_PLACEHOLDER}`);
+          expect(text).toContain('needs build aaaaaaaaaaaa');
+          expect(text).not.toContain('claude daemon stop');
+        }
+      }
+      // Off, set only outside managed settings, or unreadable: the background-restart text stands.
+      const off = [
+        m.world({ id: 'aaaaaaaaaaaa', sources: { policy: limit('cc-plugin-sec-default@builtin', false) } }),
+        m.world({ id: 'aaaaaaaaaaaa', sources: { policy: both(true, false) } }),
+        m.world({ id: 'aaaaaaaaaaaa', sources: { policy: { pluginConfigs: {} } } }),
+        m.world({ id: 'aaaaaaaaaaaa', sources: { user: limit('cc-plugin-sec-default@builtin', true) } }),
+        m.world({ id: 'aaaaaaaaaaaa', settings: limit('cc-plugin-sec-default@builtin', true) }),
+      ];
+      const unreadable = m.world({ id: 'aaaaaaaaaaaa', sources: { policy: limit('cc-plugin-sec-default@builtin', true) } });
+      unreadable.settingsThrow = ['policy'];
+      for (const world of [...off, unreadable]) {
+        await startChain(world, m);
+        const text = await expectDeny(world, spawnEvent('[model: sol]\ngo'), 'claude daemon stop --any');
+        expect(text).not.toContain('allowManagedModsOnly');
+      }
+      // A session no clodex launch named a build for keeps its own text under the policy too.
+      const teammate = m.world({ id: null, data: 'unset', sources: { policy: limit('cc-plugin-sec-default@builtin', true) } });
+      await startChain(teammate, m);
+      expect(await expectDeny(teammate, spawnEvent('[model: sol]\ngo'))).toContain('`teammateMode` to `in-process`');
     });
 
     it('refuses a tag with the restart command when the environment names no gateway', async () => {
@@ -874,7 +943,7 @@ describe('clodex mod hooks', () => {
       for (const order of [[m, newer], [newer, m]] as const) {
         const world = newer.world();
         await startChain(world, m);
-        expect(world.env.get('CLODEX_MOD_LOADED')).toBe(`${CLAUDE_MOD_ID_PLACEHOLDER}@__CLODEX_VERSION__`);
+        expect(world.env.get('CLODEX_MOD_LOADED')).toBe(`${CLAUDE_MOD_ID_PLACEHOLDER}@1`);
         // The description chain through both builds, before the named build's session.start.
         expect(additions(await describeChain(world, ...order))).toBe(1);
         // A spawn chain through both before its session.start: one route, the tag stripped once.
@@ -897,10 +966,6 @@ describe('clodex mod hooks', () => {
       }
     });
 
-    it('stamps the release it ships in', () => {
-      expect(CLAUDE_MOD_VERSION_PLACEHOLDER).toBe('__CLODEX_VERSION__');
-      expect(newerId).not.toBe(buildClaudeMod({ outDir: join(outDir, 'other'), version: '99.0.1' }));
-    });
   });
 
   describe('the built mod', () => {
@@ -911,7 +976,9 @@ describe('clodex mod hooks', () => {
     beforeAll(async () => {
       outDir = mkdtempSync(join(tmpdir(), 'clodex-mod-build-'));
       builtId = buildClaudeMod({ outDir });
-      const loaded = await import(/* @vite-ignore */ join(outDir, 'hooks', 'register.ts')) as { register: RegisterFn };
+      const loaded = await import(
+        /* @vite-ignore */ join(outDir, `clodex-${builtId}`, 'hooks', 'register.ts')
+      ) as { register: RegisterFn };
       built = mod(record(loaded.register), builtId);
     });
 
@@ -924,7 +991,7 @@ describe('clodex mod hooks', () => {
       await expectRoutedWith(built, built.world(), 'sol');
       const placeholder = built.world({
         id: CLAUDE_MOD_ID_PLACEHOLDER,
-        env: { CLODEX_MOD_LOADED: `${CLAUDE_MOD_ID_PLACEHOLDER}@__CLODEX_VERSION__` },
+        env: { CLODEX_MOD_LOADED: `${CLAUDE_MOD_ID_PLACEHOLDER}@1` },
       });
       const e = spawnEvent('[model: sol]\ngo');
       const { next } = await built.spawn(placeholder, e);

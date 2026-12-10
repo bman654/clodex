@@ -13,7 +13,9 @@ import {
   unservedModelText,
 } from '../claude-mod/hooks/tag.js';
 import type { AnthropicMessagesEndpoint } from './anthropic-endpoints.js';
+import { readShippedClaudeMod } from './claude-mod-package.js';
 import { normalizeRouteLookupId } from './context-model-id.js';
+import { managedModNotice, readManagedModPolicy } from './managed-mod-policy.js';
 import { routeUnavailableMessage } from './route-unavailable.js';
 import { extractClaudeAgentIds } from './sdk-adapter.js';
 
@@ -186,6 +188,16 @@ function sameModel(tagged: string, running: string, identify: RouteIdentity): bo
 }
 
 /**
+ * Why nothing in the session read a tag, when this machine's managed settings say so: they let
+ * Claude Code run only managed mods and do not enable this clodex's mod build
+ * (`managed-mod-policy.ts`). Read only when a tag is refused, which is rare, so never cached.
+ */
+function managedPolicyCause(): string | null {
+  const mod = readShippedClaudeMod();
+  return mod === null ? null : managedModNotice(readManagedModPolicy(), mod.id, mod.marketplaceDir);
+}
+
+/**
  * The tag backstop: the 400 text for an agent request whose prompt still opens with a model tag,
  * or `undefined` to let it through.
  *
@@ -199,12 +211,16 @@ function sameModel(tagged: string, running: string, identify: RouteIdentity): bo
  * workflow frame, which is what made an earlier text-searching rule reject routed agents); a
  * queued message Claude Code folds into a tool result's content, which is never read; and any
  * delivery frame `deliveredMessage` does not know.
+ *
+ * @param managedCause why the tag went unread, when managed settings say so; read from this machine
+ *   unless given (tests)
  */
 export function tagBackstopRefusal(
   body: { model?: unknown; messages?: unknown },
   endpoint: AnthropicMessagesEndpoint,
   headers: Headers,
   identify: RouteIdentity,
+  managedCause: () => string | null = managedPolicyCause,
 ): string | undefined {
   if (endpoint !== 'messages' || !isAgentRequest(headers)) return undefined;
   if (!Array.isArray(body.messages)) return undefined;
@@ -219,7 +235,7 @@ export function tagBackstopRefusal(
     case 'malformed':
       return malformedTagText(tag.key);
     case 'tag':
-      return unconsumedTagText(tag.key, model);
+      return unconsumedTagText(tag.key, model, managedCause() ?? undefined);
     default: {
       const exhaustive: never = tag;
       return exhaustive;

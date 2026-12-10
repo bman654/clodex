@@ -7,10 +7,16 @@ interface HomeEnv {
   HOME?: string;
   CLODEX_HOME?: string;
   USERPROFILE?: string;
+  CLAUDE_CONFIG_DIR?: string;
 }
 
 function userHome(env: HomeEnv = process.env): string {
   return env.HOME ?? env.USERPROFILE ?? homedir();
+}
+
+/** Claude Code's own config folder: `CLAUDE_CONFIG_DIR`, else `~/.claude`. clodex only reads it. */
+export function getClaudeConfigDir(env: HomeEnv = process.env): string {
+  return env.CLAUDE_CONFIG_DIR?.trim() || join(userHome(env), '.claude');
 }
 
 export function resolveAppHomeOverride(env: HomeEnv = process.env): string | undefined {

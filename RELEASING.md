@@ -79,9 +79,10 @@ scripts/packed-gate.sh --tarball /tmp/stage/<file>.tgz \
 commit in a scratch folder (what CI does). The legs, each written to `--out` as `<leg>.json` with
 the tarball's sha256:
 
-- **structural** (always; CI's `packed` job runs only this): the package ships `dist/claude-mod/`; its
-  build id is the same in `plugin.json`, the mod's `OWN_ID` constant, and a hash of the shipped files
-  with the stamps put back; the version stamp is the package's; both bins start; and both launchers,
+- **structural** (always; CI's `packed` job runs only this): the package ships `dist/claude-mod/` as a
+  marketplace naming one plugin, `clodex-<id>`, and holding nothing else but its README; the build id
+  is the same in the marketplace, `plugin.json`, the mod's `OWN_ID` constant, and a hash of the
+  shipped files with the stamp put back; both bins start; and both launchers,
   run against a stand-in Claude Code, pass `--plugin-dir`, `CLAUDE_CODE_PLUGIN_DIRS` and
   `CLODEX_MOD_ID` for that build and materialise it under `CLODEX_HOME`.
 - **`mod-<n>-<hash>`** (each `--claude`; `n` is its position, `hash` a hash of its path, and the record

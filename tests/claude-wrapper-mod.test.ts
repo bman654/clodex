@@ -346,6 +346,37 @@ describe('clodex-claude wrapper loads the Claude Code mod', () => {
     expect(helper.result.stderr).toBe('');
   });
 
+  it('tells a chat launch that managed settings will keep Claude Code from running a mod they do not enable', async () => {
+    const claude = fakeClaude('claude', '2.1.340');
+    const config = join(testRoot, 'claude-config');
+    mkdirSync(config, { recursive: true });
+    const remote = (settings: unknown): void => {
+      writeFileSync(join(config, 'remote-settings.json'), JSON.stringify(settings));
+    };
+    const limit = { pluginConfigs: { 'cc-plugin-sec-default@builtin': { options: { allowManagedModsOnly: true } } } };
+    const chatArgs = ['--output-format', 'stream-json', '--verbose'];
+    const env = { CLAUDE_CONFIG_DIR: config };
+
+    remote(limit);
+    const chat = await launch(claude, chatArgs, env);
+    // The launch still carries the mod: where managed settings do enable this build, Claude Code
+    // keeps this copy out by name and runs theirs.
+    expect(chat.launched.args).toEqual(['--plugin-dir', modFolder(), ...chatArgs]);
+    const lines = chat.result.stderr.split('\n').filter(Boolean);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/^clodex-claude: Claude Code here runs only mods .*\(allowManagedModsOnly\)/);
+    expect(lines[0]).toContain(`install it from ${join(buildRoot, 'claude-mod')} (README.md there)`);
+    expect(lines[0]).toContain(`"clodex-${modId}@clodex": true`);
+    // Not a chat launch: nothing is said, as with the wrapper's other notices.
+    expect((await launch(claude, ['-p', 'hi'], env)).result.stderr).toBe('');
+
+    remote({ ...limit, enabledPlugins: { [`clodex-${modId}@clodex`]: true } });
+    expect((await launch(claude, chatArgs, env)).result.stderr).toBe('');
+    remote({ ...limit, enabledPlugins: { 'clodex-aaaaaaaaaaaa@clodex': true } });
+    expect((await launch(claude, chatArgs, env)).result.stderr)
+      .toContain(`they enable clodex-aaaaaaaaaaaa, not this clodex's mod build ${modId}`);
+  });
+
   it('tells a chat launch that the mod could not be set up when the package carries none', async () => {
     const claude = fakeClaude('claude', '2.1.340');
     const shipped = join(buildRoot, 'claude-mod');
@@ -667,7 +698,7 @@ describe('clodex-claude wrapper loads the Claude Code mod', () => {
   it('publishes the shipped mod files into the mod folder', async () => {
     const claude = fakeClaude('claude', '2.1.340');
     await launch(claude, ['-p', 'hi']);
-    const shipped = join(buildRoot, 'claude-mod');
+    const shipped = join(buildRoot, 'claude-mod', `clodex-${modId}`);
     expect(listFiles(modFolder()).sort()).toEqual([...CLAUDE_MOD_FILES].sort());
     for (const file of CLAUDE_MOD_FILES) {
       expect(readFileSync(join(modFolder(), file)).equals(readFileSync(join(shipped, file)))).toBe(true);

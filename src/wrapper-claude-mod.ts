@@ -25,6 +25,7 @@ import { materialiseClaudeMod, readShippedClaudeMod } from './claude-mod-package
 import { planClaudeSpawn } from './claude-spawn.js';
 import { cachedClaudeVersion, claudeVersionForLaunch } from './claude-version-cache.js';
 import { loadPreferences } from './config.js';
+import { managedModNotice, readManagedModPolicy, type ManagedModPolicy } from './managed-mod-policy.js';
 import { getConfigPath } from './paths.js';
 import { sha256File } from './patch-backup.js';
 import { readPatchManifest } from './patch-manifest.js';
@@ -87,6 +88,11 @@ export interface WrapperLaunch {
   bashEnvFile: boolean;
   /** The binary's version, as the plan read it; `null` when unknown or not read. */
   version: string | null;
+  /**
+   * Why Claude Code will not run the loaded mod: managed settings allow only managed mods and do not
+   * enable this build (`managed-mod-policy.ts`). `null` when the mod is not loaded, or nothing stops it.
+   */
+  managedModNotice: string | null;
 }
 
 /**
@@ -101,6 +107,8 @@ export async function wrapperClaudeModLaunch(options: {
   inherited: NodeJS.ProcessEnv;
   state: ServerRuntimeState | null;
   substitution: WrapperTargetReason | undefined;
+  /** The managed settings' policy; read from this machine unless given (tests). */
+  managedPolicy?: () => ManagedModPolicy;
 }): Promise<WrapperLaunch> {
   const env = releaseInheritedBashEnv(scrubInheritedModEnv(options.env, options.inherited), options.inherited);
   const { plan, version } = await decide(options);
@@ -115,6 +123,7 @@ export async function wrapperClaudeModLaunch(options: {
       serverPredatesMod: false,
       bashEnvFile: false,
       version,
+      managedModNotice: null,
     };
   }
   const bridgePath = options.state ? bridgeFilePath(options.state.mode, options.state.port, options.inherited) : undefined;
@@ -140,6 +149,9 @@ export async function wrapperClaudeModLaunch(options: {
     serverPredatesMod: bridgePath !== undefined && !existsSync(bridgePath),
     bashEnvFile,
     version,
+    managedModNotice: plan.kind === 'inject'
+      ? managedModNotice((options.managedPolicy ?? readManagedModPolicy)(), mod.id, plan.mod.marketplaceDir)
+      : null,
   };
 }
 

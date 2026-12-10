@@ -259,6 +259,7 @@ async function main(): Promise<void> {
   }
   if (launch.modSetupFailed && chat) emitPreExecNotice(MOD_SETUP_FAILED_NOTICE);
   if (launch.serverPredatesMod && chat) emitPreExecNotice(SERVER_PREDATES_MOD_NOTICE);
+  if (launch.managedModNotice !== null && chat) emitPreExecNotice(`clodex-claude: ${launch.managedModNotice}`);
   const launchEnv = launch.env;
 
   execIntoClaude(claudePath!, launch.args, launchEnv);

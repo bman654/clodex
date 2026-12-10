@@ -37,7 +37,12 @@ import {
   type BridgeRoutes,
 } from '../src/claude-mod-bridge.js';
 import { VERSION } from '../src/constants.js';
-import { buildClaudeMod, CLAUDE_MOD_FILES } from '../scripts/build-claude-mod.mjs';
+import {
+  buildClaudeMod,
+  claudeModBuildId,
+  CLAUDE_MOD_FILES,
+  CLAUDE_MOD_ID_PLACEHOLDER,
+} from '../scripts/build-claude-mod.mjs';
 
 let scratch: string;
 beforeEach(() => { scratch = mkdtempSync(join(tmpdir(), 'clodex-mod-package-')); });
@@ -215,24 +220,54 @@ describe('materialiseClaudeMod', () => {
 // ── readShippedClaudeMod ──────────────────────────────────────────────
 
 describe('readShippedClaudeMod', () => {
-  it('reads back the id and every file of a mod the build wrote', () => {
+  const build = (): { out: string; id: string; plugin: string } => {
     const out = join(scratch, 'claude-mod');
     const id = buildClaudeMod({ outDir: out });
+    return { out, id, plugin: join(out, `clodex-${id}`) };
+  };
+  const writeMarketplace = (out: string, manifest: unknown): void => {
+    writeFileSync(join(out, '.claude-plugin', 'marketplace.json'), JSON.stringify(manifest));
+  };
+
+  it('reads back the id, every file and the marketplace of a mod the build wrote', () => {
+    const { out, id } = build();
     const read = readShippedClaudeMod(out);
     expect(read?.id).toBe(id);
+    expect(read?.marketplaceDir).toBe(out);
     expect([...read!.files.keys()].sort()).toEqual([...CLAUDE_MOD_FILES].sort());
     expect(read!.files.get('hooks/register.ts')!.toString()).toContain(`const OWN_ID = '${id}'`);
   });
 
   it.each([['clodex-XYZ'], ['clodex-0123456789abc'], ['other-0123456789ab'], [42]])(
-    'carries no usable mod when the plugin name is %j',
+    'carries no usable mod when the marketplace names the plugin %j',
     name => {
-      const out = join(scratch, 'claude-mod');
-      buildClaudeMod({ outDir: out });
-      writeFileSync(join(out, '.claude-plugin', 'plugin.json'), JSON.stringify({ name }));
+      const { out } = build();
+      writeMarketplace(out, { name: 'clodex', owner: { name: 'clodex' }, plugins: [{ name, source: `./${String(name)}` }] });
       expect(readShippedClaudeMod(out)).toBeNull();
     },
   );
+
+  it('carries no usable mod when the marketplace lists anything but its one plugin, from its own folder', () => {
+    const { out, id } = build();
+    const entry = { name: `clodex-${id}`, source: `./clodex-${id}` };
+    for (const plugins of [[], [entry, entry], [{ ...entry, source: `clodex-${id}` }], [{ ...entry, source: './elsewhere' }]]) {
+      writeMarketplace(out, { name: 'clodex', owner: { name: 'clodex' }, plugins });
+      expect(readShippedClaudeMod(out), JSON.stringify(plugins)).toBeNull();
+    }
+    writeMarketplace(out, { name: 'clodex', owner: { name: 'clodex' }, plugins: [entry] });
+    expect(readShippedClaudeMod(out)?.id).toBe(id);
+  });
+
+  it('carries no usable mod when the plugin manifest names another plugin', () => {
+    const { out, plugin } = build();
+    writeFileSync(join(plugin, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'clodex-0123456789ab' }));
+    expect(readShippedClaudeMod(out)).toBeNull();
+  });
+
+  it('carries no usable mod from a plugin folder alone, without the marketplace around it', () => {
+    const { plugin } = build();
+    expect(readShippedClaudeMod(plugin)).toBeNull();
+  });
 
   it('requires exactly the files the build ships', () => {
     expect([...CLAUDE_MOD_REQUIRED_FILES].sort()).toEqual([...CLAUDE_MOD_FILES].sort());
@@ -241,15 +276,64 @@ describe('readShippedClaudeMod', () => {
   it.each(CLAUDE_MOD_FILES.filter(file => file !== '.claude-plugin/plugin.json'))(
     'carries no usable mod when %s is missing: a partial install',
     file => {
-      const out = join(scratch, 'claude-mod');
-      buildClaudeMod({ outDir: out });
-      rmSync(join(out, file));
+      const { out, plugin } = build();
+      rmSync(join(plugin, file));
       expect(readShippedClaudeMod(out)).toBeNull();
     },
   );
 
   it('carries no usable mod where there is none', () => {
     expect(readShippedClaudeMod(join(scratch, 'missing'))).toBeNull();
+  });
+});
+
+// ── The build ─────────────────────────────────────────────────────────
+
+describe('buildClaudeMod', () => {
+  const source = (): string => {
+    const dir = join(scratch, 'source');
+    for (const file of CLAUDE_MOD_FILES) {
+      mkdirSync(join(dir, file, '..'), { recursive: true });
+      writeFileSync(join(dir, file), readFileSync(join(import.meta.dirname, '..', 'claude-mod', file)));
+    }
+    return dir;
+  };
+
+  it('ships a directory marketplace: its manifest, a README, and the mod in clodex-<id>/', () => {
+    const out = join(scratch, 'claude-mod');
+    const id = buildClaudeMod({ outDir: out });
+    expect(readdirSync(out).sort()).toEqual(['.claude-plugin', 'README.md', `clodex-${id}`]);
+    expect(readdirSync(join(out, '.claude-plugin'))).toEqual(['marketplace.json']);
+    const manifest = JSON.parse(readFileSync(join(out, '.claude-plugin', 'marketplace.json'), 'utf8'));
+    expect(manifest).toMatchObject({
+      name: 'clodex',
+      owner: { name: 'clodex' },
+      plugins: [{ name: `clodex-${id}`, source: `./clodex-${id}` }],
+    });
+    expect(manifest.plugins).toHaveLength(1);
+    const readme = readFileSync(join(out, 'README.md'), 'utf8');
+    expect(readme).toContain(`"clodex-${id}@clodex": true`);
+    expect(readme).toContain('"source": { "source": "directory", "path": ');
+    expect(readme).toContain('allowManagedModsOnly');
+  });
+
+  it('gives a mod the same id in every clodex release: the id hashes the mod files alone', () => {
+    const dir = source();
+    const id = claudeModBuildId(dir);
+    expect(buildClaudeMod({ sourceDir: dir, outDir: join(scratch, 'a') })).toBe(id);
+    expect(buildClaudeMod({ sourceDir: dir, outDir: join(scratch, 'b') })).toBe(id);
+    // Nothing but the id is stamped: the version that ships it is not in the mod.
+    const stamped = CLAUDE_MOD_FILES.map(file => readFileSync(join(scratch, 'a', `clodex-${id}`, file), 'utf8')).join('');
+    expect(stamped).not.toContain(VERSION);
+    expect(stamped).not.toContain(CLAUDE_MOD_ID_PLACEHOLDER);
+    expect(stamped).not.toMatch(/__CLODEX_[A-Z_]+__/);
+  });
+
+  it.each(CLAUDE_MOD_FILES)('gives the mod a new id when %s changes', file => {
+    const dir = source();
+    const before = claudeModBuildId(dir);
+    writeFileSync(join(dir, file), `${readFileSync(join(dir, file), 'utf8')}\n`);
+    expect(claudeModBuildId(dir)).not.toBe(before);
   });
 });
 
