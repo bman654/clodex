@@ -332,22 +332,26 @@ const MAX_MARKETPLACE_BYTES = 64 * 1024 * 1024;
 
 /**
  * Whether the directory marketplace at `dir` plainly lacks the plugin `name`: no manifest file, a
- * manifest with no entry by that name, or no folder where its entry points. Anything it cannot
- * settle (a manifest it cannot read or parse, an entry whose source is not a folder in the
- * marketplace) counts as present.
+ * manifest listing named plugins none of which is `name`, or nothing at all where its entry points.
+ * Anything it cannot settle (a manifest it cannot read or parse, a plugin list of another shape,
+ * an entry whose source is not a path in the marketplace, something other than a folder at that
+ * path) counts as present.
  */
 export function marketplaceLacksPlugin(dir: string, name: string): boolean {
   const inspection = inspectJson(join(dir, '.claude-plugin', 'marketplace.json'), MAX_MARKETPLACE_BYTES);
   if (inspection.kind === 'absent') return true;
   const manifest = inspection.kind === 'read' ? record(inspection.value) : undefined;
   if (manifest === undefined || !Array.isArray(manifest['plugins'])) return false;
-  const entry = manifest['plugins'].map(record).find(plugin => plugin?.['name'] === name);
+  const plugins = manifest['plugins'].map(record);
+  if (plugins.some(plugin => typeof plugin?.['name'] !== 'string')) return false;
+  const entry = plugins.find(plugin => plugin?.['name'] === name);
   if (entry === undefined) return true;
   const source = entry['source'];
   if (typeof source !== 'string') return false;
   const root = source.startsWith('./') ? '' : record(manifest['metadata'])?.['pluginRoot'];
   try {
-    return !statSync(join(dir, typeof root === 'string' ? root : '', source)).isDirectory();
+    statSync(join(dir, typeof root === 'string' ? root : '', source));
+    return false;
   } catch (err) {
     return (err as NodeJS.ErrnoException).code === 'ENOENT';
   }

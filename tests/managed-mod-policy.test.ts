@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -6,11 +6,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // Directory listings come back in descending name order here: most local filesystems already list
 // by name, which would hide a reader that forgot to sort the drop-ins.
+// `closeFails` makes closing a file fail after it has closed, as a failing disk can.
+const faults = vi.hoisted(() => ({ closeFails: false }));
 vi.mock('node:fs', async importOriginal => {
   const fs = await importOriginal<typeof import('node:fs')>();
   const readdirSync = ((...args: Parameters<typeof fs.readdirSync>) =>
     (fs.readdirSync(...args) as string[]).slice().sort().reverse()) as typeof fs.readdirSync;
-  return { ...fs, default: { ...fs, readdirSync }, readdirSync };
+  const closeSync = (fd: number) => {
+    fs.closeSync(fd);
+    if (faults.closeFails) throw Object.assign(new Error('EIO: i/o error, close'), { code: 'EIO' });
+  };
+  return { ...fs, default: { ...fs, readdirSync, closeSync }, readdirSync, closeSync };
 });
 // The home folder a leading `~` in a marketplace path expands to, so a test never touches the real one.
 const home = vi.hoisted(() => ({ dir: '', fails: false }));
@@ -28,6 +34,7 @@ import {
   managedModNotice,
   managedModPolicy,
   managedSettingsSources,
+  marketplaceLacksPlugin,
   readManagedModPolicy,
   readManagedSettingsTiers,
   type ManagedSettingsSources,
@@ -293,6 +300,11 @@ describe('managedModPolicy', () => {
     expect(managedModPolicy(tiers({ remote: [{ extraKnownMarketplaces: deep }], file: [LIMIT] })).modsLimited).toBe(true);
   });
 
+  it('reads a document with more keys than a call takes arguments, empty all the way down', () => {
+    const wide = Object.fromEntries(Array.from({ length: 160_000 }, (_, key) => [`m${key}`, {}]));
+    expect(managedModPolicy(tiers({ remote: [{ extraKnownMarketplaces: wide }], file: [LIMIT] })).modsLimited).toBe(true);
+  });
+
   it('counts anything going wrong while reading this machine\'s settings as no policy', () => {
     const config = join(scratch, 'config');
     mkdirSync(config);
@@ -315,6 +327,75 @@ describe('managedModPolicy', () => {
       if (inherited === undefined) delete process.env['CLAUDE_CONFIG_DIR'];
       else process.env['CLAUDE_CONFIG_DIR'] = inherited;
     }
+  });
+});
+
+describe('marketplaceLacksPlugin', () => {
+  const NAME = `clodex-${ID}`;
+  let market: string;
+  let manifest: string;
+  beforeEach(() => {
+    market = join(scratch, 'market');
+    manifest = join(market, '.claude-plugin', 'marketplace.json');
+    mkdirSync(join(market, '.claude-plugin'), { recursive: true });
+  });
+  afterEach(() => { faults.closeFails = false; });
+  const catalog = (plugins: unknown) => writeFileSync(manifest, JSON.stringify({ name: 'corp', owner: { name: 'Corp' }, plugins }));
+
+  it('finds the build missing from a catalog that lists named plugins without it, or no catalog', () => {
+    catalog([]);
+    expect(marketplaceLacksPlugin(market, NAME)).toBe(true);
+    catalog([{ name: 'other', source: './other' }]);
+    expect(marketplaceLacksPlugin(market, NAME)).toBe(true);
+    rmSync(manifest);
+    expect(marketplaceLacksPlugin(market, NAME)).toBe(true);
+  });
+
+  it('takes a catalog of another shape, or one it cannot reach, as holding the build', () => {
+    for (const plugins of [{}, [null], [{ source: './other' }], [{ name: 7, source: './other' }]]) {
+      catalog(plugins);
+      expect(marketplaceLacksPlugin(market, NAME), JSON.stringify(plugins)).toBe(false);
+    }
+    rmSync(manifest);
+    symlinkSync('marketplace.json', manifest);
+    expect(marketplaceLacksPlugin(market, NAME), 'a manifest that links to itself').toBe(false);
+    const file = join(scratch, 'not-a-folder');
+    writeFileSync(file, '');
+    expect(marketplaceLacksPlugin(file, NAME), 'a marketplace path that is a file').toBe(false);
+  });
+
+  it('finds the build missing only when nothing at all is where its entry points', () => {
+    const at = (source: string) => {
+      catalog([{ name: NAME, source }]);
+      return marketplaceLacksPlugin(market, NAME);
+    };
+    expect(at('./nothing')).toBe(true);
+    writeFileSync(join(market, 'file'), '');
+    expect(at('./file'), 'a file where the folder belongs').toBe(false);
+    expect(at('./file/inside'), 'a file in the way').toBe(false);
+    symlinkSync('loop', join(market, 'loop'));
+    expect(at('./loop'), 'a link to itself').toBe(false);
+    mkdirSync(join(market, 'folder'));
+    expect(at('./folder')).toBe(false);
+  });
+
+  it('reads a catalog past the settings limit, and stops at its own', () => {
+    const padded = (bytes: number) => {
+      const head = JSON.stringify({ name: 'corp', owner: { name: 'Corp' }, plugins: [] });
+      writeFileSync(manifest, Buffer.concat([Buffer.from(head), Buffer.alloc(bytes - head.length, ' ')]));
+    };
+    padded(3 * 1024 * 1024);
+    expect(marketplaceLacksPlugin(market, NAME)).toBe(true);
+    padded(64 * 1024 * 1024 + 1);
+    expect(marketplaceLacksPlugin(market, NAME), 'past 64 MiB').toBe(false);
+  });
+
+  it('keeps a failure to close the catalog to itself', () => {
+    faults.closeFails = true;
+    catalog([]);
+    expect(marketplaceLacksPlugin(market, NAME)).toBe(true);
+    writeFileSync(manifest, '{ not json');
+    expect(marketplaceLacksPlugin(market, NAME)).toBe(false);
   });
 });
 
