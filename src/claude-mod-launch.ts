@@ -19,6 +19,7 @@ import {
 } from './claude-mod-package.js';
 import { readClaudeVersionForLaunch } from './claude-version-cache.js';
 import { loadPreferences } from './config.js';
+import { managedModNotice, readManagedModPolicy, type ManagedModPolicy } from './managed-mod-policy.js';
 import { launchBinaryPatchState } from './patcher.js';
 
 /**
@@ -58,13 +59,25 @@ export async function planClaudeModLaunch(
 /**
  * Put the planned mod in place for a real launch. `null` when the plan leaves it out, or when it
  * could not be written; the launch goes on without it. A package that carries no usable mod
- * (`no-mod`) is reported as the same failure: the launch wanted it and goes on without it.
+ * (`no-mod`) is reported as the same failure: the launch wanted it and goes on without it. A mod
+ * that is in place but that managed settings will keep Claude Code from running is reported too
+ * (`managed-mod-policy.ts`).
+ *
+ * @param policy the managed settings' policy; read from this machine unless given (tests)
  */
-export function prepareClaudeModLaunch(plan: ClaudeModPlan, report: (message: string) => void): MaterialisedClaudeMod | null {
+export function prepareClaudeModLaunch(
+  plan: ClaudeModPlan,
+  report: (message: string) => void,
+  policy: () => ManagedModPolicy = readManagedModPolicy,
+): MaterialisedClaudeMod | null {
   const mod = plan.kind === 'inject' ? materialiseClaudeMod(plan.mod) : null;
   if (!mod && claudeModSetupFailed(plan)) {
     report('clodex: could not set up clodex\'s Claude Code mod, so agents in this session cannot use '
       + 'clodex models');
+  }
+  if (mod && plan.kind === 'inject') {
+    const notice = managedModNotice(policy(), mod.id, plan.mod.marketplaceDir);
+    if (notice !== null) report(`clodex: ${notice}`);
   }
   return mod;
 }

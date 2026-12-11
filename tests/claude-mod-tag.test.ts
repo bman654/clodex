@@ -154,6 +154,7 @@ describe('refusal texts', () => {
       ['malformed, no key', () => malformedTagText(undefined)],
       ['unconsumed key', v => unconsumedTagText(v, 'claude-opus-5-5')],
       ['unconsumed model', v => unconsumedTagText('sol', v)],
+      ['unconsumed cause', v => unconsumedTagText('sol', 'claude-opus-5-5', v)],
       ['follow-up key', v => followUpTagText(v, 'claude-opus-5-5')],
       ['follow-up model', v => followUpTagText('sol', v)],
       ['malformed follow-up key', v => malformedFollowUpText(v, 'claude-opus-5-5')],
@@ -172,13 +173,24 @@ describe('refusal texts', () => {
           expect(text.toLowerCase(), `${name} ${JSON.stringify(value)}`).not.toContain(marker);
         }
         // Reasons are clodex's own text; every quoted value is capped.
-        if (name !== 'route unavailable reason') expect(text.length, name).toBeLessThan(600);
+        if (name !== 'route unavailable reason' && name !== 'unconsumed cause') expect(text.length, name).toBeLessThan(600);
       }
     }
     expect(carriesClassifierPhrase(AGENT_NOT_STARTED)).toBe(false);
     // The phrase list holds what the bundle's classifiers test, including the compaction trigger.
     expect(CLASSIFIER_PHRASES).toContain('prompt is too long');
     expect(CLASSIFIER_PHRASES).toContain('context_length_exceeded');
+  });
+
+  it('gives the gateway\'s cause for an unread tag before the closing instruction, or nothing for one it cannot carry', () => {
+    const cause = 'Claude Code here runs only mods your organization\'s managed settings enable (allowManagedModsOnly).';
+    expect(unconsumedTagText('sol', 'claude-opus-5-5', cause)).toBe(
+      'clodex could not route this agent to \'sol\': nothing in this session read its [model: sol] tag, so it '
+      + `would have run on 'claude-opus-5-5' instead. ${cause} ${AGENT_NOT_STARTED}`);
+    const plain = unconsumedTagText('sol', 'claude-opus-5-5');
+    expect(unconsumedTagText('sol', 'claude-opus-5-5', undefined)).toBe(plain);
+    // A cause that would make Claude Code classify the refusal (a path holding `fallback`) is left out.
+    expect(unconsumedTagText('sol', 'claude-opus-5-5', 'install it from /opt/fallback/claude-mod')).toBe(plain);
   });
 
   it('drops only the value it cannot quote, keeping the others', () => {

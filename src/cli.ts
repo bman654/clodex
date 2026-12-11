@@ -832,7 +832,7 @@ function startSingleModelGateway(
   );
 }
 
-/** Where a launch reports a problem: stderr, unless stdout belongs to an agent protocol. */
+/** Where a launch reports a problem: its terminal log, or stderr when stdout belongs to an agent protocol. */
 function reportLaunchProblem(agentStdout: boolean): (message: string) => void {
   return message => {
     if (agentStdout) emitParentNotice(message);

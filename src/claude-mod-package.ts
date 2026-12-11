@@ -68,6 +68,11 @@ export interface ShippedClaudeMod {
   id: string;
   /** Every file of the shipped mod, by its path relative to the mod folder. */
   files: ReadonlyMap<string, Buffer>;
+  /**
+   * The directory marketplace the mod ships in (`dist/claude-mod/`): the folder an administrator
+   * copies to install it through managed settings.
+   */
+  marketplaceDir: string;
 }
 
 export interface MaterialisedClaudeMod {
@@ -80,7 +85,10 @@ export function getClaudeModHome(env: NodeJS.ProcessEnv = process.env): string {
   return join(getAppHome(env), 'claude-mod');
 }
 
-/** The mod this package ships: `dist/claude-mod/`, beside the bundle that is running. */
+/**
+ * The directory marketplace this package ships the mod in: `dist/claude-mod/`, beside the bundle
+ * that is running. The mod itself is its one plugin, `clodex-<id>/` (`scripts/build-claude-mod.mjs`).
+ */
 export function shippedClaudeModDir(): string {
   return join(dirname(fileURLToPath(import.meta.url)), 'claude-mod');
 }
@@ -93,20 +101,32 @@ function listFiles(root: string, relative = ''): string[] {
   });
 }
 
+/** Where a directory marketplace lists its plugins. */
+const MARKETPLACE_MANIFEST = join('.claude-plugin', 'marketplace.json');
+
+function fieldOf(value: unknown, key: string): unknown {
+  return typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>)[key] : undefined;
+}
+
 /**
- * Read the shipped mod and its build id, from the plugin name the build stamped. `null` when the
- * package carries no usable mod — no stamped name, or a required file missing; a launch then goes
- * on without one.
+ * Read the shipped mod and its build id from the marketplace it ships in: one plugin, named
+ * `clodex-<id>`, in the folder of that name, whose own manifest carries the same name. `null` when
+ * the package carries no usable mod — anything else in the manifest, or a required file missing; a
+ * launch then goes on without one.
  */
 export function readShippedClaudeMod(dir: string = shippedClaudeModDir()): ShippedClaudeMod | null {
   try {
-    const manifest: unknown = JSON.parse(readFileSync(join(dir, '.claude-plugin', 'plugin.json'), 'utf8'));
-    const name = typeof manifest === 'object' && manifest !== null && 'name' in manifest ? manifest.name : undefined;
+    const plugins = fieldOf(JSON.parse(readFileSync(join(dir, MARKETPLACE_MANIFEST), 'utf8')), 'plugins');
+    if (!Array.isArray(plugins) || plugins.length !== 1) return null;
+    const name = fieldOf(plugins[0], 'name');
     const id = typeof name === 'string' ? PLUGIN_NAME.exec(name)?.[1] : undefined;
-    if (id === undefined) return null;
-    const files = new Map(listFiles(dir).map(file => [file, readFileSync(join(dir, file))] as const));
+    if (id === undefined || fieldOf(plugins[0], 'source') !== `./${name}`) return null;
+    const pluginDir = join(dir, name as string);
+    const manifest: unknown = JSON.parse(readFileSync(join(pluginDir, '.claude-plugin', 'plugin.json'), 'utf8'));
+    if (fieldOf(manifest, 'name') !== name) return null;
+    const files = new Map(listFiles(pluginDir).map(file => [file, readFileSync(join(pluginDir, file))] as const));
     if (!CLAUDE_MOD_REQUIRED_FILES.every(file => files.has(file))) return null;
-    return { id, files };
+    return { id, files, marketplaceDir: dir };
   } catch {
     return null;
   }

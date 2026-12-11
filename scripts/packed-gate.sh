@@ -179,20 +179,42 @@ CLODEX_CLAUDE="$(bin_of "$PREFIX" clodex-claude)"
 
 # ── Leg: structural ──────────────────────────────────────────────────────────────────────────────
 
-MOD_DIR="$PKG/dist/claude-mod"
+# dist/claude-mod/ is a directory marketplace (scripts/build-claude-mod.mjs): its manifest names one
+# plugin, clodex-<id>, which is the mod, in the folder of that name. MOD_DIR is that plugin folder.
+MOD_ROOT="$PKG/dist/claude-mod"
+MOD_DIR=''
 MOD_ID=''
+
+# The id the marketplace manifest names: marketplace clodex with an owner (Claude Code requires one),
+# exactly one plugin, clodex-<12 hex>, sourced from ./<name>.
+marketplace_id() {
+  jq -r 'if (.name == "clodex") and ((.owner.name | type) == "string") and (.owner.name != "")
+           and ((.plugins | length) == 1)
+           and (.plugins[0].source == ("./" + .plugins[0].name)) then .plugins[0].name else "" end' \
+    "$1/.claude-plugin/marketplace.json" 2>/dev/null | sed -n 's/^clodex-\([0-9a-f]\{12\}\)$/\1/p'
+}
+
+# The marketplace holds its manifest, its README and the plugin folder, and nothing else.
+marketplace_only() {
+  local found want
+  found="$(cd "$1" && find . -mindepth 1 -maxdepth 1 -print | sort | tr '\n' ' ')"
+  want="./.claude-plugin ./README.md ./clodex-$2 "
+  [ "$found" = "$want" ] || { echo "marketplace holds '$found', want '$want'" >&2; return 1; }
+  found="$(cd "$1/.claude-plugin" && find . -mindepth 1 -print | sort | tr '\n' ' ')"
+  [ "$found" = './marketplace.json ' ] || { echo ".claude-plugin holds '$found'" >&2; return 1; }
+}
 
 mod_files_present() {
   local file
+  [ -n "$MOD_DIR" ] || { echo 'the marketplace names no clodex-<id> plugin' >&2; return 1; }
   for file in .claude-plugin/plugin.json hooks/hooks.json hooks/register.ts hooks/tag.ts env.sh; do
     [ -f "$MOD_DIR/$file" ] || { echo "missing $file" >&2; return 1; }
   done
 }
 
-# The id in the plugin name, the constant in the hooks module, the version stamp.
+# The id in the plugin name, and the constant in the hooks module.
 plugin_id() { jq -r '.name // ""' "$1/.claude-plugin/plugin.json" 2>/dev/null | sed -n 's/^clodex-\([0-9a-f]\{12\}\)$/\1/p'; }
 code_id() { sed -n "s/^const OWN_ID = '\\([^']*\\)';\$/\\1/p" "$1/hooks/register.ts" 2>/dev/null; }
-code_version() { sed -n "s/^const OWN_VERSION = '\\([^']*\\)';\$/\\1/p" "$1/hooks/register.ts" 2>/dev/null; }
 
 FAKE_DIR="$SCRATCH/fake"
 mkdir -p "$FAKE_DIR"
@@ -247,23 +269,25 @@ structural_leg() {
   check 'no install scripts' "no install, preinstall or postinstall script, no binding.gyp and no dependency from outside the registry (where npm would run a prepare) anywhere in the installed tree, so --ignore-scripts installs what users get: '${scripts}'" -- \
     test -z "$scripts"
 
-  if ! check 'mod shipped' "dist/claude-mod/ holds every file the mod needs" -- mod_files_present; then
+  MOD_ID="$(marketplace_id "$MOD_ROOT")"
+  [ -n "$MOD_ID" ] && MOD_DIR="$MOD_ROOT/clodex-$MOD_ID"
+  if ! check 'mod shipped' "dist/claude-mod/ is a marketplace naming one plugin, clodex-<12 hex>: '${MOD_ID}', which holds every file the mod needs" -- mod_files_present; then
     leg_end "$source_json"
     return
   fi
-  MOD_ID="$(plugin_id "$MOD_DIR")"
-  local cid cver
+  check 'marketplace holds only the mod' "dist/claude-mod/ holds .claude-plugin/marketplace.json, README.md and clodex-$MOD_ID/" -- \
+    marketplace_only "$MOD_ROOT" "$MOD_ID"
+  local pid cid
+  pid="$(plugin_id "$MOD_DIR")"
   cid="$(code_id "$MOD_DIR")"
-  cver="$(code_version "$MOD_DIR")"
-  check 'build id stamped' "plugin.json names clodex-<12 hex>: '${MOD_ID}'" -- test -n "$MOD_ID"
-  check 'build id matches the code' "plugin.json '$MOD_ID', hooks/register.ts OWN_ID '$cid'" -- test -n "$MOD_ID" -a "$MOD_ID" = "$cid"
+  check 'build id matches the code' "marketplace '$MOD_ID', plugin.json '$pid', hooks/register.ts OWN_ID '$cid'" -- \
+    test "$MOD_ID" = "$pid" -a "$MOD_ID" = "$cid"
   local rebuilt
-  rebuilt="$(node "$(native "$ASSETS/mod-build-id.mjs")" "$(native "$MOD_DIR")" "$PKG_VERSION" 2>&1)"
+  rebuilt="$(node "$(native "$ASSETS/mod-build-id.mjs")" "$(native "$MOD_DIR")" 2>&1)"
   check 'mod matches its build id' "the shipped files, un-stamped, hash to '$rebuilt' (scripts/build-claude-mod.mjs)" -- \
     test "$rebuilt" = "$MOD_ID"
-  check 'version stamped' "hooks/register.ts OWN_VERSION '$cver', package $PKG_VERSION" -- test "$cver" = "$PKG_VERSION"
-  check 'no placeholders left' 'no __CLODEX_MOD_ID__ or __CLODEX_VERSION__ in the shipped mod' -- \
-    no_match '__CLODEX_MOD_ID__\|__CLODEX_VERSION__' "$MOD_DIR"
+  check 'no placeholders left' 'no __CLODEX_MOD_ID__ anywhere in dist/claude-mod/' -- \
+    no_match '__CLODEX_MOD_ID__' "$MOD_ROOT"
 
   local home="$SCRATCH/structural" status
   new_home "$home"

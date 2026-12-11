@@ -13,7 +13,9 @@ import {
   unservedModelText,
 } from '../claude-mod/hooks/tag.js';
 import type { AnthropicMessagesEndpoint } from './anthropic-endpoints.js';
+import { readShippedClaudeMod } from './claude-mod-package.js';
 import { normalizeRouteLookupId } from './context-model-id.js';
+import { managedModNotice, readManagedModPolicy } from './managed-mod-policy.js';
 import { routeUnavailableMessage } from './route-unavailable.js';
 import { extractClaudeAgentIds } from './sdk-adapter.js';
 
@@ -186,6 +188,19 @@ function sameModel(tagged: string, running: string, identify: RouteIdentity): bo
 }
 
 /**
+ * Why nothing in the session read a tag, when this machine's managed settings suggest it: they let
+ * Claude Code run only managed mods and do not enable this clodex's mod build
+ * (`managed-mod-policy.ts`). A likely cause, not a certain one: the gateway reads its own machine's
+ * settings and package, not the session's, and cannot tell whether the session's launch carried
+ * the mod at all. Read only when a tag is refused, which is rare, so never cached.
+ */
+export function managedPolicyCause(): string | null {
+  const mod = readShippedClaudeMod();
+  const notice = mod === null ? null : managedModNotice(readManagedModPolicy(), mod.id, mod.marketplaceDir);
+  return notice === null ? null : `The likely cause: ${notice.charAt(0).toLowerCase()}${notice.slice(1)}`;
+}
+
+/**
  * The tag backstop: the 400 text for an agent request whose prompt still opens with a model tag,
  * or `undefined` to let it through.
  *
@@ -199,12 +214,16 @@ function sameModel(tagged: string, running: string, identify: RouteIdentity): bo
  * workflow frame, which is what made an earlier text-searching rule reject routed agents); a
  * queued message Claude Code folds into a tool result's content, which is never read; and any
  * delivery frame `deliveredMessage` does not know.
+ *
+ * @param managedCause why the tag went unread, when managed settings suggest it; read from this
+ *   machine unless given. A gateway that serves other machines passes one that gives none.
  */
 export function tagBackstopRefusal(
   body: { model?: unknown; messages?: unknown },
   endpoint: AnthropicMessagesEndpoint,
   headers: Headers,
   identify: RouteIdentity,
+  managedCause: () => string | null = managedPolicyCause,
 ): string | undefined {
   if (endpoint !== 'messages' || !isAgentRequest(headers)) return undefined;
   if (!Array.isArray(body.messages)) return undefined;
@@ -219,7 +238,7 @@ export function tagBackstopRefusal(
     case 'malformed':
       return malformedTagText(tag.key);
     case 'tag':
-      return unconsumedTagText(tag.key, model);
+      return unconsumedTagText(tag.key, model, managedCause() ?? undefined);
     default: {
       const exhaustive: never = tag;
       return exhaustive;

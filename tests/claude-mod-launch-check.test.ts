@@ -260,6 +260,72 @@ describe('launch decision and patch check, by version and switch', () => {
     }
   });
 
+  describe('managed settings that let Claude Code run only managed mods', () => {
+    // Server-managed settings, in Claude Code's config folder: the one managed source a test can write.
+    const remote = (settings: unknown): void => {
+      mkdirSync(process.env.CLAUDE_CONFIG_DIR!, { recursive: true });
+      writeFileSync(join(process.env.CLAUDE_CONFIG_DIR!, 'remote-settings.json'), JSON.stringify(settings));
+    };
+    const inherited = process.env.CLAUDE_CONFIG_DIR;
+    beforeEach(() => { process.env.CLAUDE_CONFIG_DIR = join(home, 'claude-config'); });
+    afterEach(() => {
+      if (inherited === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = inherited;
+    });
+    const limit = { pluginConfigs: { 'cc-plugin-sec-default@builtin': { options: { allowManagedModsOnly: true } } } };
+
+    it('reports, with the folder to install and the entry to enable, a mod they do not enable', async () => {
+      remote(limit);
+      const result = await launchCheck(installClaude('2.1.340'), false);
+      expect(result.mod).not.toBeNull();
+      expect(result.reported).toHaveLength(1);
+      expect(result.reported[0]).toMatch(/^clodex: On this machine Claude Code runs only the mods .*\(allowManagedModsOnly\)/);
+      expect(result.reported[0]).toContain(`after copying ${hoisted.shippedDir} (README.md there)`);
+      expect(result.reported[0]).toContain(`"clodex-${modId}@clodex": true`);
+      expect(result.said).toBe('');
+    });
+
+    it('says nothing when they enable this build, or the policy is off', async () => {
+      for (const settings of [
+        // The shipped folder, declared where an administrator copied it.
+        {
+          ...limit,
+          extraKnownMarketplaces: { corp: { source: { source: 'directory', path: hoisted.shippedDir } } },
+          enabledPlugins: { [`clodex-${modId}@corp`]: true },
+        },
+        { pluginConfigs: { 'cc-plugin-sec-default@builtin': { options: { allowManagedModsOnly: false } } } },
+      ]) {
+        remote(settings);
+        const result = await launchCheck(installClaude('2.1.340'), false);
+        expect(result.mod, JSON.stringify(settings)).not.toBeNull();
+        expect(result.reported).toEqual([]);
+      }
+    });
+
+    it('reports an enabled build Claude Code cannot load: its marketplace folder does not hold it', async () => {
+      const elsewhere = join(home, 'not-the-mod');
+      mkdirSync(elsewhere, { recursive: true });
+      remote({
+        ...limit,
+        extraKnownMarketplaces: { clodex: { source: { source: 'directory', path: elsewhere } } },
+        enabledPlugins: { [`clodex-${modId}@clodex`]: true },
+      });
+      const result = await launchCheck(installClaude('2.1.340'), false);
+      expect(result.reported).toEqual([expect.stringContaining(`marketplace "clodex" (${elsewhere}) does not hold that build`)]);
+    });
+
+    it('says nothing about it on a launch that carries no mod', async () => {
+      remote(limit);
+      const below = await launchCheck(installClaude('2.1.323'), false);
+      expect(below.plan.kind).toBe('skip');
+      expect(below.reported).toEqual([]);
+      process.env.CLODEX_CLAUDE_MOD = '0';
+      const off = await launchCheck(installClaude('2.1.340'), false);
+      expect(off.plan).toMatchObject({ kind: 'skip', reason: 'switch-off' });
+      expect(off.reported).toEqual([]);
+    });
+  });
+
   it('reports a package that carries no usable mod as the same failure', async () => {
     // The patch target is below the floor and unpatched, so only the `no-mod` guard keeps the check
     // from offering to patch it.

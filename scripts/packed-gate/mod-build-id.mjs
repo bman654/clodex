@@ -1,8 +1,8 @@
-// Recompute the build id of a shipped (stamped) clodex mod: put the placeholders back at the sites
+// Recompute the build id of a shipped (stamped) clodex mod: put the placeholder back at the sites
 // the build stamped, then hash the result as the build does. A mod whose files were changed after
 // it was stamped no longer hashes to the id in its name.
 //
-// usage: node mod-build-id.mjs <shipped-mod-dir> <clodex-version>
+// usage: node mod-build-id.mjs <shipped-plugin-dir>   (dist/claude-mod/clodex-<id>)
 // Prints the recomputed id; exits 1 when a file or a stamped site is missing, or when the folder holds
 // a file the build does not ship (launchers publish every file in it).
 
@@ -12,11 +12,10 @@ import { dirname, join } from 'node:path';
 import {
   CLAUDE_MOD_FILES,
   CLAUDE_MOD_ID_PLACEHOLDER,
-  CLAUDE_MOD_VERSION_PLACEHOLDER,
   claudeModBuildId,
 } from '../build-claude-mod.mjs';
 
-const [shipped, version] = process.argv.slice(2);
+const [shipped] = process.argv.slice(2);
 
 // Each stamped site as the source writes it, and the shape the build turned it into.
 const SITES = {
@@ -25,7 +24,6 @@ const SITES = {
   ],
   'hooks/register.ts': [
     { from: /^const OWN_ID = '[0-9a-f]{12}';$/m, to: `const OWN_ID = '${CLAUDE_MOD_ID_PLACEHOLDER}';` },
-    { from: /^const OWN_VERSION = '[^']*';$/m, to: `const OWN_VERSION = '${CLAUDE_MOD_VERSION_PLACEHOLDER}';` },
   ],
 };
 
@@ -49,7 +47,7 @@ try {
     mkdirSync(dirname(join(source, file)), { recursive: true });
     writeFileSync(join(source, file), text);
   }
-  console.log(claudeModBuildId(source, version));
+  console.log(claudeModBuildId(source));
 } catch (error) {
   console.error(error instanceof Error ? error.message : String(error));
   process.exitCode = 1;

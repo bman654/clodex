@@ -112,7 +112,7 @@ refuses 'a cmd.exe launch carrying --plugin-dir' win_injects '["--plugin-dir","C
 
 # ── The materialised folder is the shipped build, every file, byte for byte ───────────────────
 
-echo 'the materialised copy matches dist/claude-mod/ exactly'
+echo 'the materialised copy matches the shipped plugin folder exactly'
 holds 'an identical copy' same_tree "$shipped" "$copy"
 partial="$SCRATCH/mod-partial"
 mkdir -p "$partial/.claude-plugin" "$partial/hooks"

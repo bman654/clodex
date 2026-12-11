@@ -69,3 +69,25 @@ describe('tag backstop on another agent\'s message', () => {
     for (const text of lookalikes) expect(refusal(text), text).toBeUndefined();
   });
 });
+
+describe('tag backstop cause', () => {
+  const tagged = (prompt: string) => ({
+    model: 'claude-opus-5-5',
+    messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
+  });
+  const CAUSE = 'Claude Code here runs only mods your organization\'s managed settings enable (allowManagedModsOnly).';
+
+  it('names what managed settings say about the mod when a tag went unread', () => {
+    const asked: string[] = [];
+    const cause = () => { asked.push('asked'); return CAUSE; };
+    const text = tagBackstopRefusal(tagged('[model: sol]\ngo'), 'messages', AGENT, identify, cause);
+    expect(text).toContain(`instead. ${CAUSE} The agent was NOT started.`);
+    expect(tagBackstopRefusal(tagged('[model: sol]\ngo'), 'messages', AGENT, identify, () => null))
+      .toContain("instead. The agent was NOT started.");
+    // Only an unread tag asks: an untagged or malformed prompt never reads the managed settings.
+    asked.length = 0;
+    expect(tagBackstopRefusal(tagged('go'), 'messages', AGENT, identify, cause)).toBeUndefined();
+    expect(tagBackstopRefusal(tagged('[model: ]\ngo'), 'messages', AGENT, identify, cause)).not.toContain(CAUSE);
+    expect(asked).toEqual([]);
+  });
+});

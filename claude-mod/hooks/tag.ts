@@ -330,6 +330,36 @@ export function readModSwitch(value: unknown): 'on' | 'off' | undefined {
   return SWITCH_OFF.has(word) ? 'off' : SWITCH_ON.has(word) ? 'on' : undefined;
 }
 
+// ── Managed mods only ───────────────────────────────────────────────
+//
+// Read by the mod from Claude Code's policy settings, and by the launchers from the managed settings
+// files, so both judge the setting alike.
+
+/**
+ * `allowManagedModsOnly` as one managed settings document sets it, or `undefined` when it does not:
+ * an option of the built-in `cc-plugin-sec-default` plugin, read where Claude Code's check reads it
+ * (`ict`, 2.1.337). A value its settings schema rejects (not a string, number, boolean or list of
+ * strings) counts as not set.
+ */
+export function allowManagedModsOnlyOf(settings: unknown): unknown {
+  const options = recordOf(recordOf(recordOf(recordOf(settings)?.['pluginConfigs'])?.['cc-plugin-sec-default@builtin'])?.['options']);
+  const value = options?.['allowManagedModsOnly'];
+  const valid = ['string', 'number', 'boolean'].includes(typeof value)
+    || (Array.isArray(value) && value.every(item => typeof item === 'string'));
+  return valid ? value : undefined;
+}
+
+/** Whether that value lets Claude Code run only managed mods: anything but absent or `false`. */
+export function limitsModsToManaged(value: unknown): boolean {
+  return value !== undefined && value !== false;
+}
+
+function recordOf(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined;
+}
+
 // ── The bridge file ─────────────────────────────────────────────────
 //
 // Read by the mod on every hook and by the launchers for the window they seed, so both judge one
@@ -656,10 +686,15 @@ export function malformedTagText(key: string | undefined): string {
     + `[1m] or [2m] and nothing else on the line. ${AGENT_NOT_STARTED}`);
 }
 
-/** A tag that reached a gateway: nothing in the session routed it, so it would run on `model`. */
-export function unconsumedTagText(key: string, model: string): string {
+/**
+ * A tag that reached a gateway: nothing in the session routed it, so it would run on `model`.
+ * `cause` is the gateway's own sentence on why, if it knows one; it is left out rather than let a
+ * classifier phrase in it reduce the whole refusal to the plain one.
+ */
+export function unconsumedTagText(key: string, model: string, cause?: string): string {
+  const why = cause !== undefined && !carriesClassifierPhrase(cause) ? ` ${cause}` : '';
   return refusal(q => `clodex could not route this agent to '${q(key)}': nothing in this session read `
-    + `its [model: ${q(key)}] tag, so it would have run on '${q(model)}' instead. ${AGENT_NOT_STARTED}`);
+    + `its [model: ${q(key)}] tag, so it would have run on '${q(model)}' instead.${why} ${AGENT_NOT_STARTED}`);
 }
 
 /**

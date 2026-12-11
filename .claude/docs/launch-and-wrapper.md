@@ -96,10 +96,13 @@ a leftover Agent `model: "sol"` (a session created under the patch) into the tag
 the mod cannot route it refuses with a reason; it never lets a tagged agent run on another model.
 
 - **Build and identity.** `pnpm build` (tsup's `onSuccess`, `scripts/build-claude-mod.mjs`) copies
-  `claude-mod/` to `dist/claude-mod/` and stamps a build id (a hash of its files and the clodex
-  version) into the plugin name `clodex-<id>` and the mod's `OWN_ID`, and the version into
-  `OWN_VERSION`. The launcher reads the id back from the shipped plugin name and sets
-  `CLODEX_MOD_ID`; while that build is loaded, a mod of any other build is inert in that session.
+  `claude-mod/` into `dist/claude-mod/clodex-<id>/` and stamps a build id, a hash of the mod's files
+  alone, into the plugin name `clodex-<id>` and the mod's `OWN_ID`. The clodex version is not part of
+  it: a release that leaves the mod's files alone keeps its id, so a managed install (below) lasts
+  until the mod changes. `dist/claude-mod/` is a directory marketplace, `clodex`, with that one plugin
+  and a README for administrators. The launcher reads the id back from the marketplace and the
+  plugin's own manifest and sets `CLODEX_MOD_ID`; while that build is loaded, a mod of any other
+  build is inert in that session.
 - **The packed gate** (`scripts/packed-gate.sh`, run before a release is approved; how to run it is
   in `RELEASING.md`) checks all of this on the installed tarball rather than the working tree: the
   shipped folder, one build id across `plugin.json`, `OWN_ID`, a re-hash of the shipped files and
@@ -114,15 +117,67 @@ the mod cannot route it refuses with a reason; it never lets a tagged agent run 
   can name a build that is not loaded at all. Claude Code gives a mod no list of the other loaded
   mods, and a mod loaded after the session started runs its hooks before its own late
   `session.start`, which nothing awaits (2.1.337 bundle), so no build can tell "the named build is
-  absent" from "not seen yet". Every build adds `<id>@<version>` to `CLODEX_MOD_LOADED` (process
+  absent" from "not seen yet". Every build adds `<id>@<contract>` to `CLODEX_MOD_LOADED` (process
   env, shared by every plugin) on entry to every hook; a build the environment does not name never
   routes: until the named build shows up there it refuses tags with the restart command
-  (`claude daemon stop --any`), and after that it stays inert. When the environment names no build
+  (`claude daemon stop --any`), and after that it stays inert. Where managed settings allow only
+  managed mods, the refusal adds the administrator's remedy (below). When the environment names no build
   at all, the refusal also names a pane teammate (below) and the `in-process` setting, since the
   restart does nothing for one. One build routes, or none does and
   tags are refused, in any interleaving. `CLODEX_CLAUDE_MOD` set to `0`/`false`/`no`/`off` (any
   case) in the session's environment makes every build inert. Launchers scrub an inherited roll
   call with the other mod variables.
+  Builds before the id stopped hashing the clodex version (2.23.0) skip a roll-call entry without an
+  `@`, so every build keeps writing one.
+- **Managed mods only.** With `allowManagedModsOnly` in the options of Claude Code's built-in
+  `cc-plugin-sec-default` plugin, read from the policy source only, Claude Code leaves out the
+  hooks module of every mod that managed settings do not enable, ours from `--plugin-dir` included,
+  and logs why only to its debug log (2.1.337 bundle; the strings are in 2.1.341). Managed settings
+  enable a plugin by `name@marketplace: true`, exactly, with no wildcard; a `--plugin-dir` copy whose
+  name a managed entry names is locked out ("blocked by managed settings"). So an administrator
+  copies `dist/claude-mod/` and enables `clodex-<id>@clodex`; Claude Code then runs that copy and
+  keeps the launch's same-named one out. The policy changes nothing about how a launcher passes the
+  mod, so it never acts on its approximate reading of managed settings beyond the warning.
+  - `src/managed-mod-policy.ts` reads the managed folder (`managed-settings.json`, then the
+    `managed-settings.d/*.json` drop-ins by name), the macOS managed-preferences files (through
+    `plutil`, only when one exists) and the server-managed cache (`remote-settings.json` in Claude
+    Code's config folder). Like Claude Code (`xU`, `en`) it uses only the highest of those that has
+    settings, unless the first one at or above it to set `managedSourcesBehavior` says `"merge"`.
+    It reads `allowManagedModsOnly` only under the full plugin name, as Claude Code's check (`ict`)
+    does. Approximate on purpose, since it only decides a warning: it does not check that a source
+    is trusted (a managed file this account can write, an unconfirmed server-managed cache) and does
+    not read the Windows registry.
+  - Both launchers warn at launch when the policy is on and the settings in use do not enable this
+    build (`managedModNotice`), naming the folder to copy and the entry to enable, and saying so when
+    the entry sits in a lower source that has no effect. `clodex claude` reports it with its other
+    launch problems (`reportLaunchProblem`); `clodex-claude` prints it for an SDK chat launch or a
+    terminal stderr, like its other notices.
+  - The gateways' refusal of an unread tag adds the same sentence as "the likely cause"
+    (`managedPolicyCause` in `src/model-refusals.ts`), read only when it refuses, and dropped when it
+    carries a classifier phrase (a path holding `fallback`, say). An Agent call that names `model:
+    "sol"` instead fails Claude Code's own schema check before any gateway sees it. It describes the
+    gateway's machine and package, not the session's, so `clodex server --listen network`, whose
+    clients may be elsewhere, leaves it out.
+  - A managed copy of another build, in a session whose environment names a different one, refuses
+    tags with both remedies (`managedStaleText`): the administrator installs the named build, or,
+    for a warm background process from before an upgrade, the restart. A build id cannot say which
+    is newer. It reads the policy with `$.settings.read({ source: 'policy' })`, and under it a build
+    whose hooks run is a managed one.
+  - Measured for this change on Linux with Claude Code 2.1.341, in a container against a stub
+    upstream: a root-owned managed copy the user cannot write loads in place and routes a tagged
+    agent, with nothing written into it. (#372's reporter saw a managed copy admitted and its hook
+    run, but drove no routed request.)
+  - A managed `enabledPlugins` entry for this build silences the warning unless clodex is certain
+    Claude Code cannot load it: the settings in use all declare its marketplace (under
+    `extraKnownMarketplaces` or the older `additionalMarketplaces`) as the same local folder, at an
+    absolute path once `~` is expanded, and that folder plainly lacks the build
+    (`marketplaceLacksPlugin`: no manifest file, a manifest listing named plugins but not it, or
+    nothing at all where its entry points; a manifest it cannot read or parse, a plugin list of
+    another shape, or a file where the folder belongs counts as holding it). Anything
+    else is taken on trust, because Claude Code can also admit a plugin through a strict allowlist
+    and a registered marketplace, resolves disagreeing sources under merge, and loads a plugin folder
+    without its own manifest; a warning that says agents cannot use clodex models when they can is
+    worse than none.
 - **Pane teammates.** With `teammateMode` `tmux`, Claude Code starts each agent-team teammate as a
   new `claude` process in a split pane: tmux's environment, plus what Claude Code forwards from the
   lead. Observed on 2.1.341 (darwin-arm64), 2026-12-10:

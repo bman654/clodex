@@ -10,10 +10,12 @@
 import type { EngineInterface, Register } from 'claude-code';
 import {
   AGENT_NOT_STARTED,
+  allowManagedModsOnlyOf,
   BRIDGE_CONTRACT,
   deliveredMessage,
   isClaudeName,
   judgeBridge,
+  limitsModsToManaged,
   malformedTagText,
   parseTag,
   passesWithoutRoute,
@@ -29,10 +31,11 @@ import {
   type ResolverMeaning,
 } from './tag.ts';
 
-/** This build's id. The build stamps it here and into the plugin name; the launcher sets the same. */
+/**
+ * This build's id, a hash of the mod's files. The build stamps it here and into the plugin name; the
+ * launcher sets the same.
+ */
 const OWN_ID = '__CLODEX_MOD_ID__';
-/** The clodex release this build shipped in, stamped by the build; it orders builds in a roll call. */
-const OWN_VERSION = '__CLODEX_VERSION__';
 
 type Route = BridgeRouteEntry;
 type ServedRoute = Extract<Route, { window: number }>;
@@ -81,6 +84,25 @@ const NOT_FROM_LAUNCH = 'this session\'s Claude Code process is missing the sett
   + 'keeps the settings it started with; for '
   + 'one, run `claude daemon stop --any` (it ends running background sessions) and start it again '
   + 'through clodex';
+
+/**
+ * A build running where managed settings let Claude Code run only managed mods
+ * (`allowManagedModsOnly`), in a session whose environment names another build. Under that policy
+ * a build whose hooks run is a managed one, and Claude Code leaves every other copy's hooks out, so
+ * the named build shows itself only if managed settings enable it too. Two known ways here, which
+ * this build cannot tell apart (a build id says nothing about which is newer): the managed copy is
+ * older than the clodex that launched the session, so an administrator has to install the named
+ * build; or a warm background process kept the environment of a launch from before a clodex
+ * upgrade, so the restart fixes it. The text gives both.
+ */
+function managedStaleText(named: string): string {
+  return 'Claude Code here runs only the mods your organization\'s managed settings enable '
+    + `(allowManagedModsOnly), which is clodex's mod build ${OWN_ID}, but this session's Claude Code `
+    + `process names build ${named}. If the session runs in a background process started before `
+    + 'clodex was upgraded, run `claude daemon stop --any` (it ends running background sessions) and '
+    + `start it again; otherwise ask your administrator to install build ${named} (a \`clodex claude\` `
+    + 'launch names the folder to copy)';
+}
 
 /** The Agent tool's `model` enum. Any other value fails its schema check. */
 const AGENT_MODEL_ENUM: ReadonlySet<string> = new Set(['sonnet', 'opus', 'haiku', 'fable']);
@@ -274,15 +296,19 @@ async function gatewayAlive($: Engine, pid: number): Promise<boolean> {
 // Claude Code does not tell a mod which other mods are loaded, and a mod loaded after the session
 // started runs its hooks before its own late `session.start`, which nothing waits for. So no build
 // can ever know that the named one is absent rather than not yet seen, and an unnamed build never
-// routes: while the named build has not shown itself it refuses a tag with the restart command, and
-// once it has, it stays out. Every build adds `<id>@<version>` to `CLODEX_MOD_LOADED` on entry to
+// routes: while the named build has not shown itself it refuses a tag with the restart command (and,
+// where managed settings allow only managed mods, the administrator's remedy too), and once it has,
+// it stays out. Every build adds `<id>@<contract>` to `CLODEX_MOD_LOADED` on entry to
 // every hook, before it judges anything, so the named build shows itself at its first hook, whatever
 // fires first. One build routes, or none does and tags are refused; never two, and never a tag let
 // through untouched. Launchers remove an inherited roll call with the rest of the mod's variables.
 
 const ROLL_CALL_SEPARATOR = ' ';
 
-/** Ids in the roll call. Each entry is `<id>@<version>`; the version says which release a build is from. */
+/**
+ * Ids in the roll call. Each entry is `<id>@<label>`: builds before the id stopped hashing the
+ * clodex version wrote the version there and skip an entry without an `@`, so every build writes one.
+ */
 function rollCallIds(text: string | undefined): string[] {
   return (text ?? '').split(ROLL_CALL_SEPARATOR).flatMap(entry => {
     const at = entry.indexOf('@');
@@ -298,7 +324,7 @@ async function answerRollCall($: Engine): Promise<void> {
   try {
     const current = await $.env.get('CLODEX_MOD_LOADED');
     if (rollCallIds(current).includes(OWN_ID)) return;
-    const own = `${OWN_ID}@${OWN_VERSION}`;
+    const own = `${OWN_ID}@${BRIDGE_CONTRACT}`;
     await $.env.set('CLODEX_MOD_LOADED', current ? `${current}${ROLL_CALL_SEPARATOR}${own}` : own);
   } catch {
     // the others go on refusing
@@ -314,12 +340,23 @@ async function standing($: Engine): Promise<Standing> {
   return 'orphaned';
 }
 
+/** Whether Claude Code's policy settings let only managed mods run. A read that fails counts as no. */
+async function onlyManagedMods($: Engine): Promise<boolean> {
+  try {
+    return limitsModsToManaged(allowManagedModsOnlyOf(await $.settings.read({ source: 'policy' })));
+  } catch {
+    return false;
+  }
+}
+
 async function readState($: Engine): Promise<ModState> {
   const own = await standing($);
   if (own === 'inert') return { kind: 'inert' };
   // An unnamed build only ever refuses: it cannot know that the named build is not loaded.
   if (own === 'orphaned') {
-    return { kind: 'unbridged', why: (await $.env.get('CLODEX_MOD_ID')) ? STALE_BACKGROUND : NOT_FROM_LAUNCH };
+    const named = await $.env.get('CLODEX_MOD_ID');
+    if (!named) return { kind: 'unbridged', why: NOT_FROM_LAUNCH };
+    return { kind: 'unbridged', why: await onlyManagedMods($) ? managedStaleText(named) : STALE_BACKGROUND };
   }
   const path = await $.env.get('CLODEX_MOD_DATA');
   if (!path) return { kind: 'unbridged', why: NOT_CONNECTED };
