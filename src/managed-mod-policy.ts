@@ -25,7 +25,7 @@ import { getClaudeConfigDir } from './paths.js';
 const CLODEX_PLUGIN_KEY = /^clodex-([0-9a-f]{12})@(.+)$/;
 const PLIST_DOMAIN = 'com.anthropic.claudecode';
 /** Claude Code reads at most this much of a managed settings file or a plist's conversion. */
-const MAX_SETTINGS_BYTES = 2 * 1024 * 1024;
+export const MAX_SETTINGS_BYTES = 2 * 1024 * 1024;
 /** And this much of its server-managed settings cache (`Tt`, 2.1.337). */
 const MAX_REMOTE_BYTES = 8 * 1024 * 1024;
 /** The marketplace `dist/claude-mod/` declares (`scripts/build-claude-mod.mjs`). */
@@ -107,10 +107,13 @@ function decodeJson(bytes: Buffer): unknown {
 }
 
 /** A JSON file as read: missing, present but not readable as JSON within the limit, or its value. */
-type Inspection = { kind: 'absent' } | { kind: 'unreadable' } | { kind: 'read'; value: unknown };
+export type Inspection = { kind: 'absent' } | { kind: 'unreadable' } | { kind: 'read'; value: unknown };
 
-/** A regular file of JSON within `limit` bytes, opened without blocking (a FIFO returns at once). */
-function inspectJson(path: string, limit: number): Inspection {
+/**
+ * A regular file of JSON within `limit` bytes, opened without blocking (a FIFO returns at once).
+ * Also how a launch reads the user's own settings for their `/model` rows (`claude-mod-picker.ts`).
+ */
+export function inspectJson(path: string, limit: number): Inspection {
   let fd: number | undefined;
   try {
     fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));

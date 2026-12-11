@@ -158,6 +158,17 @@ export function publishBridgeFile(
  * still running.
  */
 export function readBridgeSeed(path: string, env: NodeJS.ProcessEnv, mainModel?: string): number | undefined {
+  const bridge = readLiveBridge(path, env);
+  return bridge === undefined ? undefined : bridgeSeed(bridge, mainModel);
+}
+
+/**
+ * The bridge file at `path` when the hook would route by it in a session started with `env`:
+ * `judgeBridge`, the mod's own judgement (this contract, whole, from the gateway on the port `env`
+ * sends to), and a writer that is still running. A launch reads it once for both the window seed
+ * and the `/model` picker rows (`claude-mod-picker.ts`).
+ */
+export function readLiveBridge(path: string, env: NodeJS.ProcessEnv): BridgeRead | undefined {
   let text: string;
   try {
     text = readFileSync(path, 'utf8');
@@ -168,8 +179,11 @@ export function readBridgeSeed(path: string, env: NodeJS.ProcessEnv, mainModel?:
     proxy: env['HTTPS_PROXY'] ?? env['https_proxy'],
     endpoint: env['ANTHROPIC_BASE_URL'],
   });
-  if (read.kind !== 'bridge' || !isPidAlive(read.bridge.pid)) return undefined;
-  const { bridge } = read;
+  return read.kind === 'bridge' && isPidAlive(read.bridge.pid) ? read.bridge : undefined;
+}
+
+/** The window a launch seeds from a live bridge (`readBridgeSeed`). */
+export function bridgeSeed(bridge: BridgeRead, mainModel?: string): number {
   const route = mainModel === undefined ? undefined : bridge.routes.get(routeLookupKey(mainModel, bridge.lookup));
   return route !== undefined && !('unavailable' in route) ? route.window : bridge.baseWindow;
 }

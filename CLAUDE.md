@@ -176,13 +176,17 @@ These bite from outside the subsystem that owns them, so they live here rather t
   `.claude/docs/patcher.md`.
 - **Do not restructure `src/oauth/responses-websocket.ts` or `src/sdk-adapter.ts`.** The
   continuation and translation logic took extensive real-world testing. Surgical changes only.
-- **`~/.claude/settings.json` is never touched by clodex, and launch config never writes under
+- **`~/.claude/settings.json` is never written by clodex, and launch config never writes under
   `~/.claude`.** (`clodex patch` is the exception that is not launch config: it can replace a
-  Claude Code install that lives there, such as `~/.claude/local`.) Launch config reaches the child
-  process only: environment variables, `--model`, and, on Claude
-  Code 2.1.324 and later, `--plugin-dir <folder>` in front of the arguments, naming clodex's mod
-  materialised under `$CLODEX_HOME/claude-mod/`. The mod also travels in `CLAUDE_CODE_PLUGIN_DIRS`,
-  which is all a launch gets when its first argument is a Claude Code command word or entry flag.
+  Claude Code install that lives there, such as `~/.claude/local`.) A proxy-mode launch reads the
+  user settings file (`$CLAUDE_CONFIG_DIR/settings.json`, else `~/.claude/settings.json`, or
+  `cowork_settings.json` in Cowork) only for its `modelPicker` rows, and only when it has rows to add. Launch config reaches the child process only: environment variables,
+  `--model`, and, on Claude Code 2.1.324 and later, `--plugin-dir <folder>` in front of the
+  arguments, naming clodex's mod materialised under `$CLODEX_HOME/claude-mod/`, followed, on a
+  proxy-mode launch with rows to add and no settings of its own (`--settings`, or `settings` in
+  `--initialize-fields`), by `--settings <json>` holding
+  the `/model` picker rows (`src/claude-mod-picker.ts`). The mod also travels in `CLAUDE_CODE_PLUGIN_DIRS`, which is all a
+  launch gets when its first argument is a Claude Code command word or entry flag.
 - **tweakcc's current node-lief loaders import prebuilds by path.** The old direct
   `node-gyp-build` dependency is no longer needed. npm users have no lockfile: a new node-lief
   1.x resolved at install time can repeat the 1.3.1 fault without a clodex change. If a fresh

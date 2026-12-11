@@ -13,6 +13,7 @@ import { readFileSync, realpathSync } from 'node:fs';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { readModSwitch } from '../claude-mod/hooks/tag.js';
 import { getClaudeModHome, type ShippedClaudeMod } from './claude-mod-package.js';
+import { type PickerLaunch, quotedArgLength } from './claude-mod-picker.js';
 
 /** The first Claude Code release whose hooks the mod needs (agent, workflow and resumed spawns). */
 export const CLAUDE_MOD_FLOOR = '2.1.324';
@@ -229,28 +230,70 @@ export function scrubInheritedModEnv(
   return scrubbed;
 }
 
-/** Whether `argv` already loads `folder` with a `--plugin-dir` before the first `--`. */
-function namesFolder(argv: readonly string[], folder: string): boolean {
+/**
+ * What `argv` already carries before the first `--`: a `--plugin-dir` that loads `folder`, settings of
+ * its own (a `--settings`, or `settings` among its `--initialize-fields`, which Claude Code refuses to
+ * combine with `--settings`), and whether the launch loads user settings: not under `--restricted`, nor
+ * when its `--setting-sources` (either spelling; the last one counts) leaves out `user`. Without
+ * either option Claude Code loads them. The same walk sums `argvLength`: every argument, `--` and
+ * what follows it included, quoted as Windows would, with a separating space each.
+ */
+function launchArgsCarry(
+  argv: readonly string[],
+  folder: string,
+): { folder: boolean; settings: boolean; userSettings: boolean; argvLength: number } {
   const target = canonicalPath(folder);
+  const carries = { folder: false, settings: false, userSettings: true, argvLength: 0 };
+  let restricted = false;
+  let options = true;
   for (let index = 0; index < argv.length; index++) {
     const arg = argv[index]!;
-    if (arg === '--') return false;
+    carries.argvLength += 1 + quotedArgLength(arg);
+    if (arg === '--') options = false;
+    if (!options) continue;
+    if (arg === '--settings' || arg.startsWith('--settings=')) carries.settings = true;
+    const fields = arg === '--initialize-fields' ? argv[index + 1] : arg.startsWith('--initialize-fields=') ? arg.slice('--initialize-fields='.length) : undefined;
+    if (fields !== undefined && fields.split(',').some(field => field.trim() === 'settings')) carries.settings = true;
+    const sources = arg === '--setting-sources' ? argv[index + 1] : arg.startsWith('--setting-sources=') ? arg.slice('--setting-sources='.length) : undefined;
+    if (sources !== undefined) carries.userSettings = sources.split(',').some(source => source.trim() === 'user');
+    if (arg === '--restricted') restricted = true;
     const value = arg === '--plugin-dir' ? argv[index + 1] : arg.startsWith('--plugin-dir=') ? arg.slice('--plugin-dir='.length) : undefined;
-    if (value !== undefined && canonicalPath(value) === target) return true;
+    if (value !== undefined && canonicalPath(value) === target) carries.folder = true;
   }
-  return false;
+  return restricted ? { ...carries, userSettings: false } : carries;
 }
 
 /**
  * Put `--plugin-dir <folder>` in front of `argv`, unless `argv` starts with a command word or an
  * entry flag, or already names the folder. Never appended: after `--` it would be prompt text, and
  * after a subcommand an unknown option.
+ *
+ * `settings` (a proxy-mode launch's `/model` picker rows, `claude-mod-picker.ts`) follows it as
+ * `--settings <value>` where this adds the flag, and not where `argv` carries settings of the
+ * caller's own (a `--settings`, or `settings` in `--initialize-fields`), passed through untouched. It is asked for only where this places it, and
+ * told whether the launch loads user settings and how long the rest of its command line is, quoted as
+ * Windows would; it may answer `undefined` for none.
  */
-export function withPluginDirArg(argv: readonly string[], folder: string): string[] {
+export function withPluginDirArg(
+  argv: readonly string[],
+  folder: string,
+  settings?: (launch: PickerLaunch) => string | undefined,
+): string[] {
   const first = argv[0];
   if (first !== undefined && (CLAUDE_ENTRY_FLAGS.has(first) || CLAUDE_COMMAND_WORDS.has(first))) return [...argv];
-  if (namesFolder(argv, folder)) return [...argv];
-  return ['--plugin-dir', folder, ...argv];
+  const carries = launchArgsCarry(argv, folder);
+  const plugin = carries.folder ? [] : ['--plugin-dir', folder];
+  // Starts at 1: the space before the value itself.
+  const argsLength = [...plugin, '--settings'].reduce((length, arg) => length + 1 + quotedArgLength(arg), 1) + carries.argvLength;
+  // Only beside a `--plugin-dir` this adds: a launch that names the folder itself is the caller's.
+  const value = settings === undefined || carries.settings || carries.folder
+    ? undefined
+    : settings({ userSettings: carries.userSettings, argsLength });
+  return [
+    ...plugin,
+    ...(value === undefined ? [] : ['--settings', value]),
+    ...argv,
+  ];
 }
 
 /**

@@ -3,7 +3,7 @@
 // bridge file and the window seed. The gateways and Claude Code are stand-ins; the decision, the
 // materialised folder and the environment are real.
 
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -164,7 +164,7 @@ describe('clodex claude --proxy', () => {
     expect(env).not.toHaveProperty('CLODEX_MOD_LOADED');
     expect(model).toBeUndefined();
     expect(args).toEqual(['-p', 'hi']);
-    expect(options).toEqual({ modFolder: modFolder() });
+    expect(options).toEqual({ modFolder: modFolder(), settings: expect.any(Function) });
     expect(env).toMatchObject({
       CLAUDE_CODE_PLUGIN_DIRS: modFolder(),
       CLODEX_MOD_ID: modId,
@@ -175,6 +175,65 @@ describe('clodex claude --proxy', () => {
     });
     expect(existsSync(join(modFolder(), 'hooks', 'register.ts'))).toBe(true);
     expect(vi.mocked(runLaunchPatchCheck).mock.calls[0]?.[0]).toMatchObject({ mod: { kind: 'inject' }, modLoaded: true });
+  });
+
+  it('gives the launch /model picker rows from the same bridge, and the user\'s own first', async () => {
+    const previous = process.env.CLAUDE_CONFIG_DIR;
+    const config = mkdtempSync(join(tmpdir(), 'clodex-run-command-config-'));
+    process.env.CLAUDE_CONFIG_DIR = config;
+    try {
+      writeFileSync(join(config, 'settings.json'), JSON.stringify({ modelPicker: { options: [{ model: 'mine' }] } }));
+      stubProxyMode();
+      expect(await runClaudeCommand(parseArgs(['claude', '--proxy', '--', '-p', 'hi']))).toBe(0);
+      const settings = launched().options?.settings;
+      expect(JSON.parse(settings!({ userSettings: true, argsLength: 0 })!)).toEqual({
+        modelPicker: { options: [{ model: 'mine' }, { model: 'sol', label: 'Sol', description: 'via clodex · 500K context' }] },
+      });
+      // A launch that does not load user settings gets clodex's rows alone.
+      expect(JSON.parse(settings!({ userSettings: false, argsLength: 0 })!)).toEqual({
+        modelPicker: { options: [{ model: 'sol', label: 'Sol', description: 'via clodex · 500K context' }] },
+      });
+    } finally {
+      if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = previous;
+      rmSync(config, { recursive: true, force: true });
+    }
+  });
+
+  it('passes no /model picker rows when the binary gave no Claude Code version', async () => {
+    vi.mocked(probeClaudeVersion).mockResolvedValue(null);
+    stubProxyMode();
+    expect(await runClaudeCommand(parseArgs(['claude', '--proxy', '--', '-p', 'hi']))).toBe(0);
+    expect(launched().options).toEqual({ modFolder: modFolder() });
+  });
+
+  it('writes why the user\'s own rows were left out to the --trace proxy debug log', async () => {
+    const previous = process.env.CLAUDE_CONFIG_DIR;
+    const config = mkdtempSync(join(tmpdir(), 'clodex-run-command-config-'));
+    process.env.CLAUDE_CONFIG_DIR = config;
+    try {
+      writeFileSync(join(config, 'settings.json'), 'not json');
+      const logs = join(process.env.CLODEX_HOME!, 'logs', 'sessions');
+      const pickerLines = (): string => (existsSync(logs) ? readdirSync(logs) : [])
+        .map(name => readFileSync(join(logs, name), 'utf8')).join('')
+        .split('\n').filter(line => line.includes('/model picker:')).join('\n');
+      stubProxyMode();
+      expect(await runClaudeCommand(parseArgs(['claude', '--proxy', '--', '-p', 'hi']))).toBe(0);
+      launched().options!.settings!({ userSettings: true, argsLength: 0 });
+      expect(pickerLines()).toBe('');
+      vi.mocked(launchClaude).mockClear();
+      stubProxyMode();
+      expect(await runClaudeCommand(parseArgs(['claude', '--proxy', '--trace', '--', '-p', 'hi']))).toBe(0);
+      expect(JSON.parse(launched().options!.settings!({ userSettings: true, argsLength: 0 })!)).toEqual({
+        modelPicker: { options: [{ model: 'sol', label: 'Sol', description: 'via clodex · 500K context' }] },
+      });
+      expect(readdirSync(logs).some(name => name.includes('claude-proxy-debug'))).toBe(true);
+      expect(pickerLines()).toContain(`/model picker: could not read ${join(config, 'settings.json')} as JSON`);
+    } finally {
+      if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = previous;
+      rmSync(config, { recursive: true, force: true });
+    }
   });
 
   it('keeps and leaves unmarked a caller\'s window equal to the base window', async () => {
@@ -365,6 +424,8 @@ describe('a nested endpoint launch', () => {
             expect(JSON.parse(readFileSync(join(home, 'config.json'), 'utf8'))).toMatchObject({ favoriteModels: [{}] });
           }
           const { env } = launched();
+          // Endpoint launches get their rows from model discovery, never from --settings.
+          expect(launched().options ?? {}).not.toHaveProperty('settings');
           expect(env['ANTHROPIC_BASE_URL']).toBe(`http://127.0.0.1:${ENDPOINT_PORT}`);
           expect(env['CLAUDE_CODE_MAX_CONTEXT_TOKENS']).toBe('262144');
           expect(env).not.toHaveProperty('CLODEX_MOD_LOADED');

@@ -254,7 +254,40 @@ the mod cannot route it refuses with a reason; it never lets a tagged agent run 
   argv is never edited, since `--plugin-dir` in front of another program's arguments (a `node`
   running a script) breaks it; the environment gains `CLAUDE_CODE_PLUGIN_DIRS`, `CLODEX_MOD_ID`,
   `CLODEX_MOD_DATA` and the window seed. The argument is what survives a caller's `--settings`
-  replacing `CLAUDE_CODE_PLUGIN_DIRS`. Every launch first removes what an earlier clodex launcher
+  replacing `CLAUDE_CODE_PLUGIN_DIRS`. A proxy-mode launch (`clodex claude --proxy`, or the wrapper
+  with a proxy server) follows it with `--settings <json>`: one `modelPicker.options` row per route
+  the bridge advertises (`model` = the bridge key, `label` = the route label, `description` =
+  `via clodex · <window> context`, no `behavesAs`), from the same live-bridge read as the window
+  seed (`readLiveBridge`). Claude Code 2.1.341 takes `modelPicker` whole from the highest of
+  managed, `--settings` and user settings that defines it, so the user's own `modelPicker` is read
+  from `$CLAUDE_CONFIG_DIR/settings.json`, else `.claude/settings.json` in the home folder
+  (`cowork_settings.json` under a truthy `CLAUDE_CODE_USE_COWORK_PLUGINS`; an empty home variable
+  counts as unset; on
+  Windows, names in any case and `USERPROFILE` before `HOME`, as Claude Code's runtime takes them
+  there; never written) and its
+  rows and keys go first, with each clodex row whose `model` none of the user's rows has (compared
+  ignoring case) appended. clodex's own rows are never merged with each other: two routes whose ids
+  differ only in case are two rows. A launch that does not load user settings (`--setting-sources`
+  without `user`, `--restricted`, or a truthy `CLAUDE_CODE_RESTRICTED`) does not have their picker
+  carried in. A user file that cannot be read or merged
+  leaves clodex's rows alone; a value over `MAX_PICKER_SETTINGS_LENGTH` (16 KiB, measured as Windows
+  quotes it, escapes included; on Windows also no more than the 32,767-character command line has
+  left after the other arguments and 1,024 characters for the program path) or one `JSON.stringify`
+  cannot write passes nothing, so
+  the user's own picker still applies. Each says why on the trace log (`clodex claude --trace`'s
+  proxy debug log, or stderr before exec under `CLODEX_TRACE=1` for the wrapper). Nothing is passed
+  when the bridge advertises nothing, when every row is already the user's, when the argv carries a
+  `--settings` of its own before `--` or names `settings` in `--initialize-fields` (2.1.341 refuses
+  that next to `--settings`: "--initialize-fields=settings cannot be used with --settings"), or (`clodex claude` as the wrapper) when the binary gave no
+  Claude Code version. `withPluginDirArg` asks for the value only where it would place it, after
+  its one argv walk (which also sums the argv's quoted length), and the answer may still be none. The wrapper decides between exec and a spawn only after it has asked: a Windows launch
+  through a `.cmd` it cannot follow to the native binary spawns through `cmd.exe`, which drops the
+  value (and the trace note about it), and a VS Code launch that weighs a patched copy may ask twice.
+  The argv walk knows no option's arity: a value that looks like an option, or a bare `--` given as
+  a value, is read as one, as for `--plugin-dir`. The value is inline JSON: 2.1.341 reads a `--settings` value that parses as JSON as
+  settings and writes no file for it, and reads anything else as a path, so a malformed value would
+  fail the launch. A shell spawn carries no clodex argument, so it gets no rows.
+  `src/claude-mod-picker.ts`. Every launch first removes what an earlier clodex launcher
   passed down (`scrubInheritedModEnv`; `clodex claude` does it before `buildChildEnv` writes the
   launch's own window, `claudeModLaunchBase`, so a fresh window equal to an inherited seed is
   kept). Nothing is injected below the floor, with the switch off (`CLODEX_CLAUDE_MOD` or
