@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.24.0](https://github.com/bman654/clodex/compare/v2.23.0...v2.24.0) (2026-12-11)
+
+
+### Features
+
+* **launch:** say when company policy blocks clodex models, and ship a copy admins can install ([#373](https://github.com/bman654/clodex/issues/373)) ([f3792f2](https://github.com/bman654/clodex/commit/f3792f28039f1f7ce5b4d06c2ab3b3f9cc3e19db))
+
 ## [2.23.0](https://github.com/bman654/clodex/compare/v2.22.1...v2.23.0) (2026-12-10)
 
 
