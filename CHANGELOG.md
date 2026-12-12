@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.24.1](https://github.com/bman654/clodex/compare/v2.24.0...v2.24.1) (2026-12-12)
+
+
+### Bug Fixes
+
+* **models:** make GPT-6.3 Astra available on ChatGPT plans ([#378](https://github.com/bman654/clodex/issues/378)) ([5d7148a](https://github.com/bman654/clodex/commit/5d7148a2705d66be96855987606b963de54198fe))
+
 ## [2.24.0](https://github.com/bman654/clodex/compare/v2.23.0...v2.24.0) (2026-12-11)
 
 
