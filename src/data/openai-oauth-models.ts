@@ -59,6 +59,12 @@ export const CHATGPT_CODEX_UNSUPPORTED_MODELS = new Set<string>([
 // A model with no ceiling here has none above its default window.
 // Minimum client versions and transport flags checked against the live catalog on 2026-09-24.
 const OPENAI_OAUTH_MODEL_SEEDS: OAuthModelSeed[] = [
+  // GPT-6.3 Astra. The window, ceiling and Responses-Lite flags are what the live Codex
+  // catalog returned on 2026-12-11. The catalog publishes minimal_client_version
+  // 0.177.0, but omitted the row at 0.177.0 and listed it at 0.177.1 (#376), so this
+  // seed records that observed gate, as gpt-6.1-sol's does. It reports no output
+  // limit, so none is seeded. CODEX_RESPONSES_LITE_VERSION must stay at or above this.
+  { id: 'gpt-6.3-astra',        name: 'GPT-6.3 Astra',     contextWindow: 272_000, maxContextWindow: 872_000, reasoning: true, useResponsesLite: true, preferWebSockets: true, minimalClientVersion: '0.177.1' },
   // GPT-6.2 family. The windows and Responses-Lite flags are what the live Codex
   // catalog returned on 2026-11-17. Both rows publish minimal_client_version 0.166.0
   // and were omitted at 0.159.0; the catalog reports no output limit for them, so

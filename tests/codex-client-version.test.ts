@@ -35,9 +35,26 @@ describe('Codex client version precedence', () => {
 });
 
 describe('offline seeded Codex version contract', () => {
-  it('advertises at least the client versions verified with GPT-6.1 Sol and GPT-6.2', () => {
+  it('advertises at least the client versions verified with GPT-6.1 Sol, GPT-6.2 and GPT-6.3 Astra', () => {
     expect(compareCodexClientVersions(CODEX_RESPONSES_LITE_VERSION, '0.159.0')).toBeGreaterThanOrEqual(0);
     expect(compareCodexClientVersions(CODEX_RESPONSES_LITE_VERSION, '0.166.0')).toBeGreaterThanOrEqual(0);
+    expect(compareCodexClientVersions(CODEX_RESPONSES_LITE_VERSION, '0.177.1')).toBeGreaterThanOrEqual(0);
+  });
+
+  it('retains the GPT-6.3 Astra gate observed in the live catalog on 2026-12-11', () => {
+    // Published minimal_client_version is 0.177.0, but the catalog omitted the row at
+    // 0.177.0 and listed it at 0.177.1, so the seed records the observed gate.
+    const model = buildOpenAiOAuthModels().find(candidate => candidate.id === 'gpt-6.3-astra');
+    expect(model).toMatchObject({
+      minimalClientVersion: '0.177.1',
+      useResponsesLite: true,
+      preferWebSockets: true,
+      contextWindow: 272_000,
+      maxContextWindow: 872_000,
+      reasoning: true,
+    });
+    // The catalog reports no output limit for this row, so none is seeded.
+    expect(model?.maxOutputTokens).toBeUndefined();
   });
 
   it('retains the GPT-6.2 minimums and Responses-Lite flags measured in the live catalog on 2026-11-17', () => {

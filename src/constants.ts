@@ -26,7 +26,11 @@ export const CODEX_RESPONSES_LITE_WS_URL = 'wss://chatgpt.com/backend-api/codex/
 //
 // Raised to 0.166.0 on 2026-11-17: the catalog publishes minimal_client_version
 // 0.166.0 for gpt-6.2-sol and gpt-6.2-astra and omitted both at 0.159.0.
-export const CODEX_RESPONSES_LITE_VERSION = '0.166.0';
+// Raised to 0.177.1 on 2026-12-11 (#376): the catalog publishes minimal_client_version
+// 0.177.0 for gpt-6.3-astra but omitted it at 0.166.0, 0.176.9 and 0.177.0, and listed
+// it at 0.177.1; requests were refused at 0.177.0 and accepted at 0.177.1. On the account
+// measured, the 0.166.0 and 0.177.1 answers listed the same other models.
+export const CODEX_RESPONSES_LITE_VERSION = '0.177.1';
 // Sign in with ChatGPT (the `chatgpt` provider): plan tokens are spent on the public
 // API host, over the same Responses WebSocket protocol, with a bearer token only.
 export const CHATGPT_SIWC_API_BASE_URL = 'https://api.openai.com/v1';
