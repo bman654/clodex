@@ -1,7 +1,9 @@
 // src/claude-mod-launch.ts — clodex's Claude Code mod for `clodex claude` launches.
 
 import { releaseInheritedBashEnv, withBashEnvFile } from './bash-env-file.js';
-import { readBridgeSeed } from './claude-mod-bridge.js';
+import { bridgeSeed } from './claude-mod-bridge.js';
+import { modelPickerSettings, type PickerLaunch } from './claude-mod-picker.js';
+import type { BridgeRead } from '../claude-mod/hooks/tag.js';
 import {
   claudeModSetupFailed,
   claudeModSwitchedOff,
@@ -28,24 +30,25 @@ import { launchBinaryPatchState } from './patcher.js';
  * it records, and a probe's answer is recorded there, except on a dry run, which writes nothing. A
  * launch that only asks for the version or the help is not probed.
  *
- * `versionFile` is the real path of the file the version was read from (null when none was read,
+ * `version` is the binary's version as read (null when unknown or not read). `versionFile` is the
+ * real path of the file the version was read from (null when none was read,
  * or the file changed while it was asked), for the patch check to pair with that version.
  */
 export async function planClaudeModLaunch(
   claudePath: string,
   options: { dryRun?: boolean; args?: readonly string[] } = {},
-): Promise<{ plan: ClaudeModPlan; versionFile: string | null }> {
+): Promise<{ plan: ClaudeModPlan; version: string | null; versionFile: string | null }> {
   // Read before the switch: a switched-off launch's advice depends on the version it starts.
   const { version, file: versionFile } = isQueryOnlyLaunch(options.args ?? [])
     ? { version: null, file: null }
     : await readClaudeVersionForLaunch(claudePath, { write: options.dryRun !== true });
   if (claudeModSwitchedOff(process.env, loadPreferences().claudeMod)) {
-    return { plan: { kind: 'skip', reason: 'switch-off', version }, versionFile };
+    return { plan: { kind: 'skip', reason: 'switch-off', version }, version, versionFile };
   }
   // Below the floor nothing is injected, so the patch state (a full hash of a patched binary) is
   // never read there.
   if (version !== null && !reachesClaudeModFloor(version)) {
-    return { plan: { kind: 'skip', reason: 'below-floor', version }, versionFile };
+    return { plan: { kind: 'skip', reason: 'below-floor', version }, version, versionFile };
   }
   const plan = planClaudeMod({
     switchedOff: false,
@@ -53,7 +56,7 @@ export async function planClaudeModLaunch(
     patchState: launchBinaryPatchState(claudePath, version),
     shipped: readShippedClaudeMod(),
   });
-  return { plan, versionFile };
+  return { plan, version, versionFile };
 }
 
 /**
@@ -147,12 +150,35 @@ export function launchWindowOf(env: NodeJS.ProcessEnv): number | undefined {
 
 /**
  * The window a proxy-mode launch seeds: its `--model`'s route window, else the base window; none
- * unless the mod would route by the bridge in a session started with `childEnv`.
+ * unless the mod would route by the bridge in a session started with the child's environment
+ * (`bridge` is `readLiveBridge`'s answer for it).
  */
 export function proxyLaunchSeed(
-  bridgePath: string,
-  childEnv: NodeJS.ProcessEnv,
+  bridge: BridgeRead | undefined,
   claudeArgs: readonly string[],
 ): number | undefined {
-  return readBridgeSeed(bridgePath, childEnv, mainModelArgument(claudeArgs));
+  return bridge === undefined ? undefined : bridgeSeed(bridge, mainModelArgument(claudeArgs));
+}
+
+/**
+ * A proxy-mode launch's `/model` picker rows (`claude-mod-picker.ts`), from the same bridge read as
+ * its window seed, for `withPluginDirArg` to ask for where it places `--settings`. `trace` hears why
+ * the user's own rows could not be merged, or why no rows were passed.
+ */
+export function proxyLaunchPickerArg(
+  bridge: BridgeRead | undefined,
+  childEnv: NodeJS.ProcessEnv,
+  trace: (message: string) => void = () => {},
+): (launch: PickerLaunch) => string | undefined {
+  return launch => {
+    const picker = modelPickerSettings(bridge, childEnv, launch);
+    if (picker.note !== null) {
+      try {
+        trace(picker.note);
+      } catch {
+        // A trace log that cannot be written never stops the launch.
+      }
+    }
+    return picker.value;
+  };
 }

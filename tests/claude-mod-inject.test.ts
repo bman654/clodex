@@ -4,7 +4,8 @@
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { type PickerLaunch, quotedArgLength } from '../src/claude-mod-picker.js';
 import {
   CLAUDE_COMMAND_WORDS,
   CLAUDE_ENTRY_FLAGS,
@@ -77,6 +78,103 @@ describe('the argv rule over the measured first words', () => {
     }
     expect(flagged(['-p', '--', '--plugin-dir', folder])).toBe(true);
     expect(flagged(['--plugin-dir', join(root, 'other'), '-p', 'hi'])).toBe(true);
+  });
+});
+
+describe('the /model picker settings beside the flag', () => {
+  const ROWS = '{"modelPicker":{"options":[{"model":"sol","label":"Sol","description":"via clodex"}]}}';
+  /** A settings source that records whether it was asked. */
+  const source = (...given: [string | undefined] | []) => {
+    const value = given.length === 0 ? ROWS : given[0];
+    const asked = { count: 0 };
+    return { asked, settings: () => { asked.count++; return value; } };
+  };
+
+  it('follows the flag as one inline --settings value', () => {
+    const { asked, settings } = source();
+    expect(withPluginDirArg(['-p', 'hi'], folder, settings)).toEqual(['--plugin-dir', folder, '--settings', ROWS, '-p', 'hi']);
+    expect(withPluginDirArg([], folder, source().settings)).toEqual(['--plugin-dir', folder, '--settings', ROWS]);
+    expect(asked.count).toBe(1);
+  });
+
+  it('is never asked for, and never placed, where the flag is not: a command word or an entry flag', () => {
+    const { asked, settings } = source();
+    for (const argv of [...firstWords.becomesPromptWithFlag, ...firstWords.failsWithFlag, ...firstWords.sameEitherWay]) {
+      expect(withPluginDirArg(argv, folder, settings), argv.join(' ')).toEqual(argv);
+    }
+    for (const flag of CLAUDE_ENTRY_FLAGS) expect(withPluginDirArg([flag], folder, settings), flag).toEqual([flag]);
+    expect(asked.count).toBe(0);
+  });
+
+  it('leaves a launch that passes its own --settings, in either spelling, before `--`, to it', () => {
+    const { asked, settings } = source();
+    for (const argv of [
+      ['--settings', '/my/settings.json', '-p', 'hi'],
+      ['-p', 'hi', '--settings', '{"model":"opus"}'],
+      ['--settings={"model":"opus"}', '-p', 'hi'],
+    ]) {
+      expect(withPluginDirArg(argv, folder, settings), argv.join(' ')).toEqual(['--plugin-dir', folder, ...argv]);
+    }
+    expect(asked.count).toBe(0);
+    expect(withPluginDirArg(['-p', '--', '--settings', 'x'], folder, settings))
+      .toEqual(['--plugin-dir', folder, '--settings', ROWS, '-p', '--', '--settings', 'x']);
+  });
+
+  it('is not placed, nor asked for, when the argv already loads the folder itself', () => {
+    const { asked, settings } = source();
+    expect(withPluginDirArg(['--plugin-dir', folder, '-p', 'hi'], folder, settings)).toEqual(['--plugin-dir', folder, '-p', 'hi']);
+    expect(asked.count).toBe(0);
+  });
+
+  it('tells the source whether the launch loads user settings, from its last --setting-sources', () => {
+    const seen: boolean[] = [];
+    const settings = (launch: PickerLaunch) => { seen.push(launch.userSettings); return ROWS; };
+    for (const argv of [
+      ['-p', 'hi'],
+      ['--setting-sources', 'user,project', '-p', 'hi'],
+      ['--setting-sources=project,local', '-p', 'hi'],
+      ['--setting-sources', '', '-p', 'hi'],
+      ['--setting-sources', 'project', '--setting-sources', 'user', '-p', 'hi'],
+      ['--setting-sources', 'user', '--setting-sources', 'project', '-p', 'hi'],
+      ['--setting-sources', 'project, user', '-p', 'hi'],
+      ['-p', 'hi', '--', '--setting-sources', 'project'],
+      ['--restricted', '-p', 'hi'],
+      ['--setting-sources', 'user', '--restricted', '-p', 'hi'],
+      ['--restricted', '--setting-sources', 'user', '-p', 'hi'],
+      ['-p', 'hi', '--', '--restricted'],
+    ]) withPluginDirArg(argv, folder, settings);
+    expect(seen).toEqual([true, true, false, false, true, false, true, true, false, false, false, true]);
+  });
+
+  it('places nothing beside settings an SDK host delivers through --initialize-fields', () => {
+    const settings = vi.fn(() => ROWS);
+    for (const argv of [
+      ['--initialize-fields', 'settings', '-p'],
+      ['--initialize-fields=disallowedTools, settings', '-p'],
+    ]) expect(withPluginDirArg(argv, folder, settings)).toEqual(['--plugin-dir', folder, ...argv]);
+    expect(settings).not.toHaveBeenCalled();
+    for (const argv of [
+      ['--initialize-fields', 'disallowedTools', '-p'],
+      ['-p', '--', '--initialize-fields=settings'],
+    ]) expect(withPluginDirArg(argv, folder, settings)).toEqual(['--plugin-dir', folder, '--settings', ROWS, ...argv]);
+  });
+
+  it('tells the source how long the rest of the command line is, quoted as Windows would', () => {
+    const seen: number[] = [];
+    const settings = (launch: PickerLaunch) => { seen.push(launch.argsLength); return ROWS; };
+    withPluginDirArg(['-p', 'say "hi"'], folder, settings);
+    withPluginDirArg(['-p', '--', 'a prompt after the separator'], folder, settings);
+    const quoted = (args: string[]) => args.reduce((length, arg) => length + 1 + quotedArgLength(arg), 0);
+    // Plus 1 for the space before the value itself.
+    expect(seen).toEqual([
+      quoted(['--plugin-dir', folder, '--settings', '-p', 'say "hi"']) + 1,
+      quoted(['--plugin-dir', folder, '--settings', '-p', '--', 'a prompt after the separator']) + 1,
+    ]);
+    expect(quoted(['say "hi"'])).toBe(1 + 8 + 2 + 2);
+  });
+
+  it('places nothing when the source has no value', () => {
+    expect(withPluginDirArg(['-p', 'hi'], folder, source(undefined).settings)).toEqual(['--plugin-dir', folder, '-p', 'hi']);
   });
 });
 

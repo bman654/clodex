@@ -200,7 +200,7 @@ async function launch(
 
 async function startServer(
   mode: 'proxy' | 'endpoint',
-  bridge: { baseWindow: number; legacy?: boolean; pid?: number; port?: number } | null,
+  bridge: { baseWindow: number; legacy?: boolean; pid?: number; port?: number; routes?: Record<string, unknown> } | null,
 ): Promise<number> {
   const server = createServer(socket => socket.end());
   await new Promise<void>(done => server.listen({ port: 0, host: '127.0.0.1' }, () => done()));
@@ -226,7 +226,7 @@ async function startServer(
       // A bridge an older clodex build wrote has no `lookup`; the mod refuses to route by it.
       ...(bridge.legacy === true ? {} : { lookup: mode === 'proxy' ? 'route-id' : 'exact' }),
       baseWindow: bridge.baseWindow,
-      routes: {},
+      routes: bridge.routes ?? {},
     }));
   }
   return port;
@@ -716,6 +716,86 @@ describe('clodex-claude wrapper loads the Claude Code mod', () => {
     }
     const manifest = JSON.parse(readFileSync(join(modFolder(), '.claude-plugin', 'plugin.json'), 'utf8')) as { name: string };
     expect(manifest.name).toBe(`clodex-${modId}`);
+  });
+});
+
+describe('clodex-claude gives a proxy-mode launch /model picker rows', () => {
+  /** Routes as a proxy-mode gateway publishes them: an alias, a hidden alias target, a refusal. */
+  const ROUTES = {
+    sol: { label: 'GPT-6.2 Sol (OpenAI (ChatGPT))', window: 500_000, advertise: true, identity: 'sol-id' },
+    'clodex:openai-oauth:gpt-6.2-sol': { label: 'GPT-6.2 Sol (OpenAI (ChatGPT))', window: 500_000, advertise: false, identity: 'sol-id' },
+    astra: { label: 'astra', unavailable: 'its route is unavailable in this launch' },
+  };
+  const SOL_ROW = { model: 'sol', label: 'GPT-6.2 Sol (OpenAI (ChatGPT))', description: 'via clodex · 500K context' };
+  const userSettings = (): string => join(clodexHome, 'claude-config', 'settings.json');
+  const writeUserSettings = (text: string): void => {
+    mkdirSync(dirname(userSettings()), { recursive: true });
+    writeFileSync(userSettings(), text);
+  };
+  /** The launch's argv with the inline settings value decoded. */
+  const decoded = (args: string[]): unknown[] =>
+    args.map((arg, index) => (args[index - 1] === '--settings' ? JSON.parse(arg) : arg));
+
+  it('passes a row for each advertised route as --settings beside --plugin-dir', async () => {
+    await startServer('proxy', { baseWindow: 500_000, routes: ROUTES });
+    const { result, launched } = await launch(fakeClaude('claude', '2.1.341'), ['--model', 'sol', 'hi']);
+    expect(decoded(launched.args)).toEqual([
+      '--plugin-dir', modFolder(), '--settings', { modelPicker: { options: [SOL_ROW] } }, '--model', 'sol', 'hi',
+    ]);
+    expect(result.stderr).toBe('');
+  });
+
+  it('carries the user\'s own modelPicker first, and their row for a model in place of clodex\'s', async () => {
+    writeUserSettings(JSON.stringify({ modelPicker: { options: [{ model: 'mine' }, { model: 'SOL', label: 'Mine' }], replaceBuiltInOptions: true } }));
+    await startServer('proxy', { baseWindow: 500_000, routes: { ...ROUTES, luna: { ...ROUTES.sol, label: 'Luna', window: 272_000 } } });
+    const { launched } = await launch(fakeClaude('claude', '2.1.341'), ['-p', 'hi']);
+    expect(decoded(launched.args)).toEqual(['--plugin-dir', modFolder(), '--settings', {
+      modelPicker: {
+        options: [{ model: 'mine' }, { model: 'SOL', label: 'Mine' }, { model: 'luna', label: 'Luna', description: 'via clodex · 272K context' }],
+        replaceBuiltInOptions: true,
+      },
+    }, '-p', 'hi']);
+  });
+
+  it('leaves the user\'s own rows out of a launch whose --setting-sources does not load them', async () => {
+    writeUserSettings(JSON.stringify({ modelPicker: { options: [{ model: 'mine' }], replaceBuiltInOptions: true } }));
+    await startServer('proxy', { baseWindow: 500_000, routes: ROUTES });
+    const args = ['--setting-sources', 'project,local', '-p', 'hi'];
+    const { launched } = await launch(fakeClaude('claude', '2.1.341'), args);
+    expect(decoded(launched.args)).toEqual(['--plugin-dir', modFolder(), '--settings', { modelPicker: { options: [SOL_ROW] } }, ...args]);
+  });
+
+  it('passes no rows to an endpoint-mode launch, which gets them through model discovery', async () => {
+    await startServer('endpoint', { baseWindow: 500_000, routes: ROUTES });
+    const { launched } = await launch(fakeClaude('claude', '2.1.341'), ['-p', 'hi']);
+    expect(launched.args).toEqual(['--plugin-dir', modFolder(), '-p', 'hi']);
+  });
+
+  it('leaves a launch that passes its own --settings, a command word, or an unknown version alone', async () => {
+    await startServer('proxy', { baseWindow: 500_000, routes: ROUTES });
+    const own = ['--settings', '{"model":"opus"}', '-p', 'hi'];
+    expect((await launch(fakeClaude('claude', '2.1.341'), own)).launched.args).toEqual(['--plugin-dir', modFolder(), ...own]);
+    expect((await launch(fakeClaude('claude-mcp', '2.1.341'), ['mcp', 'list'])).launched.args).toEqual(['mcp', 'list']);
+    expect((await launch(fakeClaude('not-claude', null), ['-p', 'hi'])).launched.args).toEqual(['-p', 'hi']);
+  });
+
+  it('passes no rows from a bridge the mod would not route by', async () => {
+    await startServer('proxy', { baseWindow: 500_000, routes: ROUTES, port: 1 });
+    const { launched } = await launch(fakeClaude('claude', '2.1.341'), ['-p', 'hi']);
+    expect(launched.args).toEqual(['--plugin-dir', modFolder(), '-p', 'hi']);
+  });
+
+  it('passes clodex\'s rows alone over a user settings file it cannot read, saying so only under CLODEX_TRACE', async () => {
+    writeUserSettings('{ not json');
+    await startServer('proxy', { baseWindow: 500_000, routes: ROUTES });
+    const quiet = await launch(fakeClaude('claude', '2.1.341'), ['-p', 'hi']);
+    expect(decoded(quiet.launched.args)).toEqual(['--plugin-dir', modFolder(), '--settings', { modelPicker: { options: [SOL_ROW] } }, '-p', 'hi']);
+    expect(quiet.result.stderr).toBe('');
+    const off = await launch(fakeClaude('claude', '2.1.341'), ['-p', 'hi'], { CLODEX_TRACE: '0' });
+    expect(off.result.stderr).toBe('');
+    const traced = await launch(fakeClaude('claude', '2.1.341'), ['-p', 'hi'], { CLODEX_TRACE: '1' });
+    expect(traced.launched.args).toEqual(quiet.launched.args);
+    expect(traced.result.stderr).toContain(`clodex-claude: /model picker: could not read ${userSettings()} as JSON`);
   });
 });
 

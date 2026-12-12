@@ -9,6 +9,13 @@ import { OPENCODE_CACHE_PATH } from './constants.js';
 
 export const DEFAULT_CONTEXT_WINDOW = 200_000;
 
+/** A context window as clodex shows it to people: `272K`, `1.05M`, or the bare count below 1,000. */
+export function formatContextWindow(contextWindow: number): string {
+  if (contextWindow >= 1_000_000) return `${Number((contextWindow / 1_000_000).toFixed(2))}M`;
+  if (contextWindow >= 1_000) return `${Number((contextWindow / 1_000).toFixed(1))}K`;
+  return String(contextWindow);
+}
+
 /** OpenCode cache file provider keys (metadata enrichment only, not clodex registry ids). */
 const CACHE_PROVIDER_PRIORITY = new Set(['opencode', 'opencode-go']);
 
