@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.25.0](https://github.com/bman654/clodex/compare/v2.24.1...v2.25.0) (2026-12-14)
+
+
+### Features
+
+* **models:** list your aliases in Claude Code's /model picker again, without clodex patch ([#377](https://github.com/bman654/clodex/issues/377)) ([6dd2f82](https://github.com/bman654/clodex/commit/6dd2f82b78e2ddcdffa53eb6fed0251e17ed3de2))
+
 ## [2.24.1](https://github.com/bman654/clodex/compare/v2.24.0...v2.24.1) (2026-12-12)
 
 
