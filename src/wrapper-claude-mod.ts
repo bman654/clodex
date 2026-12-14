@@ -7,7 +7,7 @@
 
 import { existsSync, statSync } from 'node:fs';
 import { launchTakesBashEnvFile, releaseInheritedBashEnv, withBashEnvFile } from './bash-env-file.js';
-import { bridgeFilePath, readBridgeSeed } from './claude-mod-bridge.js';
+import { bridgeFilePath, bridgeSeed, readLiveBridge } from './claude-mod-bridge.js';
 import {
   claudeModSetupFailed,
   claudeModSwitchedOff,
@@ -22,6 +22,7 @@ import {
   type ClaudeModPlan,
 } from './claude-mod-inject.js';
 import { materialiseClaudeMod, readShippedClaudeMod } from './claude-mod-package.js';
+import { modelPickerSettings, type PickerLaunch } from './claude-mod-picker.js';
 import { planClaudeSpawn } from './claude-spawn.js';
 import { cachedClaudeVersion, claudeVersionForLaunch } from './claude-version-cache.js';
 import { loadPreferences } from './config.js';
@@ -86,6 +87,11 @@ export interface WrapperLaunch {
   serverPredatesMod: boolean;
   /** The launch's Bash commands get the user's own environment back (`bash-env-file.ts`). */
   bashEnvFile: boolean;
+  /**
+   * Why a proxy-mode launch's `/model` picker rows were passed without the user's own, or not passed
+   * at all (`claude-mod-picker.ts`); `null` when nothing needs saying.
+   */
+  pickerNote: string | null;
   /** The binary's version, as the plan read it; `null` when unknown or not read. */
   version: string | null;
   /**
@@ -123,12 +129,14 @@ export async function wrapperClaudeModLaunch(options: {
       modSetupFailed: claudeModSetupFailed(plan),
       serverPredatesMod: false,
       bashEnvFile: false,
+      pickerNote: null,
       version,
       managedModNotice: () => null,
     };
   }
   const bridgePath = options.state ? bridgeFilePath(options.state.mode, options.state.port, options.inherited) : undefined;
-  const seed = bridgePath === undefined ? undefined : readBridgeSeed(bridgePath, env);
+  const bridge = bridgePath === undefined ? undefined : readLiveBridge(bridgePath, env);
+  const seed = bridge === undefined ? undefined : bridgeSeed(bridge);
   const withMod = withClaudeModEnv(env, {
     folder: mod.folder,
     id: mod.id,
@@ -138,17 +146,29 @@ export async function wrapperClaudeModLaunch(options: {
   // A proxy-mode launch's Bash commands get the user's own network settings back. The mod replaces
   // the patch, which did that itself.
   const bashEnvFile = options.state?.mode === 'proxy' && launchTakesBashEnvFile(withMod);
+  // A proxy-mode launch's `/model` picker gets a row for each advertised route, as the patch gave it.
+  // They travel with `--plugin-dir`, so a launch that gets no argument gets no rows.
+  let pickerNote: string | null = null;
+  const pickerArg = options.state?.mode === 'proxy'
+    ? (launch: PickerLaunch) => {
+      const picker = modelPickerSettings(bridge, env, launch);
+      pickerNote = picker.note;
+      return picker.value;
+    }
+    : undefined;
+  // A binary that did not answer as Claude Code (an unknown version) gets the mod through the
+  // environment only: its argv is never edited, since `--plugin-dir` in front of another program's
+  // arguments (a `node` running a script, say) breaks it.
+  const args = version === null ? [...options.args] : withPluginDirArg(options.args, mod.folder, pickerArg);
   return {
     env: bashEnvFile ? withBashEnvFile(withMod, env, mod.folder) : withMod,
-    // A binary that did not answer as Claude Code (an unknown version) gets the mod through the
-    // environment only: its argv is never edited, since `--plugin-dir` in front of another
-    // program's arguments (a `node` running a script, say) breaks it.
-    args: version === null ? [...options.args] : withPluginDirArg(options.args, mod.folder),
+    args,
     plan,
     modLoaded: true,
     modSetupFailed: false,
     serverPredatesMod: bridgePath !== undefined && !existsSync(bridgePath),
     bashEnvFile,
+    pickerNote,
     version,
     managedModNotice: () => (plan.kind === 'inject'
       ? managedModNotice((options.managedPolicy ?? readManagedModPolicy)(), mod.id, plan.mod.marketplaceDir)

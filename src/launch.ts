@@ -3,6 +3,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
 import { findClaudeBinary } from './claude-binary.js';
 import { withPluginDirArg } from './claude-mod-inject.js';
+import type { PickerLaunch } from './claude-mod-picker.js';
 import { forwardsInterruptToChild, planClaudeSpawn } from './claude-spawn.js';
 import {
   emitParentNotice,
@@ -37,6 +38,8 @@ export function launchClaude(
   options: {
     /** clodex's Claude Code mod folder for this launch: `--plugin-dir` goes in front of the argv. */
     modFolder?: string;
+    /** The `--settings` value that follows it, asked for only where it is placed (`withPluginDirArg`). */
+    settings?: (launch: PickerLaunch) => string | undefined;
   } = {},
 ): Promise<number> {
   return new Promise((resolve) => {
@@ -54,7 +57,7 @@ export function launchClaude(
     // space in it; a shell spawn carries the mod in the environment alone.
     const args = options.modFolder === undefined || plan.shell
       ? buildClaudeArgs(model, extraArgs)
-      : withPluginDirArg(buildClaudeArgs(model, extraArgs), options.modFolder);
+      : withPluginDirArg(buildClaudeArgs(model, extraArgs), options.modFolder, options.settings);
 
     const debugFileIdx = extraArgs.indexOf('--debug-file');
     const debugLogPath = debugFileIdx !== -1 && extraArgs[debugFileIdx + 1] ? extraArgs[debugFileIdx + 1] : undefined;

@@ -73,6 +73,7 @@ import {
   prepareClaudeTraceLog,
   printTraceLog,
   writeProxyLifecycleLog,
+  writeSecureLogLine,
 } from './trace-log.js';
 import { providersForTarget } from './target-compatibility.js';
 import { refreshModelsDevCacheAsync } from './registry/models-dev.js';
@@ -91,13 +92,14 @@ import {
   startConfiguredHttpProxy,
 } from './http-proxy/index.js';
 import { runPatchCommand, runLaunchPatchCheck } from './patcher.js';
-import { bridgeFilePath } from './claude-mod-bridge.js';
+import { bridgeFilePath, readLiveBridge } from './claude-mod-bridge.js';
 import {
   claudeModLaunchBase,
   claudeModLaunchEnv,
   launchWindowOf,
   planClaudeModLaunch,
   prepareClaudeModLaunch,
+  proxyLaunchPickerArg,
   proxyLaunchSeed,
 } from './claude-mod-launch.js';
 import type { MaterialisedClaudeMod } from './claude-mod-package.js';
@@ -517,8 +519,9 @@ ${pc.bold('Model switching:')}
 
 ${pc.bold('Proxy mode:')}
   clodex claude --proxy leaves ANTHROPIC_BASE_URL unset and launches
-  Claude Code with its normal Anthropic login. Favorite clodex models are
-  available by typing /model clodex:<provider-id>:<model-id>.
+  Claude Code with its normal Anthropic login. Saved aliases and favorite
+  clodex models are listed in /model, and typing
+  /model clodex:<provider-id>:<model-id> switches to a favorite.
   Save short names with clodex models --alias, and run --list to print them.
   On Claude Code 2.1.324 and later, clodex loads its Claude Code mod so agents
   can use those names too. On older versions, run clodex patch to make them
@@ -668,8 +671,8 @@ ${pc.bold('Behavior:')}
 
 ${pc.bold('How it works:')}
   claude and server use the global favorites list.
-  Favorites appear in the /model switch menu (endpoint mode) and are routable
-  by name in proxy mode. On Claude Code 2.1.324 and later, clodex's Claude
+  Favorites appear in the /model switch menu (endpoint mode) and the /model
+  picker (proxy mode), and are routable by name in proxy mode. On Claude Code 2.1.324 and later, clodex's Claude
   Code mod lets agents use them with no change to the binary. Below 2.1.324,
   the deprecated clodex patch bakes favorites + aliases into the Claude Code
   binary so they pass model validation and report real context.
@@ -1329,6 +1332,8 @@ async function runClaudeHttpProxyCommand(
   claudeArgs: string[],
   agentStdout: boolean,
   mod: MaterialisedClaudeMod | null,
+  /** The binary answered with a Claude Code version: only then does it get `/model` picker rows. */
+  versionKnown: boolean,
 ): Promise<number> {
   if (parsed.launchProvider || parsed.launchModel) {
     p.log.error('--provider/--model select endpoint-mode routes and cannot be combined with --proxy.');
@@ -1430,11 +1435,15 @@ async function runClaudeHttpProxyCommand(
 
   try {
     const bridgePath = bridgeFilePath('proxy', handle.port);
+    const bridge = readLiveBridge(bridgePath, childEnv);
+    const traceLaunch = proxyDebugLogPath === undefined
+      ? undefined
+      : (message: string) => writeSecureLogLine(proxyDebugLogPath, `${new Date().toISOString()} ${message}`);
     const exitCode = await launchClaude(
-      claudeModLaunchEnv(childEnv, mod, { path: bridgePath, seed: proxyLaunchSeed(bridgePath, childEnv, claudeArgs) }, true),
+      claudeModLaunchEnv(childEnv, mod, { path: bridgePath, seed: proxyLaunchSeed(bridge, claudeArgs) }, true),
       undefined,
       [...traceArgs, ...claudeArgs],
-      { modFolder: mod?.folder },
+      { modFolder: mod?.folder, ...(mod && versionKnown ? { settings: proxyLaunchPickerArg(bridge, childEnv, traceLaunch) } : {}) },
     );
     if (debugLogPath) printTraceLog(debugLogPath);
     return exitCode;
@@ -1487,7 +1496,7 @@ export async function runClaudeCommand(parsed: ParsedArgs): Promise<number> {
   // patch, so the launch-time patch check never offers the patch from the mod's floor: it is put in
   // place first, and a mod that could not be written has its own warning. A dry run writes nothing,
   // so its preview follows the plan.
-  const { plan: modPlan, versionFile } = await planClaudeModLaunch(claudePath, { dryRun, args: claudeArgs });
+  const { plan: modPlan, version: claudeVersion, versionFile } = await planClaudeModLaunch(claudePath, { dryRun, args: claudeArgs });
   const mod = dryRun ? null : prepareClaudeModLaunch(modPlan, reportLaunchProblem(agentStdout));
   await runLaunchPatchCheck({
     agentStdout,
@@ -1500,7 +1509,7 @@ export async function runClaudeCommand(parsed: ParsedArgs): Promise<number> {
   });
 
   if (bridgeMode === 'proxy') {
-    return runClaudeHttpProxyCommand(parsed, claudeArgs, agentStdout, mod);
+    return runClaudeHttpProxyCommand(parsed, claudeArgs, agentStdout, mod, claudeVersion !== null);
   }
 
   const prefs = dryRun ? {} as ReturnType<typeof loadPreferences> : loadPreferences();

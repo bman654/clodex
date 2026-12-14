@@ -296,6 +296,31 @@ describe('launchClaude on Windows', () => {
     expect(spawned.calls).toEqual([{ file: launcher, args: ['-p', 'hi'], shell: true }]);
   });
 
+  // The /model picker rows a proxy-mode launch passes as one inline `--settings` JSON value.
+  const PICKER = '{"modelPicker":{"options":[{"model":"sol","label":"GPT-6.2 Sol (OpenAI (ChatGPT))","description":"via clodex · 500K context"}]}}';
+
+  it('passes the picker settings after the mod folder as one argument, quotes and spaces intact', async () => {
+    const prefix = npmPrefix('npm prefix', NATIVE_LAUNCHERS);
+    process.env.CLODEX_CLAUDE_PATH = join(prefix, 'claude.cmd');
+    const folder = join(root, 'clodex home', 'claude-mod', 'abcdefabcdef');
+    await asWindows(() => launchClaude({}, undefined, ['-p', 'hi'], { modFolder: folder, settings: () => PICKER }));
+    expect(spawned.calls).toEqual([
+      { file: installedExe(prefix), args: ['--plugin-dir', folder, '--settings', PICKER, '-p', 'hi'], shell: false },
+    ]);
+  });
+
+  it('never asks for the picker settings for a spawn through cmd.exe', async () => {
+    const launcher = unfollowableCmd();
+    process.env.CLODEX_CLAUDE_PATH = launcher;
+    let asked = false;
+    await asWindows(() => launchClaude({}, undefined, ['-p', 'hi'], {
+      modFolder: join(root, 'clodex home', 'mod'),
+      settings: () => { asked = true; return PICKER; },
+    }));
+    expect(spawned.calls).toEqual([{ file: launcher, args: ['-p', 'hi'], shell: true }]);
+    expect(asked).toBe(false);
+  });
+
   /** Start a launch, deliver two Ctrl+Cs through the listener it installed, and let it exit. */
   async function interruptTwiceDuringLaunch(): Promise<{ kills: unknown[]; stillListening: boolean }> {
     process.env.CLODEX_CLAUDE_PATH = join(npmPrefix('npm prefix', NATIVE_LAUNCHERS), 'claude.cmd');

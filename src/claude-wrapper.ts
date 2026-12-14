@@ -261,11 +261,7 @@ async function main(): Promise<void> {
   if (launch.serverPredatesMod && chat) emitPreExecNotice(SERVER_PREDATES_MOD_NOTICE);
   const managedNotice = chat ? launch.managedModNotice() : null;
   if (managedNotice !== null) emitPreExecNotice(`clodex-claude: ${managedNotice}`);
-  const launchEnv = launch.env;
-
-  execIntoClaude(claudePath!, launch.args, launchEnv);
-
-  // Only reached when exec is unavailable or failed. On Windows a native .exe —
+  // Used only when exec is unavailable or failed. On Windows a native .exe —
   // handed in, or the one behind an npm .cmd launcher — is spawned directly so
   // its arguments never cross cmd.exe; a .cmd/.bat that cannot be followed to
   // one keeps the shell Node requires to start it.
@@ -274,6 +270,14 @@ async function main(): Promise<void> {
     claudePath!,
     wrapperSpawnShell(process.platform, claudePath!),
   );
+  // A shell spawn drops the clodex arguments the note is about.
+  if (launch.pickerNote !== null && !plan.shell && process.env.CLODEX_TRACE === '1') {
+    emitPreExecNotice(`clodex-claude: ${launch.pickerNote}`);
+  }
+  const launchEnv = launch.env;
+
+  execIntoClaude(claudePath!, launch.args, launchEnv);
+
   // On Windows the console delivers a Ctrl+C to the child itself, and libuv's kill('SIGINT')
   // there is TerminateProcess, so nothing is forwarded. The no-op listener is installed before
   // the spawn and removed once the child has ended, so Node's default exit cannot take the

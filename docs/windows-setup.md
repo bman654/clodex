@@ -14,8 +14,9 @@ There are two levels of setup, and they solve different problems:
 On Claude Code 2.1.324 and later the launcher also loads [clodex's Claude Code
 mod](../README.md#clodexs-claude-code-mod) into the extension's own Claude Code, so agents in the
 chat panel can use clodex models with no patch at all, unless the mod is switched off or the
-launcher runs your patched install instead. The mod adds no picker rows: those still come only from
-a clodex-patched install, and `clodex patch` is deprecated. The picker setup below is for Claude
+launcher runs your patched install instead. Whether the extension's model picker lists the `/model`
+rows the launcher passes is untested; until it is, rely on a clodex-patched install for picker rows,
+and `clodex patch` is deprecated. The picker setup below is for Claude
 Code below 2.1.324, which needs the patch. A binary that was already patched at a version before
 2.1.339 keeps its rows, but clodex does not recommend patching 2.1.324 or later, and 2.1.339 and
 later is compiled ahead of time and cannot be patched at all.
@@ -299,8 +300,9 @@ printed, with backslashes escaped in JSON.
 extension launches its own bundled binary. With the launcher, open View → Output → **Claude VSCode**
 and look for a `From claude: clodex-claude: running ...` line: it names the reason (usually the
 extension and the installed CLI are different Claude Code builds). With an extension at 2.1.324 or
-later and the mod switched on, that is expected: the mod gives agents clodex models, but it adds no
-picker rows. With the extension at 2.1.324 or later and the mod switched off, switch the mod back
+later and the mod switched on, that can be expected: the mod gives agents clodex models, and whether
+the extension's picker lists clodex's rows is untested. With the extension at 2.1.324 or later and
+the mod switched off, switch the mod back
 on instead of patching. With the extension below 2.1.324, align the CLI to the extension first —
 `npm install -g @anthropic-ai/claude-code@<extension version>` — and then run `clodex patch`
 (`clodex patch` also names the mismatch and prints the install command when the two differ). No

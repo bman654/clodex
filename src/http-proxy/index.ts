@@ -3,6 +3,7 @@ import * as p from '@clack/prompts';
 import { materialiseShippedClaudeMod } from '../claude-mod-package.js';
 import { loadPreferences } from '../config.js';
 import { DEFAULT_SERVER_PORT } from '../constants.js';
+import { formatContextWindow } from '../context-window.js';
 import { fetchProviderCatalog, resolveLocalProviderApiKey } from '../provider-catalog.js';
 import { providersForTarget } from '../target-compatibility.js';
 import type { ProxyRoute } from '../proxy.js';
@@ -81,12 +82,7 @@ export function formatHttpProxyModelLines(
   const routesById = new Map(routes.map(route => [route.aliasId, route]));
   const contextLabel = (contextWindow: number | undefined): string => {
     if (!contextWindow || contextWindow <= 0) return '';
-    const scaled = contextWindow >= 1_000_000
-      ? `${Number((contextWindow / 1_000_000).toFixed(2))}M`
-      : contextWindow >= 1_000
-        ? `${Number((contextWindow / 1_000).toFixed(1))}K`
-        : String(contextWindow);
-    return ` (${scaled} context)`;
+    return ` (${formatContextWindow(contextWindow)} context)`;
   };
   return [
     ...aliases.map(alias => {
