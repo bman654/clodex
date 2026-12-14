@@ -519,8 +519,9 @@ ${pc.bold('Model switching:')}
 
 ${pc.bold('Proxy mode:')}
   clodex claude --proxy leaves ANTHROPIC_BASE_URL unset and launches
-  Claude Code with its normal Anthropic login. Favorite clodex models are
-  available by typing /model clodex:<provider-id>:<model-id>.
+  Claude Code with its normal Anthropic login. Saved aliases and favorite
+  clodex models are listed in /model, and typing
+  /model clodex:<provider-id>:<model-id> switches to a favorite.
   Save short names with clodex models --alias, and run --list to print them.
   On Claude Code 2.1.324 and later, clodex loads its Claude Code mod so agents
   can use those names too. On older versions, run clodex patch to make them
@@ -670,8 +671,8 @@ ${pc.bold('Behavior:')}
 
 ${pc.bold('How it works:')}
   claude and server use the global favorites list.
-  Favorites appear in the /model switch menu (endpoint mode) and are routable
-  by name in proxy mode. On Claude Code 2.1.324 and later, clodex's Claude
+  Favorites appear in the /model switch menu (endpoint mode) and the /model
+  picker (proxy mode), and are routable by name in proxy mode. On Claude Code 2.1.324 and later, clodex's Claude
   Code mod lets agents use them with no change to the binary. Below 2.1.324,
   the deprecated clodex patch bakes favorites + aliases into the Claude Code
   binary so they pass model validation and report real context.

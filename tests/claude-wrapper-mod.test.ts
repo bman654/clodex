@@ -726,7 +726,7 @@ describe('clodex-claude gives a proxy-mode launch /model picker rows', () => {
     'clodex:openai-oauth:gpt-6.2-sol': { label: 'GPT-6.2 Sol (OpenAI (ChatGPT))', window: 500_000, advertise: false, identity: 'sol-id' },
     astra: { label: 'astra', unavailable: 'its route is unavailable in this launch' },
   };
-  const SOL_ROW = { model: 'sol', label: 'GPT-6.2 Sol (OpenAI (ChatGPT))', description: 'via clodex · 500K context' };
+  const SOL_ROW = { model: 'sol', label: 'GPT-6.2 Sol (OpenAI (ChatGPT))', description: 'sol · via clodex · 500K context' };
   const userSettings = (): string => join(clodexHome, 'claude-config', 'settings.json');
   const writeUserSettings = (text: string): void => {
     mkdirSync(dirname(userSettings()), { recursive: true });
@@ -746,12 +746,12 @@ describe('clodex-claude gives a proxy-mode launch /model picker rows', () => {
   });
 
   it('carries the user\'s own modelPicker first, and their row for a model in place of clodex\'s', async () => {
-    writeUserSettings(JSON.stringify({ modelPicker: { options: [{ model: 'mine' }, { model: 'SOL', label: 'Mine' }], replaceBuiltInOptions: true } }));
+    writeUserSettings(JSON.stringify({ modelPicker: { options: [{ model: 'mine' }, { model: 'sol', label: 'Mine' }], replaceBuiltInOptions: true } }));
     await startServer('proxy', { baseWindow: 500_000, routes: { ...ROUTES, luna: { ...ROUTES.sol, label: 'Luna', window: 272_000 } } });
     const { launched } = await launch(fakeClaude('claude', '2.1.341'), ['-p', 'hi']);
     expect(decoded(launched.args)).toEqual(['--plugin-dir', modFolder(), '--settings', {
       modelPicker: {
-        options: [{ model: 'mine' }, { model: 'SOL', label: 'Mine' }, { model: 'luna', label: 'Luna', description: 'via clodex · 272K context' }],
+        options: [{ model: 'mine' }, { model: 'sol', label: 'Mine' }, { model: 'luna', label: 'Luna', description: 'luna · via clodex · 272K context' }],
         replaceBuiltInOptions: true,
       },
     }, '-p', 'hi']);

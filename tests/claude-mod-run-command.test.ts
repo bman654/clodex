@@ -186,12 +186,12 @@ describe('clodex claude --proxy', () => {
       stubProxyMode();
       expect(await runClaudeCommand(parseArgs(['claude', '--proxy', '--', '-p', 'hi']))).toBe(0);
       const settings = launched().options?.settings;
-      expect(JSON.parse(settings!({ userSettings: true, argsLength: 0 })!)).toEqual({
-        modelPicker: { options: [{ model: 'mine' }, { model: 'sol', label: 'Sol', description: 'via clodex · 500K context' }] },
+      expect(JSON.parse(settings!({ userSettings: true })!)).toEqual({
+        modelPicker: { options: [{ model: 'mine' }, { model: 'sol', label: 'Sol', description: 'sol · via clodex · 500K context' }] },
       });
       // A launch that does not load user settings gets clodex's rows alone.
-      expect(JSON.parse(settings!({ userSettings: false, argsLength: 0 })!)).toEqual({
-        modelPicker: { options: [{ model: 'sol', label: 'Sol', description: 'via clodex · 500K context' }] },
+      expect(JSON.parse(settings!({ userSettings: false })!)).toEqual({
+        modelPicker: { options: [{ model: 'sol', label: 'Sol', description: 'sol · via clodex · 500K context' }] },
       });
     } finally {
       if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR;
@@ -219,13 +219,13 @@ describe('clodex claude --proxy', () => {
         .split('\n').filter(line => line.includes('/model picker:')).join('\n');
       stubProxyMode();
       expect(await runClaudeCommand(parseArgs(['claude', '--proxy', '--', '-p', 'hi']))).toBe(0);
-      launched().options!.settings!({ userSettings: true, argsLength: 0 });
+      launched().options!.settings!({ userSettings: true });
       expect(pickerLines()).toBe('');
       vi.mocked(launchClaude).mockClear();
       stubProxyMode();
       expect(await runClaudeCommand(parseArgs(['claude', '--proxy', '--trace', '--', '-p', 'hi']))).toBe(0);
-      expect(JSON.parse(launched().options!.settings!({ userSettings: true, argsLength: 0 })!)).toEqual({
-        modelPicker: { options: [{ model: 'sol', label: 'Sol', description: 'via clodex · 500K context' }] },
+      expect(JSON.parse(launched().options!.settings!({ userSettings: true })!)).toEqual({
+        modelPicker: { options: [{ model: 'sol', label: 'Sol', description: 'sol · via clodex · 500K context' }] },
       });
       expect(readdirSync(logs).some(name => name.includes('claude-proxy-debug'))).toBe(true);
       expect(pickerLines()).toContain(`/model picker: could not read ${join(config, 'settings.json')} as JSON`);

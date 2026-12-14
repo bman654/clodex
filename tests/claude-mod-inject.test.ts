@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { type PickerLaunch, quotedArgLength } from '../src/claude-mod-picker.js';
+import type { PickerLaunch } from '../src/claude-mod-picker.js';
 import {
   CLAUDE_COMMAND_WORDS,
   CLAUDE_ENTRY_FLAGS,
@@ -157,20 +157,6 @@ describe('the /model picker settings beside the flag', () => {
       ['--initialize-fields', 'disallowedTools', '-p'],
       ['-p', '--', '--initialize-fields=settings'],
     ]) expect(withPluginDirArg(argv, folder, settings)).toEqual(['--plugin-dir', folder, '--settings', ROWS, ...argv]);
-  });
-
-  it('tells the source how long the rest of the command line is, quoted as Windows would', () => {
-    const seen: number[] = [];
-    const settings = (launch: PickerLaunch) => { seen.push(launch.argsLength); return ROWS; };
-    withPluginDirArg(['-p', 'say "hi"'], folder, settings);
-    withPluginDirArg(['-p', '--', 'a prompt after the separator'], folder, settings);
-    const quoted = (args: string[]) => args.reduce((length, arg) => length + 1 + quotedArgLength(arg), 0);
-    // Plus 1 for the space before the value itself.
-    expect(seen).toEqual([
-      quoted(['--plugin-dir', folder, '--settings', '-p', 'say "hi"']) + 1,
-      quoted(['--plugin-dir', folder, '--settings', '-p', '--', 'a prompt after the separator']) + 1,
-    ]);
-    expect(quoted(['say "hi"'])).toBe(1 + 8 + 2 + 2);
   });
 
   it('places nothing when the source has no value', () => {

@@ -13,7 +13,7 @@ import { readFileSync, realpathSync } from 'node:fs';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { readModSwitch } from '../claude-mod/hooks/tag.js';
 import { getClaudeModHome, type ShippedClaudeMod } from './claude-mod-package.js';
-import { type PickerLaunch, quotedArgLength } from './claude-mod-picker.js';
+import type { PickerLaunch } from './claude-mod-picker.js';
 
 /** The first Claude Code release whose hooks the mod needs (agent, workflow and resumed spawns). */
 export const CLAUDE_MOD_FLOOR = '2.1.324';
@@ -235,20 +235,18 @@ export function scrubInheritedModEnv(
  * its own (a `--settings`, or `settings` among its `--initialize-fields`, which Claude Code refuses to
  * combine with `--settings`), and whether the launch loads user settings: not under `--restricted`, nor
  * when its `--setting-sources` (either spelling; the last one counts) leaves out `user`. Without
- * either option Claude Code loads them. The same walk sums `argvLength`: every argument, `--` and
- * what follows it included, quoted as Windows would, with a separating space each.
+ * either option Claude Code loads them.
  */
 function launchArgsCarry(
   argv: readonly string[],
   folder: string,
-): { folder: boolean; settings: boolean; userSettings: boolean; argvLength: number } {
+): { folder: boolean; settings: boolean; userSettings: boolean } {
   const target = canonicalPath(folder);
-  const carries = { folder: false, settings: false, userSettings: true, argvLength: 0 };
+  const carries = { folder: false, settings: false, userSettings: true };
   let restricted = false;
   let options = true;
   for (let index = 0; index < argv.length; index++) {
     const arg = argv[index]!;
-    carries.argvLength += 1 + quotedArgLength(arg);
     if (arg === '--') options = false;
     if (!options) continue;
     if (arg === '--settings' || arg.startsWith('--settings=')) carries.settings = true;
@@ -270,9 +268,9 @@ function launchArgsCarry(
  *
  * `settings` (a proxy-mode launch's `/model` picker rows, `claude-mod-picker.ts`) follows it as
  * `--settings <value>` where this adds the flag, and not where `argv` carries settings of the
- * caller's own (a `--settings`, or `settings` in `--initialize-fields`), passed through untouched. It is asked for only where this places it, and
- * told whether the launch loads user settings and how long the rest of its command line is, quoted as
- * Windows would; it may answer `undefined` for none.
+ * caller's own (a `--settings`, or `settings` in `--initialize-fields`), passed through untouched.
+ * It is asked for only where this places it, and told whether the launch loads user settings; it
+ * may answer `undefined` for none.
  */
 export function withPluginDirArg(
   argv: readonly string[],
@@ -283,12 +281,10 @@ export function withPluginDirArg(
   if (first !== undefined && (CLAUDE_ENTRY_FLAGS.has(first) || CLAUDE_COMMAND_WORDS.has(first))) return [...argv];
   const carries = launchArgsCarry(argv, folder);
   const plugin = carries.folder ? [] : ['--plugin-dir', folder];
-  // Starts at 1: the space before the value itself.
-  const argsLength = [...plugin, '--settings'].reduce((length, arg) => length + 1 + quotedArgLength(arg), 1) + carries.argvLength;
   // Only beside a `--plugin-dir` this adds: a launch that names the folder itself is the caller's.
   const value = settings === undefined || carries.settings || carries.folder
     ? undefined
-    : settings({ userSettings: carries.userSettings, argsLength });
+    : settings({ userSettings: carries.userSettings });
   return [
     ...plugin,
     ...(value === undefined ? [] : ['--settings', value]),
