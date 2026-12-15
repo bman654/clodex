@@ -313,6 +313,19 @@ function readRawBody(req: http.IncomingMessage): Promise<Buffer> {
   });
 }
 
+/**
+ * End a relayed response that failed after its headers went out. The only honest signal left is a
+ * cut connection: anything written into the body corrupts it, and the body is usually compressed.
+ * The connection is destroyed rather than the response because a pipelined response still queued
+ * behind an earlier one has no socket yet, and on Node 24 and 26 destroying it alone leaves the
+ * client waiting on a connection that never closes. A response that already ended is left alone:
+ * all of it is queued for the client, and the connection may be carrying its next request.
+ */
+function cutClientConnection(res: http.ServerResponse): void {
+  if (res.writableEnded) return;
+  res.req.socket.destroy();
+}
+
 function copyResponse(
   upstream: http.IncomingMessage,
   res: http.ServerResponse,
@@ -351,7 +364,7 @@ function copyResponse(
   res.writeHead(statusCode, upstream.statusMessage, upstream.rawHeaders);
   upstream.once('error', err => {
     logErrorResponse(` [stream error: ${err.message}]`);
-    res.destroy();
+    cutClientConnection(res);
   });
   upstream.pipe(res);
 }
@@ -507,10 +520,52 @@ function forwardRawAnthropicRequest(
       attemptDeadlineTimer = undefined;
     };
 
+    // A failure after the response has started cannot become a 502: the client
+    // may already hold the upstream's status and part of its body. Text
+    // appended to that body corrupts it, and Claude Code then reports "The
+    // response could not be read (ZlibError)", in some states (a tool call in
+    // progress) without retrying. A cut connection is what a direct connection
+    // failure looks like, and Claude Code retries that. The cut is not
+    // redundant with copyResponse's: when the upstream body ends at connection
+    // close, Node completes the response instead of failing it, and without
+    // the cut the client would get a truncated body that looks whole.
+    const abandonStartedResponse = (failure: { errorType: string; reusedSocket: boolean }): void => {
+      // An upstream can answer in full before reading the whole request body.
+      // An error after that belongs to the rest of the upload, which the
+      // client no longer waits on: the answer stands, so it is neither logged
+      // as failed nor cut.
+      if (res.writableEnded) {
+        done();
+        return;
+      }
+      failed = true;
+      stopProgress();
+      const now = Date.now();
+      writeLifecycle('response_failed', {
+        statusCode,
+        phase: responsePhase(),
+        durationMs: now - startedAt,
+        ...(firstByteAt !== undefined ? { timeToFirstByteMs: firstByteAt - startedAt } : {}),
+        idleMs: now - lastActivityAt,
+        bytes,
+        chunks,
+        errorType: failure.errorType,
+        terminationSource: isLocalShutdown() ? 'local_shutdown' : 'upstream_failure',
+        attempt,
+        reusedSocket: failure.reusedSocket,
+      });
+      cutClientConnection(res);
+      done();
+    };
+
     const answer502 = (
       detail: string,
       failure: { errorType: string; reusedSocket: boolean; outageHold?: boolean },
     ): void => {
+      if (res.headersSent) {
+        abandonStartedResponse(failure);
+        return;
+      }
       failed = true;
       stopProgress();
       clearAttemptDeadline();
@@ -529,7 +584,7 @@ function forwardRawAnthropicRequest(
         ...(failure.outageHold ? { outageHold: true } : {}),
       });
       onErrorResponse?.(502, `Anthropic upstream unreachable: ${detail}`);
-      if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'text/plain' });
+      res.writeHead(502, { 'Content-Type': 'text/plain' });
       res.end(`Anthropic upstream unreachable: ${detail}`);
       done();
     };
@@ -1167,7 +1222,11 @@ function forwardPlainHttp(req: http.IncomingMessage, res: http.ServerResponse): 
     headers: requestHeadersWithoutProxyHeaders(req),
   }, upstreamRes => copyResponse(upstreamRes, res));
   upstream.on('error', err => {
-    if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'text/plain' });
+    if (res.headersSent) {
+      cutClientConnection(res);
+      return;
+    }
+    res.writeHead(502, { 'Content-Type': 'text/plain' });
     res.end(`Proxy upstream unreachable: ${err.message}`);
   });
   req.pipe(upstream);

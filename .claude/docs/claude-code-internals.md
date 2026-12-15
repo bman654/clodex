@@ -657,6 +657,35 @@ clodex envelope sent to Anthropic costs one rejected request, then the retry suc
 thinking — and the marker also drops the OpenAI reasoning from later OpenAI turns in that
 transcript (observed live, 2.1.281, OpenAI -> haiku -> OpenAI).
 
+## A corrupt body is not a dropped connection (observed 2.1.337–2.1.346, darwin-arm64)
+
+Anthropic's streamed answers are usually compressed (`Content-Encoding: gzip`). Once a relay has
+sent the headers, anything it writes into the body that the upstream did not send corrupts it.
+
+- **What Claude Code does with it.** `claude -p` against a stub origin sending gzip SSE, then a few
+  bytes of plain text and a clean end. With a finished text block and a tool call in progress, the
+  result is `API Error: The response could not be read (ZlibError). Try again. ...`, exit 1, and no
+  second request: on 2.1.337, 2.1.341 and 2.1.346 through a plain `ANTHROPIC_BASE_URL`, and on
+  2.1.346 through clodex's proxy-mode passthrough. With nothing shown yet, or only a thinking or
+  text block started, 2.1.346 recovered with a non-streaming request (2.1.337 checked for the
+  nothing-shown case only).
+- **What it does with a cut connection.** The same streams cut by closing the connection instead
+  were re-sent as a streaming request and finished normally: all four on 2.1.346, the tool-call case
+  on 2.1.337 and 2.1.341, and the tool-call case through the fixed proxy on 2.1.346.
+- **Where the message comes from.** In the 2.1.337 bundle, a decode error is any of `ZlibError`,
+  `BrotliDecompressionError`, `ZstdDecompressionError` and `InvalidHTTPResponse`, and is reported as
+  "The response could not be read (…)" rather than "Connection to the API was lost". The 2.1.334
+  bundle has the set and the message; the 2.1.325 bundle has neither (versions between were not
+  checked). 2.1.339 and later are AOT builds, so the newer versions were observed, not read.
+
+So after headers, a relay that forwards the upstream's own bytes may only signal a failure by
+cutting the connection. (Translated routes generate their own SSE and send `event: error` frames on
+purpose; see "Mid-stream error retry gate" above.) The relays in `src/http-proxy/server.ts` go
+through `cutClientConnection`, which destroys the client's socket rather than the response: a
+pipelined response still queued behind another has no socket yet, and on Node 24 and 26 destroying
+it alone leaves the connection open. `relayAnthropicMessages` in `src/upstream-forward.ts` destroys
+its response on a mid-stream error.
+
 ## `x-should-retry` on an HTTP error (verified 2.1.325, darwin-arm64)
 
 Read, not executed, from the extracted 2.1.325 `darwin-arm64` bundle. It is why clodex answers a
