@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.25.1](https://github.com/bman654/clodex/compare/v2.25.0...v2.25.1) (2026-12-15)
+
+
+### Bug Fixes
+
+* **proxy:** keep clodex running on older Node when an upload fails after the server replied ([#383](https://github.com/bman654/clodex/issues/383)) ([9692c71](https://github.com/bman654/clodex/commit/9692c7106c37f0c3aa13323c398bbc171efb4a56))
+* **proxy:** recover replies cut off by laptop sleep or network loss instead of a ZlibError ([#381](https://github.com/bman654/clodex/issues/381)) ([d87642e](https://github.com/bman654/clodex/commit/d87642e8cce5ceda3845a0f6b890f873ae15fab9))
+
 ## [2.25.0](https://github.com/bman654/clodex/compare/v2.24.1...v2.25.0) (2026-12-14)
 
 
