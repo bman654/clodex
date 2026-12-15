@@ -392,16 +392,16 @@ describe('a connection failure after the response has started', () => {
     }
   }, 20_000);
 
-  // On Node 22 the late error never reaches the upstream request: it is raised
-  // on the upstream socket after the request has let go of it, so this test
-  // would only observe that unrelated gap (an unhandled EPIPE), not the
-  // behaviour it pins.
-  it.skipIf(Number(process.versions.node.split('.')[0]) < 24)('keeps the connection, and the answer, when the upstream fails after its answer finished', async () => {
+  it('keeps the connection, and the answer, when the upstream fails after its answer finished', async () => {
     // The origin answers a large upload in full (a keep-alive 429) before
     // reading it, then resets while the proxy is still uploading. The client
     // already has the whole answer and sends its next request on the same
-    // connection; the late failure must not cut that request, and the 429 it
-    // received in full is not a failed response.
+    // connection; the late failure must not cut that request, the 429 it
+    // received in full is not a failed response, and the failure must not
+    // escape as an uncaught exception. On Node versions without the fix (see
+    // keepLateSocketErrorsHandled) the error may never reach the request: Node
+    // can let go of the socket first and raise it on the socket alone, so the
+    // test waits for that socket to close, which works on every version.
     const certificates = ensureHttpProxyCertificates();
     const inferenceLogPath = join(testHome, 'passthrough-late-error.jsonl');
     const limited = '{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}';
@@ -426,14 +426,19 @@ describe('a connection failure after the response has started', () => {
     });
     const originPort = await listen(origin);
     // Nothing in the proxy's output marks a late failure once it is handled,
-    // so watch node's own report of the proxy's upstream request failing.
-    let lateUploadErrors = 0;
-    const onRequestError = (message: unknown): void => {
+    // so watch node's own reports of the proxy's upstream request.
+    let firstUpstreamSocket: net.Socket | null = null;
+    const firstUpstream = (): net.Socket | null => firstUpstreamSocket;
+    const onRequestStart = (message: unknown): void => {
+      if (firstUpstreamSocket !== null) return;
       if (typeof message !== 'object' || message === null || !('request' in message)) return;
       const { request } = message;
-      if (request instanceof http.ClientRequest && request.path === '/v1/messages') lateUploadErrors += 1;
+      if (request instanceof http.ClientRequest && request.path === '/v1/messages') firstUpstreamSocket = request.socket;
     };
-    diagnosticsChannel.subscribe('http.client.request.error', onRequestError);
+    const escaped: unknown[] = [];
+    const onEscape = (error: unknown): void => { escaped.push(error); };
+    diagnosticsChannel.subscribe('http.client.request.start', onRequestStart);
+    process.on('uncaughtException', onEscape);
     let proxy: Awaited<ReturnType<typeof startHttpProxy>> | undefined;
     const clients: net.Socket[] = [];
     try {
@@ -454,9 +459,14 @@ describe('a connection failure after the response has started', () => {
         () => 'expected the second answer to start',
       );
 
-      expect(lateUploadErrors).toBe(0);
+      const upstream = firstUpstream();
+      if (upstream === null) throw new Error('no upstream socket was seen');
+      // Not events.once: it would listen for 'error' itself.
+      const upstreamClosed = new Promise(resolve => upstream.once('close', resolve));
       resetFirst?.();
-      await waitFor(() => lateUploadErrors === 1, () => 'expected the late upload error to reach the proxy');
+      await upstreamClosed;
+      await new Promise(resolve => setImmediate(resolve));
+      expect(upstream.errored).not.toBeNull();
       finishSecond?.();
       await waitFor(
         () => client.closed() || client.bytes().toString('latin1').includes('"n":2'),
@@ -468,8 +478,10 @@ describe('a connection failure after the response has started', () => {
       const entries = readLog(inferenceLogPath);
       expect(entries).toContainEqual(expect.objectContaining({ event: 'response_completed', statusCode: 429 }));
       expect(entries.some(entry => entry['event'] === 'response_failed')).toBe(false);
+      expect(escaped).toEqual([]);
     } finally {
-      diagnosticsChannel.unsubscribe('http.client.request.error', onRequestError);
+      process.off('uncaughtException', onEscape);
+      diagnosticsChannel.unsubscribe('http.client.request.start', onRequestStart);
       await shutdown(proxy, origin, clients, originSockets);
     }
   }, 30_000);
@@ -595,4 +607,127 @@ describe('a connection failure after the response has started', () => {
       await proxy.close();
     }
   }, 20_000);
+});
+
+function isListener(value: unknown): value is (...args: unknown[]) => void {
+  return typeof value === 'function';
+}
+
+describe('an upstream socket error after the request has let go of the socket', () => {
+  // Node versions without the fix (see keepLateSocketErrorsHandled) can
+  // release a keep-alive socket when a request-body write fails after the
+  // response completed: they remove their own 'error' listener just before the
+  // write error is emitted on the socket. Fixed versions keep the listener, so these
+  // checks remove it themselves and only show that each route's socket has a
+  // listener of clodex's own. The passthrough test above shows the real early
+  // release on versions without the fix; no plain-HTTP crash has been
+  // reproduced, so for that route the listener is hardening. The proxy starts
+  // no process-level handler without model routes, so an error nobody handles
+  // would end the process.
+  it.each(['passthrough', 'plain HTTP'] as const)('does not escape as an uncaught exception (%s)', async route => {
+    const certificates = ensureHttpProxyCertificates();
+    const limited = '{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}';
+    const early429 = `HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: ${limited.length}\r\n\r\n${limited}`;
+    const upstreamPath = route === 'passthrough' ? '/v1/messages' : '/upload';
+    let resetUpstream: (() => void) | undefined;
+    // Answer the whole request before reading its body, then stop reading.
+    const answerEarly = (connection: net.Socket | tls.TLSSocket, raw: net.Socket, received: string): boolean => {
+      if (!received.includes('\r\n\r\n')) return false;
+      connection.write(early429);
+      connection.pause();
+      resetUpstream = () => raw.resetAndDestroy();
+      return true;
+    };
+    const plainSockets: net.Socket[] = [];
+    const { origin, originSockets } = route === 'passthrough'
+      ? rawTlsOrigin((secure, raw, _connection, received) => answerEarly(secure, raw, received))
+      : {
+          origin: net.createServer(raw => {
+            plainSockets.push(raw);
+            raw.on('error', () => {});
+            let received = '';
+            let answered = false;
+            raw.on('data', (chunk: Buffer) => {
+              if (answered) return;
+              received += chunk.toString('latin1');
+              answered = answerEarly(raw, raw, received);
+            });
+          }),
+          originSockets: plainSockets,
+        };
+    const originPort = await listen(origin);
+
+    // Node announces the passthrough's TLS request once its buffered body is
+    // written; a piped plain-HTTP body is never finished here, so that route's
+    // socket is taken from net instead, by the port it connects to.
+    let upstreamSocket: net.Socket | null = null;
+    const plainUpstreamSockets: net.Socket[] = [];
+    const onRequestStart = (message: unknown): void => {
+      if (typeof message !== 'object' || message === null || !('request' in message)) return;
+      const { request } = message;
+      if (request instanceof http.ClientRequest && request.path === upstreamPath) upstreamSocket = request.socket;
+    };
+    const onClientSocket = (message: unknown): void => {
+      if (typeof message !== 'object' || message === null || !('socket' in message)) return;
+      if (message.socket instanceof net.Socket) plainUpstreamSockets.push(message.socket);
+    };
+    const findUpstreamSocket = (): net.Socket | null => upstreamSocket
+      ?? plainUpstreamSockets.find(socket => socket.remotePort === originPort) ?? null;
+    const escaped: unknown[] = [];
+    const onEscape = (error: unknown): void => { escaped.push(error); };
+    diagnosticsChannel.subscribe('http.client.request.start', onRequestStart);
+    diagnosticsChannel.subscribe('net.client.socket', onClientSocket);
+    process.on('uncaughtException', onEscape);
+    let proxy: Awaited<ReturnType<typeof startHttpProxy>> | undefined;
+    const clients: net.Socket[] = [];
+    try {
+      proxy = await startHttpProxy(route === 'passthrough'
+        ? { routes: [], anthropicOrigin: `https://127.0.0.1:${originPort}`, anthropicRejectUnauthorized: false }
+        : { routes: [] });
+      const body = 'x'.repeat(30 * 1024 * 1024);
+      let client: ReturnType<typeof record>;
+      if (route === 'passthrough') {
+        const secure = await connectMitm(proxy.port, certificates.caCert);
+        clients.push(secure);
+        client = record(secure);
+        secure.write(messagesRequest(body));
+      } else {
+        const socket = net.connect(proxy.port, '127.0.0.1');
+        clients.push(socket);
+        await once(socket, 'connect');
+        client = record(socket);
+        socket.write([
+          `POST http://127.0.0.1:${originPort}${upstreamPath} HTTP/1.1`,
+          `Host: 127.0.0.1:${originPort}`,
+          'Content-Type: text/plain',
+          `Content-Length: ${body.length}`,
+          '',
+          '',
+        ].join('\r\n') + body);
+      }
+      await waitFor(
+        () => findUpstreamSocket() !== null && client.bytes().toString('latin1').includes('slow down'),
+        () => 'expected the early 429 to reach the client',
+      );
+      const socket = findUpstreamSocket();
+      if (socket === null) throw new Error('no upstream socket was seen');
+      const nodeListeners = socket.listeners('error').filter(listener => listener.name === 'socketErrorListener');
+      expect(nodeListeners).toHaveLength(1);
+      for (const listener of nodeListeners) if (isListener(listener)) socket.removeListener('error', listener);
+
+      // Not events.once: it would listen for 'error' itself.
+      const closed = new Promise(resolve => socket.once('close', resolve));
+      resetUpstream?.();
+      await closed;
+      await new Promise(resolve => setImmediate(resolve));
+
+      expect(socket.errored).not.toBeNull();
+      expect(escaped).toEqual([]);
+    } finally {
+      process.off('uncaughtException', onEscape);
+      diagnosticsChannel.unsubscribe('http.client.request.start', onRequestStart);
+      diagnosticsChannel.unsubscribe('net.client.socket', onClientSocket);
+      await shutdown(proxy, origin, clients, originSockets);
+    }
+  }, 30_000);
 });

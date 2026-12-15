@@ -10,6 +10,7 @@ import type { ProxyHandle, ProxyModelAlias, ProxyRoute } from '../proxy.js';
 import { startProxyCatalog } from '../proxy.js';
 import { decodeRequestBody } from '../http-utils.js';
 import { ensureHttpProxyCertificates } from './ca.js';
+import { keepLateSocketErrorsHandled } from './upstream-socket.js';
 import { normalizeRouteLookupId } from '../context-model-id.js';
 import { listenTcpServer } from '../listener-ready.js';
 import {
@@ -701,6 +702,7 @@ function forwardRawAnthropicRequest(
         }, attemptRemaining);
       }
       request.once('socket', socket => {
+        keepLateSocketErrorsHandled(socket);
         if (request.reusedSocket) {
           clearAttemptDeadline();
           return;
@@ -1221,6 +1223,7 @@ function forwardPlainHttp(req: http.IncomingMessage, res: http.ServerResponse): 
     path: `${target.pathname}${target.search}`,
     headers: requestHeadersWithoutProxyHeaders(req),
   }, upstreamRes => copyResponse(upstreamRes, res));
+  upstream.once('socket', keepLateSocketErrorsHandled);
   upstream.on('error', err => {
     if (res.headersSent) {
       cutClientConnection(res);
