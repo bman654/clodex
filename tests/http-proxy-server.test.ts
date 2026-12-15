@@ -2694,8 +2694,10 @@ describe('selective HTTP proxy', () => {
         await new Promise(resolve => setTimeout(resolve, 250));
         secure.destroy();
 
-        // The client really did receive part of a response before the reset.
+        // The client really did receive part of a response before the reset,
+        // and nothing was appended to it once it failed.
         expect(response).toContain(POST_HEADER_MARKER);
+        expect(response).not.toContain('Anthropic upstream unreachable');
         // Two client requests, two upstream attempts. A third would mean the
         // half-delivered response was replayed.
         expect(requests).toBe(2);
