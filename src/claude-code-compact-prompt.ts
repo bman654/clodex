@@ -10,6 +10,23 @@ export const CLAUDE_CODE_COMPACT_PROMPT_MARKERS = Object.freeze({
 } as const);
 
 /**
+ * The output clodex lets one compaction reply use. Claude Code compacts at the window less
+ * min(max output, 20,000) less 13,000, so 20,000 is the output its compaction point leaves room for;
+ * its compaction request itself asks for the session's full max output (32,000 on 2.1.348). A reply
+ * cut short at the limit gets a request to continue, and Claude Code joins the parts into one summary.
+ */
+export const CLAUDE_CODE_SUMMARY_OUTPUT_TOKENS = 20_000;
+
+/**
+ * The system prompt of Claude Code's direct summary request, which it sends instead of its usual
+ * compaction request when a server-side switch turns that one off (in 2.1.337 also when it fails
+ * or returns no text; 2.1.348 ended the compaction in both cases when tried against a stub). It has
+ * no continuation of a reply cut off at the output limit. Verbatim in the 2.1.337 bundle and
+ * present in the 2.1.348 binary.
+ */
+export const CLAUDE_CODE_DIRECT_SUMMARY_SYSTEM = 'You are a helpful AI assistant tasked with summarizing conversations.';
+
+/**
  * The request header Claude Code (2.1.273+) puts on every compaction request, main loop and
  * subagent alike, naming what started it. It is one of Claude Code's gateway hint headers: sent by
  * default when the base URL is Anthropic's own, which is what proxy mode's MITM receives, and to a

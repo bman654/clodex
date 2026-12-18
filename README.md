@@ -429,14 +429,19 @@ after changing it.
 
 | Mode | What it does |
 | --- | --- |
-| `enforce` (default) | Estimates each Claude Code request to a model clodex serves in OpenAI format (ChatGPT, the OpenAI API and other OpenAI-compatible providers) before sending it. Once a request reaches the point where Claude Code would auto-compact for that model — the window minus 33,000 tokens — the gateway answers with Claude Code's own `prompt is too long` error instead of sending it, which prompts Claude Code to compact near that model's own window |
+| `enforce` (default) | Sizes each Claude Code request to a model clodex serves in OpenAI format (ChatGPT, the OpenAI API and other OpenAI-compatible providers) before sending it. Once a request reaches the point where Claude Code would auto-compact for that model — the window minus 33,000 tokens — the gateway answers with Claude Code's own `prompt is too long` error instead of sending it, which prompts Claude Code to compact near that model's own window |
 | `off` | Does nothing. Any value other than `enforce` or `off` also means `off` |
 
 What `enforce` does not do:
 
-- **The size is an estimate.** It is a local count of the request's bytes, not the provider's
-  tokenizer, so the guard can act somewhat early or late. If the estimate cannot be made, the
-  request is sent as if the guard were off.
+- **The size is partly an estimate.** Once the model has answered in a conversation, the guard
+  starts from the provider's own count for the longest earlier request the new one still begins
+  with, and estimates only what was added since. With no such count — the conversation's first
+  request, or after the gateway restarts, a compaction, or a change to earlier messages that no
+  older count predates — it estimates the whole request from its bytes rather than the provider's
+  tokenizer, so it can act somewhat early or late. Thinking signatures, which for OpenAI models
+  hold the encrypted reasoning clodex sends back, are left out of the estimate. If the size cannot
+  be measured, the request is sent as if the guard were off.
 - **It is not a hard cap.** A compaction request is always sent, and so is a request that
   compacting cannot shrink: a prompt whose first round of tool calls is larger than the window
   on its own, or a request that is already a summary plus the newest round. A provider that accepts more than

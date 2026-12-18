@@ -12,6 +12,7 @@ import {
   compactableHistory,
   resolveContextGuardMode,
 } from '../src/context-guard.js';
+import { ContextAnchors } from '../src/context-guard-anchor.js';
 import { loadContextGuardMode, refuseOverWindow } from '../src/context-guard-request.js';
 import { estimateAnthropicInputTokens } from '../src/anthropic-endpoints.js';
 import { getConfigPath } from '../src/paths.js';
@@ -236,11 +237,11 @@ describe('refuseOverWindow', () => {
 
   it('still refuses when the debug log throws', () => {
     const res = fakeResponse();
-    const refused = refuseOverWindow({
-      req, res, body: overT, window: () => 133_000, requestId: 'r', route: 'route',
+    const verdict = refuseOverWindow({
+      req, res, body: overT, window: () => 133_000, requestId: 'r', route: 'route', anchors: new ContextAnchors(),
       log: () => { throw new Error('log is broken'); },
     });
-    expect(refused).toBe(true);
+    expect(verdict).toEqual({ refused: true });
     expect(res.status).toBe(400);
     expect(JSON.parse(res.body!)).toMatchObject({ error: { type: 'invalid_request_error' }, request_id: 'r' });
   });
@@ -249,18 +250,41 @@ describe('refuseOverWindow', () => {
     const res = fakeResponse();
     expect(refuseOverWindow({
       req, res, body: overT, window: () => { throw new Error('bad cache'); }, requestId: undefined, route: 'route',
-      log: () => { throw new Error('log is broken'); },
-    })).toBe(false);
+      anchors: new ContextAnchors(), log: () => { throw new Error('log is broken'); },
+    }).refused).toBe(false);
     expect(res.status).toBeUndefined();
+  });
+
+  it('sizes the tools the provider receives: a deferred tool once the conversation references it', () => {
+    const lines: string[] = [];
+    const anchors = new ContextAnchors();
+    const deferred = { name: 'mcp__big', input_schema: { type: 'object', description: 'd'.repeat(80_000) }, defer_loading: true };
+    const tools = [{ name: 'Read', input_schema: { type: 'object' } }, deferred];
+    const send = (messages: unknown[]) => refuseOverWindow({
+      req, res: fakeResponse(), body: { tools, messages }, window: () => 133_000, requestId: 'r', route: 'route',
+      anchors, log: line => lines.push(line),
+    });
+    const sizeIn = (line: string | undefined) => Number(/estimate (\d+)/.exec(line ?? '')![1]);
+    const opening = [{ role: 'user', content: 'find a tool' }];
+    const verdict = send(opening);
+    expect(verdict.refused).toBe(false);
+    // Unreferenced, the deferred tool's 20k-token schema is not part of the request.
+    expect(sizeIn(lines.at(-1))).toBeLessThan(1_000);
+    if (!verdict.refused) verdict.recordPromptTokens?.(500);
+    send([...opening, { role: 'assistant', content: 'searching' }, {
+      role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: [{ type: 'tool_reference', tool_name: 'mcp__big' }] }],
+    }]);
+    expect(lines.at(-1)).toContain('anchored estimate');
+    expect(sizeIn(lines.at(-1))).toBeGreaterThan(20_500);
   });
 
   it('measures only Claude Code requests that carry messages', () => {
     const res = fakeResponse();
     const window = vi.fn(() => 133_000);
-    const input = { res, window, requestId: 'r', route: 'route', log: () => {} };
-    expect(refuseOverWindow({ ...input, req: { headers: {} } as IncomingMessage, body: overT })).toBe(false);
-    expect(refuseOverWindow({ ...input, req, body: { messages: 'not an array' } })).toBe(false);
-    expect(refuseOverWindow({ ...input, req, body: null })).toBe(false);
+    const input = { res, window, requestId: 'r', route: 'route', anchors: new ContextAnchors(), log: () => {} };
+    expect(refuseOverWindow({ ...input, req: { headers: {} } as IncomingMessage, body: overT })).toEqual({ refused: false });
+    expect(refuseOverWindow({ ...input, req, body: { messages: 'not an array' } })).toEqual({ refused: false });
+    expect(refuseOverWindow({ ...input, req, body: null })).toEqual({ refused: false });
     expect(window).not.toHaveBeenCalled();
   });
 });

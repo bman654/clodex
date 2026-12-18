@@ -5,7 +5,9 @@
 // subagent can run far past its stop. In `enforce`, the default, the guard answers a translated
 // Claude Code request that has reached the point where Claude Code would auto-compact with Claude
 // Code's own "prompt is too long" error, which prompts Claude Code to compact; it never stops a
-// request that compacting cannot shrink. Nothing is remembered between requests.
+// request that compacting cannot shrink. The request's size is the provider's count for the part
+// of it an earlier response covered, when there is one (`src/context-guard-anchor.ts`), plus a
+// local estimate of the rest.
 
 import { estimateAnthropicInputTokens } from './anthropic-endpoints.js';
 
@@ -92,9 +94,9 @@ export function compactableHistory(messages: readonly unknown[]): readonly unkno
 
 export interface ContextGuardSizes {
   window: number;
-  /** N̂: the local estimate of the whole request. */
+  /** N̂: the request's size, anchored on the provider's count when one covers part of it. */
   requestTokens: number;
-  /** P̂: the same estimate of the history compaction can summarize (`compactableHistory`). */
+  /** P̂: the local estimate of the history compaction can summarize (`compactableHistory`). */
   prefixTokens: number;
 }
 
@@ -123,12 +125,20 @@ export function decideContextGuard(sizes: ContextGuardSizes): ContextGuardEvalua
   };
 }
 
-/** Measure one ordinary request body and decide. `messages` must already be known to be an array. */
-export function evaluateContextGuard(body: { messages: readonly unknown[] } & object, window: number): ContextGuardEvaluation {
+/**
+ * Measure one ordinary request body and decide. `messages` must already be known to be an array.
+ * `anchoredTokens` is the request's size from the provider's own count, when one covers part of it;
+ * without it the whole request is estimated locally.
+ */
+export function evaluateContextGuard(
+  body: { messages: readonly unknown[] } & object,
+  window: number,
+  anchoredTokens?: number,
+): ContextGuardEvaluation {
   const prefix = compactableHistory(body.messages);
   return decideContextGuard({
     window,
-    requestTokens: estimateAnthropicInputTokens(body),
+    requestTokens: anchoredTokens ?? estimateAnthropicInputTokens(body),
     prefixTokens: prefix.length === 0 ? 0 : estimateAnthropicInputTokens({ messages: prefix }),
   });
 }
@@ -140,13 +150,13 @@ export const CONTEXT_GUARD_HELP_BODY = `  On by default. Turn it off with CLODEX
   enforce  (default) Answer a request that reaches the point where Claude
            Code would auto-compact (window - 33k tokens) with "prompt is
            too long", which prompts Claude Code to compact near that
-           model's own window. The size is a local estimate, not the
-           provider's count. Compaction requests, and requests compaction
-           cannot shrink, are still sent. Does nothing for windows below
-           113k. A
-           request just after a compaction can itself be refused when the
-           summary plus the rounds Claude Code kept exceed
-           min(threshold / 2, 100k).
+           model's own window. The size is the provider's count for the
+           conversation so far plus a local estimate of what was added
+           since (all of it estimated until a response reports a count).
+           Compaction requests, and requests compaction cannot shrink,
+           are still sent. Does nothing for windows below 113k. A request
+           just after a compaction can itself be refused when the summary
+           plus the rounds Claude Code kept exceed min(threshold / 2, 100k).
            With Claude Code's auto-compact off, a refusal ends the turn,
            main sessions included; use off if you work that way.
   off      Do nothing. Any value other than enforce or off also means off.`;
