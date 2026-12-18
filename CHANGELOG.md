@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.25.2](https://github.com/bman654/clodex/compare/v2.25.1...v2.25.2) (2026-12-18)
+
+
+### Bug Fixes
+
+* **context:** keep long ChatGPT conversations from failing to compact and ending the turn ([#384](https://github.com/bman654/clodex/issues/384)) ([a8f77b0](https://github.com/bman654/clodex/commit/a8f77b0dca75054acb0c908f0dafac4cb5a99cab))
+
 ## [2.25.1](https://github.com/bman654/clodex/compare/v2.25.0...v2.25.1) (2026-12-15)
 
 
