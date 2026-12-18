@@ -45,14 +45,17 @@ function messageIdentity(message: unknown): string {
   return JSON.stringify(normalized, withoutCacheControl) ?? 'null';
 }
 
-/** `prefixes[i]` identifies the route plus the first `i` messages. */
+/**
+ * `prefixes[i]` identifies the route plus the first `i + 1` messages. The route stays out of the
+ * hash and prefixes it instead: counts are per route, and a model id is not data worth hashing.
+ */
 function messageChain(route: string, messages: readonly unknown[]): string[] {
-  const hash = createHash('sha256').update(route);
-  const prefixes = [hash.copy().digest('hex')];
+  const hash = createHash('sha256');
+  const prefixes: string[] = [];
   for (const message of messages) {
     // A message serializes to one line, so the newline keeps neighbours from running together.
     hash.update('\n').update(messageIdentity(message));
-    prefixes.push(hash.copy().digest('hex'));
+    prefixes.push(`${route}\0${hash.copy().digest('hex')}`);
   }
   return prefixes;
 }
@@ -85,7 +88,7 @@ export class ContextAnchors {
     const messageCount = body.messages.length;
     const record = (promptTokens: number): void => {
       if (!Number.isFinite(promptTokens) || promptTokens <= 0 || messageCount === 0) return;
-      const key = prefixes[messageCount];
+      const key = prefixes[messageCount - 1];
       if (key === undefined) return;
       this.anchors.delete(key);
       this.anchors.set(key, { messageCount, promptTokens, preambleEstimate: preamble });
@@ -93,7 +96,7 @@ export class ContextAnchors {
       if (this.anchors.size > this.capacity && !oldest.done) this.anchors.delete(oldest.value);
     };
     for (let count = messageCount; count > 0; count -= 1) {
-      const key = prefixes[count];
+      const key = prefixes[count - 1];
       const anchor = key === undefined ? undefined : this.anchors.get(key);
       if (!anchor) continue;
       const after = body.messages.slice(anchor.messageCount);
