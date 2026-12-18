@@ -2391,10 +2391,16 @@ describe('selective HTTP proxy', () => {
      * `killOnConnectionRequest: 2` a socket is only reset once it has been
      * pooled and reused, which is the production failure; with `1` the reset
      * lands on a freshly opened socket, which must never be replayed.
+     *
+     * It acts only once a request's body has arrived, so `bodies` records each request's complete
+     * body. Node hands over a request once its headers are parsed, and the body can follow in a
+     * later read: killing the socket then loses the body (the request aborts, so it never ends),
+     * and answering then can let the reply reach the client before the body is recorded.
      */
     function resettingOrigin(killOnConnectionRequest: number): {
       server: https.Server;
       requestCount: () => number;
+      bodies: string[];
     } {
       const certificates = ensureHttpProxyCertificates();
       let requests = 0;
@@ -2404,21 +2410,23 @@ describe('selective HTTP proxy', () => {
         key: certificates.serverKey,
         cert: certificates.serverCert,
       }, (req, res) => {
-        const chunks: Buffer[] = [];
-        req.on('data', (chunk: Buffer) => chunks.push(chunk));
-        req.once('end', () => bodies.push(Buffer.concat(chunks).toString()));
         const seen = (perConnection.get(req.socket) ?? 0) + 1;
         perConnection.set(req.socket, seen);
         requests += 1;
-        if (seen === killOnConnectionRequest) {
-          req.socket.destroy();
-          return;
-        }
-        res.writeHead(200, {
-          'Content-Type': 'application/json',
-          'Content-Length': String(Buffer.byteLength(ORIGIN_BODY)),
+        const chunks: Buffer[] = [];
+        req.on('data', (chunk: Buffer) => chunks.push(chunk));
+        req.once('end', () => {
+          bodies.push(Buffer.concat(chunks).toString());
+          if (seen === killOnConnectionRequest) {
+            req.socket.destroy();
+            return;
+          }
+          res.writeHead(200, {
+            'Content-Type': 'application/json',
+            'Content-Length': String(Buffer.byteLength(ORIGIN_BODY)),
+          });
+          res.end(ORIGIN_BODY);
         });
-        res.end(ORIGIN_BODY);
       });
       return { server, requestCount: () => requests, bodies };
     }
