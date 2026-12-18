@@ -29,6 +29,8 @@ import { trackUpstreamAttempts } from './upstream-attempts.js';
 import { emitParentNotice } from './parent-notice.js';
 import {
   CLAUDE_CODE_COMPACT_PROMPT_MARKERS,
+  CLAUDE_CODE_DIRECT_SUMMARY_SYSTEM,
+  CLAUDE_CODE_SUMMARY_OUTPUT_TOKENS,
   type ClaudeCodeCompactionKind,
   type ClaudeCodeRequestClass,
   endsWithCompactPromptClosing,
@@ -615,6 +617,56 @@ function finalCompactPromptCandidate(body: AnthropicRequest): string | undefined
   return text.startsWith(COMPACT_TEXT_ONLY_START) ? text : undefined;
 }
 
+/** Whether one block of the system prompt is the whole of Claude Code's direct summary prompt. */
+function isClaudeCodeDirectSummaryRequest(body: AnthropicRequest): boolean {
+  const blocks = typeof body.system === 'string' ? [body.system] : (body.system ?? []).map(block => (typeof block === 'string' ? block : block.text ?? ''));
+  return blocks.some(text => text.trim() === CLAUDE_CODE_DIRECT_SUMMARY_SYSTEM);
+}
+
+/**
+ * How Claude Code opens its request to go on with a reply cut off at the output limit, wrapped in a
+ * `<system-reminder>` or not: "Output token limit hit. Resume directly…", and, for a compaction
+ * cut off again, "Output token limit hit again, so this summary is too long to finish…" (both in
+ * the 2.1.337 bundle and the 2.1.348 binary).
+ */
+const OUTPUT_LIMIT_FOLLOW_UP_OPENING = 'Output token limit hit';
+
+/** A user turn that only asks to go on with a reply cut off at the output limit. */
+function isOutputLimitFollowUpTurn(message: AnthropicMsg): boolean {
+  const blocks = typeof message.content === 'string' ? [{ type: 'text', text: message.content }] : message.content;
+  return blocks.length > 0 && blocks.every(block => {
+    if (block.type !== 'text') return false;
+    const text = (block.text ?? '').trimStart();
+    const inner = text.startsWith('<system-reminder>') ? text.slice('<system-reminder>'.length).trimStart() : text;
+    return inner.startsWith(OUTPUT_LIMIT_FOLLOW_UP_OPENING);
+  });
+}
+
+/**
+ * Whether a request continues a compaction cut off at the output limit: Claude Code's requests to go
+ * on, after the reply it cut short, after a turn that the text rule recognises as a compaction prompt
+ * on its own (as the final turn of the request it was). Without Claude Code's compaction headers,
+ * this is the only sign that such a request is a compaction.
+ */
+function isClaudeCodeCompactContinuation(body: AnthropicRequest): boolean {
+  let sawReply = false;
+  let sawFollowUp = false;
+  for (let index = body.messages.length - 1; index >= 0; index--) {
+    const message = body.messages[index];
+    if (message.role === 'system') continue;
+    if (message.role === 'assistant') {
+      sawReply = true;
+      continue;
+    }
+    if (isOutputLimitFollowUpTurn(message)) {
+      sawFollowUp = true;
+      continue;
+    }
+    return sawReply && sawFollowUp && isClaudeCodeCompactRequest({ ...body, messages: body.messages.slice(0, index + 1) });
+  }
+  return false;
+}
+
 function messageTexts(message: AnthropicMsg): string[] {
   return typeof message.content === 'string'
     ? [message.content]
@@ -712,9 +764,11 @@ function reportClaudeCodeCompactPromptDrift(
 
 /**
  * Whether Claude Code sent `body` as a compaction request: its headers decide when it sent them,
- * and the text rule decides only when it sent none. `translateRequest` disables tools on this
- * answer, and the context-window guard (`src/context-guard-request.ts`) never refuses on it; one
- * rule serves both so they can never disagree about which request is a compaction.
+ * and the text rule decides only when it sent none. The text rule recognises a compaction prompt in
+ * the final turn and the continuation of a compaction reply cut off at the output limit
+ * (`isClaudeCodeCompactContinuation`). `translateRequest` disables tools on this answer, and the
+ * context-window guard (`src/context-guard-request.ts`) never refuses on it; one rule serves both
+ * so they can never disagree about which request is a compaction.
  */
 export function classifyClaudeCodeCompaction(
   body: AnthropicRequest,
@@ -723,7 +777,7 @@ export function classifyClaudeCodeCompaction(
 ): { markedByHeader: boolean; textRuleApplies: boolean; compactByText: boolean; compactRequest: boolean } {
   const markedByHeader = compactionKind !== undefined || requestClass === 'compaction';
   const textRuleApplies = markedByHeader || requestClass === undefined;
-  const compactByText = textRuleApplies && isClaudeCodeCompactRequest(body);
+  const compactByText = textRuleApplies && (isClaudeCodeCompactRequest(body) || isClaudeCodeCompactContinuation(body));
   return { markedByHeader, textRuleApplies, compactByText, compactRequest: markedByHeader || compactByText };
 }
 
@@ -788,7 +842,7 @@ export function translateRequest(
   );
 
   // ChatGPT Codex OAuth backend requires `instructions` in providerOptions and
-  // rejects the standard `system` field. It also manages its own output limit.
+  // rejects the standard `system` field.
   if (options?.openAiOAuth && systemText) {
     providerOptions = deepMergeProviderOptions(providerOptions, {
       openai: { instructions: systemText },
@@ -831,7 +885,17 @@ export function translateRequest(
     allowSystemInMessages: true,
     tools: translateTools(upstreamTools.length ? upstreamTools : undefined, npm),
     toolChoice: compactRequest ? 'none' : translateToolChoice(body.tool_choice),
-    maxOutputTokens: options?.openAiOAuth ? undefined : body.max_tokens,
+    // A compaction summary as long as Claude Code allows can outlast its request timeout on a
+    // slower provider: a gpt-6.3-astra summary was still streaming when Claude Code's 600s timeout
+    // cut it off, losing the compaction. Capped at the output Claude Code's compaction point leaves
+    // room for, a longer one is finished in a continuation request. Only a compaction Claude Code
+    // marked with its headers is capped: it marks the continuations too, while the text rule does
+    // not recognise them, so the context guard would refuse an unmarked continuation and fail the
+    // compaction. Its direct summary request is not capped either: it has no continuation, so a cut
+    // would fail it. Other requests keep their limit, and OpenAI OAuth requests send none, as before.
+    maxOutputTokens: markedByHeader && !isClaudeCodeDirectSummaryRequest(body)
+      ? Math.min(typeof body.max_tokens === 'number' ? body.max_tokens : Infinity, CLAUDE_CODE_SUMMARY_OUTPUT_TOKENS)
+      : options?.openAiOAuth ? undefined : body.max_tokens,
     temperature: body.temperature,
     providerOptions,
     // OpenRouter derives its own conversation key when none is sent, and routes a
@@ -1455,7 +1519,9 @@ export async function generateAnthropicResponse(
   return {
     id: translatedMessageId(), type: 'message', role: 'assistant', model: modelId,
     content: content.content(),
-    stop_reason: finishReason === 'tool-calls' ? 'tool_use' : 'end_turn',
+    // As in the stream: a reply cut off at the output limit says so, so Claude Code asks for the
+    // rest of it (a compaction summary included) instead of keeping the cut-off text as complete.
+    stop_reason: finishReason === 'tool-calls' ? 'tool_use' : finishReason === 'length' ? 'max_tokens' : 'end_turn',
     usage: toAnthropicUsage(usage),
   };
 }

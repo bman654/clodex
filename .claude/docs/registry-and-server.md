@@ -115,7 +115,9 @@ Provider templates can declare reusable controls for non-default behavior:
 `ModelRuntimeCompatibility` (`src/model-runtime-compatibility.ts`) holds provider-neutral per-model
 wire quirks consumed by runtime adapters, including reasoning/request-shape controls and whether an
 Anthropic-format upstream supports token counting. An explicit `supportsCountTokens: false` selects
-clodex's local estimate; an unset value preserves forwarding for custom compatible endpoints.
+clodex's local estimate; an unset value preserves forwarding for custom compatible endpoints. The
+local estimate (`estimateAnthropicInputTokens`), which also answers `count_tokens` for translated
+routes, leaves out the signatures on assistant thinking blocks.
 
 Registry writes use atomic hard-link lock publication, so the filesystem containing `CLODEX_HOME`
 must support hard links. **A parseable lock owned by a live PID is never reclaimed based on age;**

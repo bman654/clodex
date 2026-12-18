@@ -71,6 +71,7 @@ function claudeTurn(overrides: Partial<AnthropicRequest> = {}): AnthropicRequest
 async function sendTurn(
   spec: Partial<ProviderModelSpec>,
   body: AnthropicRequest = claudeTurn(),
+  translateOptions: Partial<Parameters<typeof translateRequest>[2]> = {},
 ): Promise<{ socket: FakeWebSocket; frame: Record<string, unknown>; diagnostics: ResponsesWebSocketDiagnosticEvent[] }> {
   const diagnostics: ResponsesWebSocketDiagnosticEvent[] = [];
   const model = await createLanguageModel({
@@ -84,6 +85,7 @@ async function sendTurn(
   const params = translateRequest(body, '@ai-sdk/openai', {
     openAiOAuth: true,
     reasoningMetadata: { upstreamModelId: String(body.model) },
+    ...translateOptions,
   });
   const before = fakeSockets.length;
   const pending = generateAnthropicResponse(model, params, String(body.model), { forceStream: true });
@@ -156,6 +158,18 @@ describe('Sign in with ChatGPT on the wire', () => {
       expect(frame).not.toHaveProperty(rejected);
     }
   });
+
+  // Measured live on 2026-12-17: both backends stop at exactly the requested cap.
+  it.each([['Sign in with ChatGPT', SIWC], ['the Codex sign-in', CODEX]])(
+    'caps a compaction Claude Code marked at 20,000 output tokens on %s, and nothing else',
+    async (_route, spec) => {
+      const marked = { compactionKind: 'auto' as const, requestClass: 'compaction' as const };
+      const compaction = await sendTurn(spec, claudeTurn({ max_tokens: 32_000 }), marked);
+      expect(compaction.frame.max_output_tokens).toBe(20_000);
+      const ordinary = await sendTurn(spec, claudeTurn({ max_tokens: 32_000 }));
+      expect(ordinary.frame).not.toHaveProperty('max_output_tokens');
+    },
+  );
 
   it('serves every model id through Responses, legacy-completion ids included', async () => {
     const { socket, frame } = await sendTurn(SIWC, claudeTurn({ model: 'gpt-3.5-turbo-instruct' }));

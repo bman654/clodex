@@ -35,6 +35,36 @@ const NON_CONTEXT_FIELDS = new Set([
  */
 const IMAGE_INPUT_TOKEN_ESTIMATE = 1600;
 
+function isThinkingBlock(value: unknown): value is { type: 'thinking'; signature?: unknown } {
+  return !!value && typeof value === 'object' && !Array.isArray(value)
+    && (value as { type?: unknown }).type === 'thinking';
+}
+
+/**
+ * The messages with the signature taken off each assistant thinking block, and nothing else changed.
+ * A signature can be most of a long conversation's bytes. For an OpenAI model it carries the
+ * encrypted reasoning clodex replays, which the provider may count, but at far less than bytes/4.
+ * Leaving it out is a calibration on one session: over 191 consecutive requests of a gpt-6.3-astra
+ * transcript the provider's count grew by 403k tokens, and bytes/4 of the added blocks came to 391k
+ * without their signatures and 683k with them (Codex's own discount for encrypted reasoning: 567k).
+ * The estimate is a fallback for the context guard, which anchors on the provider's counts.
+ */
+function withoutThinkingSignatures(messages: unknown): unknown {
+  if (!Array.isArray(messages)) return messages;
+  return messages.map((message: unknown) => {
+    const { role, content } = (message ?? {}) as { role?: unknown; content?: unknown };
+    if (role !== 'assistant' || !Array.isArray(content)) return message;
+    return {
+      ...(message as object),
+      content: content.map((block: unknown) => {
+        if (!isThinkingBlock(block) || block.signature === undefined) return block;
+        const { signature: _signature, ...visible } = block;
+        return visible;
+      }),
+    };
+  });
+}
+
 function isAnthropicImageBlock(value: unknown): boolean {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const rec = value as { type?: unknown; source?: unknown };
@@ -49,11 +79,14 @@ function isAnthropicImageBlock(value: unknown): boolean {
  *
  * Image blocks (top-level or inside tool_result content) are excluded from the
  * bytes/4 text heuristic — base64 payloads are huge but are delivered as vision
- * parts — and counted at a flat per-image estimate instead.
+ * parts — and counted at a flat per-image estimate instead. The signatures on
+ * assistant thinking blocks are left out (`isThinkingBlock`).
  */
 export function estimateAnthropicInputTokens(body: object): number {
   const contextBody = Object.fromEntries(
-    Object.entries(body).filter(([key]) => !NON_CONTEXT_FIELDS.has(key)),
+    Object.entries(body)
+      .filter(([key]) => !NON_CONTEXT_FIELDS.has(key))
+      .map(([key, value]) => [key, key === 'messages' ? withoutThinkingSignatures(value) : value]),
   );
   let imageCount = 0;
   const serialized = JSON.stringify(contextBody, (_key, value: unknown) => {

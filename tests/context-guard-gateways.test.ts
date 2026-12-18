@@ -246,6 +246,7 @@ describe.each(GATEWAY_KINDS)('the %s gateway', (kind: GatewayKind) => {
     ])('sends a prompt and its first tool call past T %s', async (_where, window, prompt, result) => {
       const g = await start('enforce', {}, window);
       const request = { messages: [{ role: 'user', content: pad(prompt) }, toolUse('toolu_1'), toolResult('toolu_1', result)] };
+      upstream.promptTokens = prompt;
       const first = await g.send({ messages: request.messages.slice(0, 1), stream: true }, CLAUDE_CODE);
       expect(first.status).toBe(200);
       const reply = await g.send({ ...request, stream: true }, CLAUDE_CODE);
@@ -285,6 +286,56 @@ describe.each(GATEWAY_KINDS)('the %s gateway', (kind: GatewayKind) => {
       expect(evaluation.estimate).toBeGreaterThanOrEqual(evaluation.threshold);
     });
 
+    // OVER_T's history is 65k tokens by the local estimate; the provider counted it at 20k.
+    const SMALLER_BY_COUNT = 20_000;
+    const historyOfOverT = { messages: OVER_T.messages.slice(0, 3) };
+
+    it.each([true, false])('sizes a request from the provider\'s count of the conversation so far (stream %s)', async stream => {
+      const g = await start('enforce');
+      upstream.promptTokens = SMALLER_BY_COUNT;
+      expect((await g.send({ ...historyOfOverT, stream }, CLAUDE_CODE)).status).toBe(200);
+      const reply = await g.send({ ...OVER_T, stream }, CLAUDE_CODE);
+      expect(reply.status).toBe(200);
+      expect(upstream.received).toHaveLength(2);
+      const evaluation = vi.mocked(evaluateContextGuard).mock.results[1]!.value as { estimate: number; threshold: number };
+      expect(evaluation.estimate).toBeLessThan(evaluation.threshold);
+      expect(evaluation.estimate).toBeGreaterThan(SMALLER_BY_COUNT + 50_000);
+    });
+
+    it('still refuses a request the count does not cover', async () => {
+      const g = await start('enforce');
+      upstream.promptTokens = SMALLER_BY_COUNT;
+      expect((await g.send({ ...historyOfOverT, stream: true }, CLAUDE_CODE)).status).toBe(200);
+      const other = { messages: [{ role: 'user', content: pad(65_000).replace(/^x/, 'y') }, ...OVER_T.messages.slice(1)] };
+      expect((await g.send({ ...other, stream: true }, CLAUDE_CODE)).status).toBe(400);
+      expect(upstream.received).toHaveLength(1);
+    });
+
+    // The guard's first job: content the local estimate under-counts, on a model past its stop.
+    it('refuses a request the provider\'s count puts past T though the local estimate would send it', async () => {
+      const g = await start('enforce');
+      const history = { messages: [{ role: 'user', content: pad(60_000) }, { role: 'assistant', content: 'Done.' }, { role: 'user', content: 'Now list the files.' }] };
+      const next = { messages: [...history.messages, toolUse('toolu_1'), toolResult('toolu_1', 10_000)] };
+      upstream.promptTokens = 95_000;
+      expect((await g.send({ ...history, stream: true }, CLAUDE_CODE)).status).toBe(200);
+      expect((await g.send({ ...next, stream: true }, CLAUDE_CODE)).status).toBe(400);
+      expect(upstream.received).toHaveLength(1);
+      const evaluation = vi.mocked(evaluateContextGuard).mock.results[1]!.value as { estimate: number; threshold: number };
+      expect(evaluation.estimate).toBeGreaterThan(105_000);
+      expect(evaluateContextGuard(next, WINDOW).refuse).toBe(false);
+    });
+
+    it('notes in the debug log which sizes were anchored on a count', async () => {
+      const logs = freshLogs();
+      const g = await start('enforce', logs);
+      upstream.promptTokens = SMALLER_BY_COUNT;
+      await g.send({ ...historyOfOverT, stream: true }, CLAUDE_CODE);
+      await g.send({ ...OVER_T, stream: true }, CLAUDE_CODE);
+      const log = readLog(logs.debugLogPath);
+      expect(log).toMatch(/context guard: sending a request for \S+: estimate \d+, threshold 100000/);
+      expect(log).toMatch(/context guard: sending a request for \S+: anchored estimate \d+, threshold 100000/);
+    });
+
     it('sends a request under T as before', async () => {
       const g = await start('enforce');
       const reply = await g.send({ ...UNDER_T, stream: true }, CLAUDE_CODE);
@@ -295,9 +346,21 @@ describe.each(GATEWAY_KINDS)('the %s gateway', (kind: GatewayKind) => {
       expect(vi.mocked(evaluateContextGuard)).toHaveBeenCalledTimes(1);
     });
 
+    // Claude Code 2.1.348 asks for the rest of a compaction reply cut off at its output limit with
+    // this reminder (captured verbatim), here without its headers, as endpoint mode sends it when
+    // Claude Code was not launched by clodex.
+    const CONTINUATION_OVER_T = {
+      messages: [
+        ...TEXT_COMPACTION_OVER_T.messages,
+        { role: 'assistant', content: `<analysis>${pad(20_000)}` },
+        { role: 'user', content: '<system-reminder>\nOutput token limit hit. Resume directly — no apology, no recap of what you were doing. Pick up mid-thought if that is where the cut happened. Break remaining work into smaller pieces.\n</system-reminder>' },
+      ],
+    };
+
     it.each([
       ['marked by its header', OVER_T, { [CLAUDE_CODE_COMPACTION_HEADER]: 'auto' }],
       ['recognised by its text', TEXT_COMPACTION_OVER_T, {}],
+      ['a continuation recognised by its text', CONTINUATION_OVER_T, {}],
     ])('never refuses a compaction request past T (%s), nor measures it', async (_how, request, headers) => {
       const g = await start('enforce');
       const reply = await g.send({ ...request, stream: true }, { ...CLAUDE_CODE, ...headers });

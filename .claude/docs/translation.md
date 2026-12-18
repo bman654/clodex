@@ -235,6 +235,49 @@ hand-rolled per-provider translation. Preserved hard-won behavior:
   strings present. A warning is diagnostic only: tools stay enabled and compaction can still fail
   until clodex updates its markers. Terminal notices are capped at three `cc_version` signatures per
   process (plus one suppression line), while every sighting remains in the trace log.
+- **A compaction Claude Code marked with its headers has its output capped at 20,000 tokens on every
+  SDK route** (`CLAUDE_CODE_SUMMARY_OUTPUT_TOKENS`), or at the request's `max_tokens` when that is
+  lower. The number is clodex's choice: it is the output Claude Code's compaction point leaves room
+  for (window − min(max output, 20,000) − 13,000). Claude Code 2.1.348 asks for its full max output
+  (32,000) on a compaction request as on any other, and ChatGPT OAuth routes send no limit
+  otherwise. Uncapped, a gpt-6.3-astra summary was still streaming when Claude Code's 600s request
+  timeout cut it off: the compaction failed and the turn ended with "Prompt is too long". The three
+  summaries before it had taken 12.0k, 19.0k and 27.0k output tokens at ~50 a second.
+  - **A reply stopped at the limit is continued.** Claude Code sends the prompt turn, the cut-off
+    reply and a generic reminder ("Output token limit hit. Resume directly…", 2.1.348), and joins a
+    finished continuation into one summary. Against a stub that stops every reply at the limit, it
+    sends three follow-ups and then fails the compaction (2.1.348); the 2.1.337 bundle makes the
+    third ask for the whole summary again in at most about 2,000 words. Live through proxy mode on
+    gpt-6.3-astra, with the cap lowered to 2,500 for the test, the compaction and its three
+    follow-ups were all marked and capped, and the compaction succeeded.
+  - **A follow-up is a compaction.** Claude Code marks it as it marks the first request (both
+    headers in proxy mode; the hint header in endpoint mode when clodex launched it). Without the
+    marks, the text rule recognises it too (`isClaudeCodeCompactContinuation`): working back from
+    the end, Claude Code's requests to go on (turns opening "Output token limit hit", in a
+    reminder or bare, as the second one is in 2.1.337), the reply before them, and then a turn the
+    text rule recognises as a compaction prompt on its own, as the final turn of the request it
+    was. Anything else in between — a tool call, a person's words, another reminder — rules it
+    out. So a follow-up has tools disabled, is never refused by the context guard and is not
+    reported as prompt drift. Before, an unmarked follow-up past the guard's threshold was refused,
+    which failed the compaction.
+  - **Only a marked compaction is capped**, and not Claude Code's direct summary request (a system
+    block that is exactly `CLAUDE_CODE_DIRECT_SUMMARY_SYSTEM`), which has no follow-ups; it sends that one when a
+    server-side switch turns its usual compaction request off (2.1.337 also on a failed one;
+    2.1.348 ended the compaction instead, against a stub). A compaction recognised by its text
+    alone keeps its old limit: recognising its follow-ups relies on the wording of Claude Code's
+    requests to go on, which clodex cannot check across releases.
+  - **The cap counts reasoning and bounds tokens, not time.** A reply that spends all of it on
+    reasoning has no text to continue from, and Claude Code fails the compaction after its
+    follow-ups (stub, 2.1.348). On the four real gpt-6.3-astra compactions at xhigh effort behind
+    this change, the reply was already streaming text 30s in.
+  - **Both ChatGPT backends honour the cap** (`max_output_tokens` on the wire,
+    `tests/chatgpt-siwc-wire.test.ts`): they stopped at exactly the requested 300 tokens with a
+    `max_tokens` stop reason when measured on 2026-12-17. A 60-token cap came back with no text,
+    because reasoning used it all; that is likely the empty reply `src/openai-adapter.ts` records
+    for an explicit limit on these routes (inferred). Ordinary OAuth requests still send no limit:
+    the 2.1.337 bundle also sends side requests capped as low as 5 tokens.
+- **A non-streamed reply cut off at the output limit reports `max_tokens`**, as the stream does,
+  so Claude Code asks for the rest instead of keeping cut-off text, a compaction summary included.
 - Anthropic- and OpenAI-format `streamText` calls abort after the configured idle window without an
   event (120s by default) or the configured total provider-call window (10m by default). True
   `generateText` calls enforce only the total window because they expose no event that can reset an

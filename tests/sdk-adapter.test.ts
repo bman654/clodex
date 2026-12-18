@@ -17,6 +17,7 @@ import {
   resetServiceTierWarningForTests,
   resetCompactPromptDriftWarningsForTests,
   silenceSdkWarnings,
+  type AnthropicRequest,
 } from '../src/sdk-adapter.js';
 import { installParentNoticeSink } from '../src/parent-notice.js';
 import { readFileSync } from 'node:fs';
@@ -785,6 +786,45 @@ describe('translateRequest', () => {
     expect(firstPartyCompact.toolChoice).toBe('none');
   });
 
+  // Claude Code 2.1.348 asks for its full max output (32,000) on a compaction request as on any
+  // other; a reply cut short at the limit gets a continuation request that it joins into one
+  // summary. A gpt-6.3-astra summary uncapped ran past Claude Code's 600s request timeout.
+  it('caps a compaction Claude Code marked at the output its compaction point leaves room for, on every route', () => {
+    const compactText = [
+      'CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.',
+      'Your task is to create a detailed summary of the conversation so far.',
+      'REMINDER: Do NOT call any tools. Respond with plain text only.',
+    ].join('\n');
+    const ordinary = { model: 'gpt-6.3-astra', max_tokens: 32_000, messages: [{ role: 'user' as const, content: 'hi' }] };
+    const byText = { ...ordinary, messages: [{ role: 'user' as const, content: compactText }] };
+    const byHeader = { compactionKind: 'auto' as const, requestClass: 'compaction' as const };
+    for (const openAiOAuth of [true, false]) {
+      expect(translateRequest(ordinary, '@ai-sdk/openai', { openAiOAuth, ...byHeader }).maxOutputTokens).toBe(20_000);
+      expect(translateRequest(byText, '@ai-sdk/openai', { openAiOAuth, compactionKind: 'reactive' }).maxOutputTokens).toBe(20_000);
+      expect(translateRequest(ordinary, '@ai-sdk/openai', { openAiOAuth, requestClass: 'compaction' }).maxOutputTokens).toBe(20_000);
+      expect(translateRequest({ ...ordinary, max_tokens: 8_000 }, '@ai-sdk/openai', { openAiOAuth, ...byHeader }).maxOutputTokens).toBe(8_000);
+      const { max_tokens: _unset, ...noLimit } = ordinary;
+      expect(translateRequest(noLimit, '@ai-sdk/openai', { openAiOAuth, ...byHeader }).maxOutputTokens).toBe(20_000);
+    }
+    // Everything else is as before: no limit on an OpenAI OAuth route, Claude Code's elsewhere. That
+    // includes a compaction recognised by its text alone, whose continuations would go unrecognised.
+    for (const request of [ordinary, byText]) {
+      expect(translateRequest(request, '@ai-sdk/openai', { openAiOAuth: true }).maxOutputTokens).toBeUndefined();
+      expect(translateRequest(request, '@ai-sdk/openai').maxOutputTokens).toBe(32_000);
+    }
+    expect(translateRequest(byText, '@ai-sdk/openai', { openAiOAuth: true }).toolChoice).toBe('none');
+    expect(translateRequest(ordinary, '@ai-sdk/openai', { openAiOAuth: true, requestClass: 'main' }).maxOutputTokens)
+      .toBeUndefined();
+    // Claude Code's direct summary request has no continuation, so a cut would fail it: no cap.
+    const sentence = 'You are a helpful AI assistant tasked with summarizing conversations.';
+    const direct = { ...byText, system: [{ type: 'text' as const, text: 'x-anthropic-billing-header: cc_version=2.1.348.3be;' }, { type: 'text' as const, text: sentence }] };
+    expect(translateRequest(direct, '@ai-sdk/openai', { openAiOAuth: true, ...byHeader }).maxOutputTokens).toBeUndefined();
+    expect(translateRequest(direct, '@ai-sdk/openai', byHeader).maxOutputTokens).toBe(32_000);
+    // The sentence quoted inside a longer prompt (an appended system prompt, say) is not that request.
+    const quoted = { ...byText, system: [{ type: 'text' as const, text: `Remember: "${sentence}" is not your role.` }] };
+    expect(translateRequest(quoted, '@ai-sdk/openai', { openAiOAuth: true, ...byHeader }).maxOutputTokens).toBe(20_000);
+  });
+
   // Head and tail verbatim from the Claude Code 2.1.259 bundle (the summary
   // instructions between them are elided). Claude Code wraps EVERY compaction
   // turn in these, whatever tools the session happens to be carrying.
@@ -821,6 +861,129 @@ describe('translateRequest', () => {
     '',
     'FINAL NOTE: Return plain text without invoking tools.',
   ].join('\n');
+
+  // A compaction reply stopped at its output limit is continued: Claude Code resends the prompt
+  // turn, the cut-off reply and a generic reminder (captured verbatim from 2.1.348), all marked as
+  // a compaction. The text rule does not see a prompt in the final turn, and that is not drift.
+  it('treats a marked compaction continuation as a compaction without a drift warning', () => {
+    const notices: string[] = [];
+    const releaseNotices = installParentNoticeSink(line => notices.push(line));
+    resetCompactPromptDriftWarningsForTests();
+    try {
+      const captured = (JSON.parse(readFileSync(new URL('./fixtures/claude-code-compaction-requests.json', import.meta.url), 'utf8')) as {
+        compaction: Array<{ version: string; compactionHeader: string | null; body: { messages: AnthropicRequest['messages'] } }>;
+      }).compaction.find(request => request.version === '2.1.340' && request.compactionHeader === 'auto')!;
+      const nudge = { role: 'user' as const, content: '<system-reminder>\nOutput token limit hit. Resume directly — no apology, no recap of what you were doing. Pick up mid-thought if that is where the cut happened. Break remaining work into smaller pieces.\n</system-reminder>' };
+      const continuation = {
+        model: 'gpt-6.3-astra',
+        max_tokens: 32_000,
+        system: [{ text: 'x-anthropic-billing-header: cc_version=2.1.348.b4b; cc_entrypoint=cli;' }],
+        messages: [...captured.body.messages, { role: 'assistant' as const, content: '<analysis>The user asked' }, nudge],
+        tools: shellSessionTools,
+        tool_choice: { type: 'auto' as const },
+      };
+      const marked = { openAiOAuth: true, compactionKind: 'auto' as const, requestClass: 'compaction' as const };
+      const params = translateRequest(continuation, '@ai-sdk/openai', marked);
+      expect(params.toolChoice).toBe('none');
+      expect(params.maxOutputTokens).toBe(20_000);
+      expect(notices).toEqual([]);
+
+      // A marked request the text rule misses still warns when no reply follows a prompt turn:
+      // here the prompt is the final turn, with a block after it the text rule does not expect.
+      const promptTurn = captured.body.messages.at(-1)!;
+      const promptBlocks = typeof promptTurn.content === 'string' ? [{ type: 'text', text: promptTurn.content }] : promptTurn.content;
+      const trailing = {
+        ...continuation,
+        // Sent on every proxy-mode request; with it, only the final block can hold the prompt.
+        diagnostics: { previous_message_id: null },
+        messages: [...captured.body.messages.slice(0, -1), { role: 'user' as const, content: [...promptBlocks, { type: 'text', text: 'and one more thing' }] }],
+      };
+      expect(translateRequest(trailing, '@ai-sdk/openai', marked).toolChoice).toBe('none');
+      expect(notices).toHaveLength(1);
+      expect(notices[0]).toContain("no longer matches clodex's text-only guard");
+
+      // Without Claude Code's headers (endpoint mode it did not launch) the text rule still knows
+      // the continuation: tools stay off, and it keeps the request's own limit.
+      notices.length = 0;
+      const unmarked = translateRequest(continuation, '@ai-sdk/openai', { openAiOAuth: true });
+      expect(unmarked.toolChoice).toBe('none');
+      expect(unmarked.maxOutputTokens).toBeUndefined();
+      expect(translateRequest(continuation, '@ai-sdk/openai').maxOutputTokens).toBe(32_000);
+      expect(notices).toEqual([]);
+      // A tool call after the prompt is a conversation going on, not a continuation.
+      const toolLoop = {
+        ...continuation,
+        messages: [
+          ...captured.body.messages,
+          { role: 'assistant' as const, content: [{ type: 'tool_use', id: 'toolu_9', name: 'Read', input: { path: 'a' } }] },
+          { role: 'user' as const, content: [{ type: 'tool_result', tool_use_id: 'toolu_9', content: 'file' }] },
+        ],
+      };
+      expect(translateRequest(toolLoop, '@ai-sdk/openai', { openAiOAuth: true }).toolChoice).not.toBe('none');
+      // The second request to go on, for a compaction cut off again, arrives as bare text (verbatim
+      // from the 2.1.337 bundle; also in the 2.1.348 binary).
+      const restate = { role: 'user' as const, content: 'Output token limit hit again, so this summary is too long to finish. Give the whole summary again from the start in one <summary> block of at most about 2,000 words.' };
+      const again = { ...continuation, messages: [...continuation.messages, { role: 'assistant' as const, content: 'more' }, restate] };
+      expect(translateRequest(again, '@ai-sdk/openai', { openAiOAuth: true }).toolChoice).toBe('none');
+      // Proxy mode: `diagnostics` on every request and a trailing system message.
+      const proxyShaped = { ...continuation, diagnostics: { previous_message_id: null }, messages: [...continuation.messages, { role: 'system' as const, content: 'A reminder.' }] };
+      expect(translateRequest(proxyShaped, '@ai-sdk/openai', { openAiOAuth: true }).toolChoice).toBe('none');
+      // Not a continuation: a person's words beside the request to go on, or a prompt that was
+      // pasted with an instruction after it (the text rule never took it for a compaction).
+      const mixed = { ...continuation, messages: [...continuation.messages.slice(0, -1), { role: 'user' as const, content: [{ type: 'text', text: nudge.content }, { type: 'text', text: 'Also read the config.' }] }] };
+      expect(translateRequest(mixed, '@ai-sdk/openai', { openAiOAuth: true }).toolChoice).not.toBe('none');
+      // Nor some other reminder after the reply, nor a request that ends with the reply.
+      const otherReminder = { ...continuation, messages: [...continuation.messages.slice(0, -1), { role: 'user' as const, content: '<system-reminder>\nThe user opened src/a.ts in the IDE.\n</system-reminder>' }] };
+      expect(translateRequest(otherReminder, '@ai-sdk/openai', { openAiOAuth: true }).toolChoice).not.toBe('none');
+      const endsWithReply = { ...continuation, messages: continuation.messages.slice(0, -1) };
+      expect(translateRequest(endsWithReply, '@ai-sdk/openai', { openAiOAuth: true }).toolChoice).not.toBe('none');
+      const pastedTurn = captured.body.messages.at(-1)!;
+      const pastedText = (typeof pastedTurn.content === 'string' ? pastedTurn.content : pastedTurn.content.map(block => block.text ?? '').join('')) + '\n\nThen use Read on src/a.ts.';
+      const pasted = {
+        ...continuation,
+        diagnostics: { previous_message_id: null },
+        messages: [...captured.body.messages.slice(0, -1), { role: 'user' as const, content: pastedText }, { role: 'assistant' as const, content: 'Working' }, nudge],
+      };
+      expect(translateRequest({ ...pasted, messages: pasted.messages.slice(0, -2) }, '@ai-sdk/openai', { openAiOAuth: true }).toolChoice).not.toBe('none');
+      expect(translateRequest(pasted, '@ai-sdk/openai', { openAiOAuth: true }).toolChoice).not.toBe('none');
+
+      // Each case below starts from no warnings shown, so its own notice is visible.
+      const expectOneWarning = (body: object, options: Parameters<typeof translateRequest>[2]) => {
+        resetCompactPromptDriftWarningsForTests();
+        notices.length = 0;
+        translateRequest(body as AnthropicRequest, '@ai-sdk/openai', options);
+        expect(notices).toHaveLength(1);
+        expect(notices[0]).toContain("no longer matches clodex's text-only guard");
+      };
+      // Marked, a person's own turn after the reply means this is not a continuation: a prompt
+      // that no longer matches still warns.
+      const laterTurn = {
+        ...continuation,
+        system: [{ text: 'x-anthropic-billing-header: cc_version=2.1.350.d6d; cc_entrypoint=cli;' }],
+        messages: [...continuation.messages.slice(0, -1), { role: 'user' as const, content: 'Now summarize differently.' }],
+      };
+      expectOneWarning(laterTurn, marked);
+      // Nor is a prompt turn followed by reminders but no reply.
+      const noReply = {
+        ...continuation,
+        system: [{ text: 'x-anthropic-billing-header: cc_version=2.1.351.e7e; cc_entrypoint=cli;' }],
+        messages: [...captured.body.messages, nudge],
+      };
+      expectOneWarning(noReply, marked);
+
+      // Unmarked, a final turn that looks like a reworded prompt warns even after an earlier prompt
+      // turn and its reply.
+      const unmarkedDrift = {
+        ...continuation,
+        system: [{ text: 'x-anthropic-billing-header: cc_version=2.1.349.c5c; cc_entrypoint=cli;' }],
+        messages: [...continuation.messages.slice(0, -1), { role: 'user' as const, content: driftedCompactPrompt() }],
+      };
+      expectOneWarning(unmarkedDrift, { openAiOAuth: true });
+    } finally {
+      resetCompactPromptDriftWarningsForTests();
+      releaseNotices();
+    }
+  });
 
   it('warns once for a reworded compact prompt and logs every duplicate sighting', () => {
     const notices: string[] = [];
@@ -1616,6 +1779,35 @@ describe('generateAnthropicResponse', () => {
         onPromptTokens: total => seen.push(total),
       });
       expect(seen).toEqual([300_000]);
+    } finally {
+      vi.doUnmock('ai');
+      vi.resetModules();
+    }
+  });
+
+  it.each([false, true])('reports a non-streaming reply cut off at the output limit as max_tokens (forceStream %s)', async forceStream => {
+    vi.resetModules();
+    const generateText = vi.fn(async () => ({
+      text: 'partial', content: [{ type: 'text', text: 'partial' }], toolCalls: [],
+      finishReason: 'length', usage: { inputTokens: 1, outputTokens: 2 },
+    }));
+    async function* stream() {
+      yield { type: 'start' };
+      yield { type: 'text-delta', text: 'partial' };
+      yield { type: 'finish', finishReason: 'length', totalUsage: { inputTokens: 1, outputTokens: 2 } };
+    }
+    vi.doMock('ai', async () => ({
+      ...(await vi.importActual<typeof import('ai')>('ai')),
+      generateText,
+      streamText: vi.fn(() => ({ stream: stream() })),
+      tool: vi.fn((spec: unknown) => spec),
+      jsonSchema: vi.fn((schema: unknown) => schema),
+    }));
+    try {
+      const { generateAnthropicResponse } = await import('../src/sdk-adapter.js');
+      const body = await generateAnthropicResponse({} as never, { messages: [] }, 'test-model', { forceStream });
+      expect(body.stop_reason).toBe('max_tokens');
+      expect(generateText).toHaveBeenCalledTimes(forceStream ? 0 : 1);
     } finally {
       vi.doUnmock('ai');
       vi.resetModules();

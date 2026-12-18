@@ -60,7 +60,7 @@ import {
   silenceSdkWarnings,
 } from './sdk-adapter.js';
 import { claudeCodeCompactionKind, claudeCodeRequestClass } from './claude-code-compact-prompt.js';
-import { loadContextGuardMode, refuseOverWindow } from './context-guard-request.js';
+import { loadContextGuard, refuseOverWindow, type ContextGuardVerdict } from './context-guard-request.js';
 import {
   anthropicErrorType,
   formatUpstreamError,
@@ -406,7 +406,7 @@ export async function startProxyCatalog(
   );
 
   const plog = makeProxyLog(debug, debugLogPath);
-  const contextGuardMode = loadContextGuardMode(message => plog(message));
+  const contextGuard = loadContextGuard(message => plog(message));
 
   const onRejection = (reason: unknown) => {
     plog(() => `Unhandled Rejection: ${reason instanceof Error ? reason.stack || reason.message : String(reason)}`);
@@ -565,23 +565,32 @@ export async function startProxyCatalog(
 
       // The context-window guard, on by default. Checked first, so with it off nothing else here
       // runs; in `enforce` it decides before any credential or provider work.
-      if (
-        contextGuardMode === 'enforce'
+      const guardVerdict: ContextGuardVerdict = contextGuard.mode === 'enforce'
         && messagesEndpoint === 'messages'
         && route.modelFormat !== 'anthropic'
         && isSdkMigratedNpm(route.npm)
-        && refuseOverWindow({
+        ? refuseOverWindow({
           req,
           res,
           body: anthropicBody,
           window: () => resolveContextWindow(route.realModelId, route.contextWindow),
           requestId: relayRequestId,
           route: route.aliasId,
+          anchors: contextGuard.anchors,
           log: message => plog(message),
         })
-      ) {
-        return;
-      }
+        : { refused: false };
+      if (guardVerdict.refused) return;
+      const recordPromptTokens = guardVerdict.recordPromptTokens;
+      const onPromptTokens = (total: number) => {
+        reportPricingBoundaryCrossing({
+          modelKey: route.aliasId,
+          modelLabel: route.displayName || route.aliasId,
+          pricingBoundary: route.pricingBoundary,
+          inputTokens: total,
+        });
+        recordPromptTokens?.(total);
+      };
 
       let apiKey = route.apiKey;
       if (route.authType === 'oauth' && route.refreshToken) {
@@ -857,12 +866,7 @@ export async function startProxyCatalog(
                       lastUpstreamPartAt = Date.now();
                       translationLifecycle?.onPart(partType);
                     },
-                    onPromptTokens: total => reportPricingBoundaryCrossing({
-                      modelKey: route.aliasId,
-                      modelLabel: route.displayName || route.aliasId,
-                      pricingBoundary: route.pricingBoundary,
-                      inputTokens: total,
-                    }),
+                    onPromptTokens,
                     initialInputTokens: estimateAnthropicInputTokens(anthropicBody),
                     abortSignal: clientAbort.signal,
                   },
@@ -888,12 +892,7 @@ export async function startProxyCatalog(
                   forceStream: openAiOAuth,
                   abortSignal: clientAbort.signal,
                   onPart: partType => translationLifecycle?.onPart(partType),
-                  onPromptTokens: total => reportPricingBoundaryCrossing({
-                    modelKey: route.aliasId,
-                    modelLabel: route.displayName || route.aliasId,
-                    pricingBoundary: route.pricingBoundary,
-                    inputTokens: total,
-                  }),
+                  onPromptTokens,
                 },
               ),
             );

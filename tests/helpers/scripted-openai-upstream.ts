@@ -8,6 +8,8 @@ import http from 'node:http';
 export interface ScriptedOpenAiUpstream {
   baseURL: string;
   received: Array<Record<string, unknown>>;
+  /** The prompt size every reply reports. */
+  promptTokens: number;
   close: () => Promise<void>;
 }
 
@@ -19,7 +21,7 @@ function chunk(delta: Record<string, unknown>, finishReason: string | null = nul
 }
 
 export async function startScriptedOpenAiUpstream(): Promise<ScriptedOpenAiUpstream> {
-  const upstream: ScriptedOpenAiUpstream = { baseURL: '', received: [], close: async () => {} };
+  const upstream: ScriptedOpenAiUpstream = { baseURL: '', received: [], promptTokens: 1234, close: async () => {} };
   const server = http.createServer((req, res) => {
     let raw = '';
     req.on('data', data => { raw += data; });
@@ -31,14 +33,14 @@ export async function startScriptedOpenAiUpstream(): Promise<ScriptedOpenAiUpstr
         res.end(JSON.stringify({
           id: 'chatcmpl-1', object: 'chat.completion', created: 0, model: 'translated-model',
           choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
-          usage: { prompt_tokens: 1234, completion_tokens: 1, total_tokens: 1235 },
+          usage: { prompt_tokens: upstream.promptTokens, completion_tokens: 1, total_tokens: upstream.promptTokens + 1 },
         }));
         return;
       }
       res.writeHead(200, { 'Content-Type': 'text/event-stream', Connection: 'close' });
       res.write(chunk({ role: 'assistant', content: 'partial ' }));
       res.write(chunk({ content: 'answer' }));
-      res.write(chunk({}, 'stop', { usage: { prompt_tokens: 1234, completion_tokens: 2, total_tokens: 1236 } }));
+      res.write(chunk({}, 'stop', { usage: { prompt_tokens: upstream.promptTokens, completion_tokens: 2, total_tokens: upstream.promptTokens + 2 } }));
       res.end('data: [DONE]\n\n');
     });
   });
