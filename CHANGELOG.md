@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.25.3](https://github.com/bman654/clodex/compare/v2.25.2...v2.25.3) (2026-12-21)
+
+
+### Bug Fixes
+
+* **search:** say WebSearch is unavailable on non-Claude models instead of faking results ([#388](https://github.com/bman654/clodex/issues/388)) ([6ff0a5b](https://github.com/bman654/clodex/commit/6ff0a5be3342ec89ab8014fc020962b25529273c)), closes [#387](https://github.com/bman654/clodex/issues/387)
+
 ## [2.25.2](https://github.com/bman654/clodex/compare/v2.25.1...v2.25.2) (2026-12-18)
 
 
