@@ -144,6 +144,19 @@ hand-rolled per-provider translation. Preserved hard-won behavior:
   `@ai-sdk/openai-compatible` (OpenCode Go) goes to Chat Completions, non-strict by default. The
   explicit opt-out is load-bearing for keeping Artifact's `collection` lookahead in the payload — if
   it is ever removed, lookaround must be stripped here too.
+- **A translated route never offers Anthropic's server-side tools to its provider.** A tool with a
+  `type` and no `input_schema` (`web_search_20250305`, `advisor_20260301`) runs only on Anthropic's
+  API, so
+  `translateTools` drops it (`isTranslatableTool`). Dropped from an ordinary turn, it only costs the
+  model a tool it was free not to call. A request that cannot do without one is refused instead,
+  before any credential or provider work (`requiredServerTool` in `src/server-tool-refusal.ts`,
+  wired in both `src/proxy.ts` and `src/server/router.ts`): a choice forcing a server tool, or a
+  request whose every tool is a server tool, one of them web search, unless its choice is `none`.
+  The second is Claude Code's WebSearch request as it arrives, its forced choice demoted to `auto`
+  — see `.claude/docs/claude-code-internals.md`. Sent on, the provider got no tools and answered
+  in plain text, which Claude Code reported as search results. A `CLAUDE_CODE_EXTRA_BODY` that
+  replaces every request's tools with only web search is refused on every request too: none of
+  them can be served as asked.
 - **Images in `tool_result` are lifted out of the text-only function-output channel** and delivered
   as real image parts on the following user message. Inline, a JSON.stringify'd base64 screenshot
   tokenizes at ~1.5 chars/token — 200k+ tokens per screenshot, killing agents with "Prompt is too
