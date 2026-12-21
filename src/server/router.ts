@@ -71,6 +71,7 @@ import {
 } from '../sdk-adapter.js';
 import { claudeCodeCompactionKind, claudeCodeRequestClass } from '../claude-code-compact-prompt.js';
 import { loadContextGuard, refuseOverWindow, type ContextGuard, type ContextGuardVerdict } from '../context-guard-request.js';
+import { requiredServerTool, serverToolRefusal } from '../server-tool-refusal.js';
 import { withResponsesWebSocketDiagnosticContext } from '../oauth/responses-websocket.js';
 import { openCodeGoSessionHeaders } from '../data/opencode-go-models.js';
 import { listenTcpServer, tcpListenerUrlHost } from '../listener-ready.js';
@@ -467,6 +468,16 @@ async function handleAnthropicMessages(
       })
       : { refused: false };
     if (guardVerdict.refused) return;
+    const serverTool = requiredServerTool(body);
+    if (serverTool) {
+      plog(`server tool refused: model=${body.model} tool=${serverTool.name}`);
+      sendJson(res, 400, {
+        type: 'error',
+        error: { type: 'invalid_request_error', message: serverToolRefusal(String(body.model), serverTool) },
+        request_id: requestId,
+      });
+      return;
+    }
     const recordPromptTokens = guardVerdict.recordPromptTokens;
     const onPromptTokens = (total: number) => {
       reportPricingBoundaryCrossing({

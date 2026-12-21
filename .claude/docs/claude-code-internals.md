@@ -834,6 +834,58 @@ Captured pairs (bypass mode, 2.1.273; identical on 2.1.267 and 2.1.270 where mar
 | Grep `head_limit:"5"` | unchanged | 273 |
 | Edit `{file_path,old_string,new_string}` | `+ "replace_all":false` | 267/270/273 |
 
+## WebSearch is a second request for a server tool (read 2.1.337; observed 2.1.352, darwin-arm64)
+
+Claude Code has no search engine of its own. The model calls the client-side `WebSearch` tool
+(`query`, `allowed_domains`, `blocked_domains`), and its `call` makes a separate `/v1/messages`
+request: system prompt "You run a web search for another Claude model…", one user message
+"Perform a web search for the query: <q>", thinking disabled, and one tool,
+`{type: "web_search_20250305", name: "web_search", max_uses: 8}`. Anthropic runs the search; the
+result is built from the `server_tool_use` and `web_search_tool_result` blocks streamed back.
+
+**The choice on the wire is `auto`, not the forced one asked for (observed, 2.1.352).** The tool
+asks for `tool_choice: {type: "tool", name: "web_search"}`; the request builder demotes a forced
+choice to `{type: "auto"}` when it considers extended thinking active or the model's capabilities
+say it refuses a forced choice. In 2.1.337 the first test is `$S` (the wire `thinking`) being
+enabled or adaptive, or absent while the model rejects disabled thinking. Real 2.1.352, driven
+against a scripted provider, logged `tool_choice {type:'tool', name:'web_search'} demoted to auto
+… extended thinking is active` and sent `{type: "auto"}` with no `thinking` key, for a clodex id
+and for `claude-sonnet-5-5` and `claude-haiku-5-5` alike, and with `MAX_THINKING_TOKENS=0` too. So
+recognise this request by its tools, never by a forced choice.
+
+The 2.1.337 bundle forces a tool in exactly two places, both this `web_search` (literal
+`type:"tool"` appears twice), and never sends `{type: "any"}`. The second is an exported `searchWeb`
+that runs a search for a model named in its input: it gives up unless this machine's model calls go
+to Anthropic's first-party API, then posts the same request with `auth: "none"`, and after a 400 it
+retries once with `tool_choice: {type: "auto"}`. What calls it was not traced.
+
+- **Which model it asks.** `model: G ? nO() : I.loopModel()`, `G = tengu_plum_vx3` (a server-pushed
+  gate, default `false`). Off, it is the session's own model, so a clodex-routed session sends it
+  to its clodex route. On, it is the small fast model (`ANTHROPIC_SMALL_FAST_MODEL`, else the Haiku
+  default), which proxy mode passes to Anthropic unless that id is itself a clodex route — so
+  whether a user meets the routed path depends on a gate they cannot see. An endpoint launch answers that Haiku id with its launch model, so it
+  meets the routed path either way.
+- **An API error becomes a tool error.** An `isApiErrorMessage` from the side request is kept, and
+  when nothing else was parsed into results — text counts as a result — the call throws it
+  (`web-search-side-query-api-error`), so the model receives an error `tool_result` carrying the
+  message. Observed on 2.1.352: through an endpoint launch the refused request was sent four times
+  in all (`[betas] HTTP 400 or 422 that no handler took; sending the same request once more`, then
+  `retry:replayed-thinking-probe-repeat`), through proxy mode once; either way the model then got
+  `is_error: true` with `API Error: 400 <message>`. A reply that is only
+  text is not an error: it is formatted as `Web search results for query: "<q>"` with the text as
+  the result, which is how a provider's "I can't search" reached the model as a search result
+  (#387).
+- Earlier branches run instead of the side request when a session-provided search
+  (`ro.peek(session)?.search`), a search service, or the remote-session search proxy is present.
+  What enables them was not traced; #387's capture shows an ordinary CLI session (endpoint launch,
+  2.1.353) taking the side-request path.
+- The advisor is the other server tool on the wire: `{type: "advisor_20260301", name: "advisor",
+  model}` is appended to a main request's tools when an advisor model is set and the request is
+  eligible for it, never forced.
+- `CLAUDE_CODE_EXTRA_BODY` is merged into request bodies, so a `tools` key in it replaces Claude
+  Code's own tool list on every request it applies to. That is the one other way a request can
+  carry nothing but server tools.
+
 ## Things that looked like clodex bugs and were not (not version-specific)
 
 - **"Concurrent subagents died at turn 2" was not unknown-model classification.** The agents' first
