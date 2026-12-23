@@ -39,6 +39,7 @@ const modelB = 'anthropic-custom-b__chat';
 const deliveries: { provider: string; model: string; messages: unknown[] }[] = [];
 const servers: ReturnType<typeof createServer>[] = [];
 let rejectNext: string | undefined;
+let redirectNext = false;
 let partialBeforeError = false;
 let holdNext: (() => void) | undefined;
 let requestFetch = false;
@@ -60,6 +61,12 @@ beforeAll(async () => {
       for await (const chunk of req) raw += chunk;
       const { model, messages, stream } = JSON.parse(raw);
       deliveries.push({ provider: providerId, model, messages });
+      if (redirectNext && providerId === x.providerId) {
+        redirectNext = false;
+        res.writeHead(307, { Location: `${route(3).baseURL}/chat/completions` });
+        res.end();
+        return;
+      }
       if (holdNext) {
         res.on('close', holdNext);
         holdNext = undefined;
@@ -409,6 +416,20 @@ async function gateway(target: ProxyRoute, check: (send: Send) => Promise<void>)
 }
 
 const processing = { ...page, model: a.providerId };
+
+it.each(['@ai-sdk/openai-compatible', '@ai-sdk/openai'])('keeps the selected page on the private gateway reader after a redirect (%s)', async npm => {
+  const reader = { ...route(2), npm, realModelId: 'gpt-3.5-turbo-instruct' };
+  await gateway(reader, async send => {
+    expect((await send(turn(a.providerId))).status).toBe(200);
+    redirectNext = true;
+    const reply = await send(processing);
+    expect(deliveries.map(d => d.provider)).toEqual([a.providerId, x.providerId]);
+    expect(deliveries[1]).toMatchObject({ model: reader.realModelId, messages: [{ role: 'user', content: text }] });
+    expect(reply.status).toBe(502);
+    expect((await send(turn(b.providerId))).status).toBe(200);
+    await expectPage(send, y, {}, processing);
+  });
+});
 
 it('never selects an Anthropic passthrough route as an explicit or fallback target', async () => {
   await gateway({ ...route(2), modelFormat: 'anthropic', upstreamUrl: new URL(route(2).baseURL!).origin }, async send => {

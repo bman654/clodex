@@ -12,7 +12,7 @@ import { launchClaude } from '../src/launch.js';
 import { getWebToolsPath } from '../src/paths.js';
 import type { ProxyRoute } from '../src/proxy.js';
 import { emptyRegistry, saveRegistry } from '../src/registry/io.js';
-import { getProxyDebugLogPath } from '../src/trace-log.js';
+import { getInferenceSessionLogPath, getProxyDebugLogPath } from '../src/trace-log.js';
 import { readWebFetchRules } from '../src/web-tools.js';
 import { withRegistryWriteLockSync } from '../src/registry/lock.js';
 import { postThroughMitm } from './helpers/translated-gateways.js';
@@ -54,6 +54,7 @@ const servers: http.Server[] = [];
 let port: number | undefined;
 let logs: string[] = [];
 let failure: string | undefined;
+let redirect: { status: number; location?: string } | undefined;
 let requestFetch = false;
 let holdNext: (() => void) | undefined;
 
@@ -74,6 +75,11 @@ function receiver(provider: string): http.RequestListener {
     const raw = req.headers['content-encoding'] === 'gzip' ? gunzipSync(bytes) : bytes;
     const { model, messages, stream } = JSON.parse(raw.toString());
     deliveries.push({ provider, model, messages, bytes });
+    if (provider === x.providerId && redirect) {
+      res.writeHead(redirect.status, redirect.location ? { Location: redirect.location } : {});
+      res.end();
+      return;
+    }
     if (holdNext) {
       res.once('close', holdNext);
       holdNext = undefined;
@@ -175,6 +181,7 @@ function send(body: object, headers: Record<string, string> = {}) {
 }
 
 const agent = { 'x-claude-code-agent-id': 'main', 'x-claude-code-parent-agent-id': 'parent' };
+const subagentBilling = [{ type: 'text', text: 'x-anthropic-billing-header: cc_version=2; cc_is_subagent=true;' }];
 const canonical = 'clodex:custom-chat:chat';
 const standard = 'anthropic';
 
@@ -224,15 +231,21 @@ for (const command of ['claude', 'server']) {
 
   it.each([true, false])(`${command} separates concurrent identical pages in either order (agent first: %s)`, async first => {
     await launch(command, async () => {
-      for (const headers of [agent, { ...agent, 'x-claude-code-request-class': 'subagent' }]) {
-        const turns = [() => send(turn(claude)), () => send(turn(canonical), headers)];
-        const pages = [() => send(page), () => send(page, headers)];
+      for (const [headers, system] of [
+        [agent, undefined], [{ ...agent, 'x-claude-code-request-class': 'subagent' }, undefined], [agent, subagentBilling],
+      ] as const) {
+        const turns = [() => send(turn(claude)), () => send({ ...turn(canonical), system }, headers)];
+        const pages = [() => send(page), () => send({ ...page, system }, headers)];
         if (first) { turns.reverse(); pages.reverse(); }
         for (const call of turns) expect((await call()).status).toBe(200);
         const offset = deliveries.length;
         const replies = await Promise.all(pages.map(call => call()));
         expect(replies.map(reply => JSON.parse(reply.text).content[0].text)).toEqual(first ? [y.providerId, x.providerId] : [x.providerId, y.providerId]);
-        expect(deliveries.slice(offset).map(d => d.provider).sort()).toEqual([x.providerId, y.providerId]);
+        const received = deliveries.slice(offset);
+        expect(received.map(d => d.provider).sort()).toEqual([x.providerId, y.providerId]);
+        for (const delivery of received) {
+          expect(delivery.messages).toContainEqual({ role: 'user', content: text });
+        }
         expect((await send(turn(haiku), headers)).status).toBe(200);
         await expectPage(standard, headers);
         await expectPage(x.providerId);
@@ -254,7 +267,7 @@ for (const command of ['claude', 'server']) {
         for (const onPage of [true, false]) {
           const headers = { 'x-claude-code-session-id': `22222222-2222-4222-8222-22222222222${i++}` };
           const lost = hint === 'header' ? { ...headers, 'x-claude-code-request-class': 'subagent' } : headers;
-          const system = hint === 'billing' ? [{ type: 'text', text: 'x-anthropic-billing-header: cc_version=2; cc_is_subagent=true;' }] : [];
+          const system = hint === 'billing' ? subagentBilling : [];
           await send(turn(claude), headers);
           await send(turn(canonical), { ...agent, ...headers });
           await expectPage(x.providerId, headers);
@@ -267,6 +280,18 @@ for (const command of ['claude', 'server']) {
         }
       }
     }, { rules, ...(configured ? fallback : {}) });
+  });
+
+  it(`${command} leaves a two-message conversation quoting the exact page template on its usual route`, async () => {
+    await launch(command, async () => {
+      await send(turn(claude));
+      const quote = { ...page, model: canonical, messages: [user('read'), user(text)], stream: true };
+      const reply = await send(quote);
+      expect(reply.status).toBe(200);
+      expect(reply.text).toContain(`"text":"${chat.providerId}"`);
+      expect(deliveries.map(d => d.provider)).toEqual([standard, chat.providerId]);
+      await expectPage(x.providerId);
+    });
   });
 
   it(`${command} leaves incomplete messages on the original route without changing the initiator`, async () => {
@@ -323,6 +348,53 @@ for (const command of ['claude', 'server']) {
       await expectPage(x.providerId);
       expect(deliveries.map(d => d.provider)).toEqual([standard, x.providerId, x.providerId, x.providerId, x.providerId]);
     });
+  });
+
+  it(`${command} keeps the reader's 3xx status without a redirect destination`, async () => {
+    await launch(command, async () => {
+      await send(turn(claude));
+      try {
+        for (const status of [300, 307]) {
+          redirect = { status };
+          expect((await send(page)).status).toBe(status);
+        }
+        expect(deliveries.map(d => d.provider)).toEqual([standard, x.providerId, x.providerId]);
+      } finally {
+        redirect = undefined;
+      }
+    });
+  });
+
+  it.each([307, 308])(`${command} does not follow HTTP %i from a chosen WebFetch reader`, async status => {
+    const viaX = { ...page, model: 'clodex:custom-x:reader' };
+    const messages = [{ role: 'user', content: text }];
+    redirect = { status, location: `${route(2).baseURL}/chat/completions` };
+    try {
+      await launch(command, async () => {
+        expect((await send(viaX)).status).toBe(200);
+        expect(deliveries).toMatchObject([{ provider: x.providerId, messages }, { provider: y.providerId, messages }]);
+        expect(deliveries[1]?.bytes).toEqual(deliveries[0]?.bytes);
+      }, {});
+      await launch(command, async () => {
+        const start = readFileSync(logs[0]!, 'utf8').length;
+        for (const known of [false, true]) {
+          if (known) expect((await send(turn(claude))).status).toBe(200);
+          const offset = deliveries.length;
+          const reply = await send({ ...page, stream: status === 308 });
+          expect(deliveries.slice(offset)).toMatchObject([{ provider: x.providerId, model: 'wire-reader', messages }]);
+          expect(reply.status).toBe(502);
+          expect(reply.text).not.toMatch(/Page-marker|Question-marker/);
+        }
+        const log = readFileSync(logs[0]!, 'utf8').slice(start);
+        const errors = log.trim().split('\n').map(line => JSON.parse(line)).filter(entry => entry.event === 'upstream_error');
+        expect(errors.map(entry => entry.statusCode)).toEqual([status, status]);
+        expect((await send(turn(viaX.model))).status).toBe(200);
+        await send(viaX);
+        expect(deliveries.slice(-4).map(d => d.provider)).toEqual([x.providerId, y.providerId, x.providerId, y.providerId]);
+      }, { rules, unknownSource: { webFetch: x } });
+    } finally {
+      redirect = undefined;
+    }
   });
 
   it(`${command} refuses unavailable readers without using the first favorite or Anthropic`, async () => {
@@ -419,16 +491,41 @@ function route(index: number): ProxyRoute {
     npm: '@ai-sdk/openai-compatible', baseURL: `http://127.0.0.1:${address.port}/v1` };
 }
 
-async function gateway(routes: ProxyRoute[], check: () => Promise<void>) {
+async function gateway(routes: ProxyRoute[], check: () => Promise<void>, inferenceLogPath?: string) {
   deliveries.length = 0;
   writeFileSync(getWebToolsPath(), JSON.stringify({ rules, unknownSource: { webFetch: x } }));
-  const handle = await proxy.startHttpProxy({ routes, debug: true, webFetch: readWebFetchRules() });
+  const handle = await proxy.startHttpProxy({ routes, debug: true, inferenceLogPath, webFetch: readWebFetchRules() });
   try {
     await check();
   } finally {
     await handle.close();
   }
 }
+
+it('hides page errors in the adapter log while relaying Anthropic-compatible responses verbatim', async () => {
+  const log = getInferenceSessionLogPath();
+  const passthrough = { ...route(1), modelFormat: 'anthropic' as const, upstreamUrl: new URL(route(1).baseURL!).origin };
+  await gateway([passthrough], async () => {
+    expect((await send(turn(haiku))).status).toBe(200);
+    for (const [body, message] of [
+      [{ ...page, model: passthrough.aliasId }, 'Page-marker Question-marker secret-marker'],
+      [turn(passthrough.aliasId), 'ordinary-error'],
+    ] as const) {
+      failure = message;
+      const response = await send(body);
+      expect(response.status).toBe(400);
+      expect(response.text).toBe(JSON.stringify({ error: { message } }));
+    }
+    expect(deliveries.map(d => d.provider)).toEqual([standard, x.providerId, x.providerId]);
+    const records = readFileSync(log, 'utf8');
+    const errors = records.trim().split('\n').map(line => JSON.parse(line)).filter(entry => entry.event === 'upstream_error');
+    expect(errors).toMatchObject([
+      { provider: x.providerId, route: 'passthrough', statusCode: 400 },
+      { provider: x.providerId, route: 'passthrough', statusCode: 400, errorContent: expect.stringContaining('ordinary-error') },
+    ]);
+    expect(records + readFileSync(getProxyDebugLogPath(), 'utf8')).not.toMatch(/Page-marker|Question-marker|secret-marker/);
+  }, log);
+});
 
 it('consumes only the proxy-generated decision once, without rewriting the request body', async () => {
   deliveries.length = 0;

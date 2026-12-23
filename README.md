@@ -526,7 +526,7 @@ WebFetch covers only separate processing of an already downloaded page, not WebS
 
 Fix an unreadable or invalid rules file before launching. With active rules, an existing
 `config.json` must also be a readable JSON object. Help, provider management and restore
-remain available. With active rules, `clodex claude --dry-run` checks the direct route
+remain available. With active rules, `clodex claude --endpoint --dry-run` checks the direct route
 against the saved catalog without opening the credential store or running Claude Code.
 A successful preview does not confirm that the key or the client is available.
 If preferences become unreadable during an allowed direct launch with active rules,

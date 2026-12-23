@@ -1,5 +1,6 @@
 // src/proxy.ts — Local Anthropic-to-OpenAI translation proxy
 // Adapted from cucoleadan/opencode-cowork-proxy (MIT)
+import { APICallError, RetryError } from 'ai';
 import { createServer } from 'node:http';
 import type { ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -869,6 +870,7 @@ export async function startProxyCatalog(
             preferWebSockets: route.preferWebSockets,
             compatibility: route.compatibility,
             accessPrograms: route.accessPrograms,
+            ...(target ? { refuseRedirects: true } : {}),
             onDebug: page ? undefined : (msg: string) => plog(() => msg),
             onWebSocketDiagnostic: webSocketDiagnosticsLogPath
               ? event => writeWebSocketDiagnosticLog(webSocketDiagnosticsLogPath, event)
@@ -972,6 +974,9 @@ export async function startProxyCatalog(
           const message = formatUpstreamError(err);
           const details = sdkUpstreamErrorDetails(err);
           const upstreamStatus = details?.statusCode ?? upstreamHttpStatus(err, message);
+          const failure = RetryError.isInstance(err) ? err.lastError : err;
+          const blockedRedirect = target && [301, 302, 303, 307, 308].includes(upstreamStatus)
+            && APICallError.isInstance(failure) && failure.responseHeaders?.location !== undefined;
           // A plan error OpenAI documents as final: no resend here, none by the client.
           const planErrorCode = chatGptPlanTerminalCode(err);
           let refreshFailure: string | undefined;
@@ -1010,7 +1015,7 @@ export async function startProxyCatalog(
                   )
                 : safeError ?? message;
           plog(() => safeError ?? `sdk error: ${message}${details?.errorContent ? ` — body: ${details.errorContent}` : ''}`);
-          if (inferenceLogPath && upstreamStatus >= 400) {
+          if (inferenceLogPath && (upstreamStatus >= 400 || blockedRedirect)) {
             writeInferenceResponseErrorLog(inferenceLogPath, {
               ...(relayRequestId ? { requestId: relayRequestId } : {}),
               modelId: originalModel,
@@ -1030,7 +1035,7 @@ export async function startProxyCatalog(
             }
             anthropicError(
               res,
-              upstreamStatus === 500 ? 502 : upstreamStatus,
+              upstreamStatus === 500 || blockedRedirect ? 502 : upstreamStatus,
               clientMessage,
               contextLengthExceeded ? (relayRequestId ?? randomUUID()) : undefined,
             );

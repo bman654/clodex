@@ -15,8 +15,10 @@ Both `clodex claude` and `clodex server` support:
   normal Anthropic auth; request model ids matching `clodex:{provider}:{model}`
   (`HTTP_PROXY_MODEL_PREFIX` in `src/http-proxy/routes.ts`) or saved aliases
   (`src/model-aliases.ts`) route to OpenAI; any other `claude-…` id or Claude model word passes
-  through untouched, and any other id is refused locally (below). Routed
-  requests go to the same per-launch gateway (`startProxyCatalog`) endpoint mode uses, and the MITM
+  through untouched, and any other id is refused locally (below). The exception is a separate
+  WebFetch page request with a selected target: the MITM chooses the reader before passthrough
+  and passes that decision to the adapter once, without changing `body.model`. Routed requests
+  go to the same per-launch gateway (`startProxyCatalog`) endpoint mode uses, and the MITM
   forwards the client's `User-Agent` with them: that gateway serves Sign in with ChatGPT (`chatgpt`)
   models to Claude Code only (`src/chatgpt-terms.ts`; see `registry-and-server.md`).
 
