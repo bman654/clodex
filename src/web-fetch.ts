@@ -1,0 +1,78 @@
+import type { IncomingHttpHeaders } from 'node:http';
+import { claudeCodeCompactionKind, claudeCodeRequestClass } from './claude-code-compact-prompt.js';
+import { classifyClaudeCodeCompaction, extractClaudeAgentIds, extractClaudeSessionId, type AnthropicRequest } from './sdk-adapter.js';
+import type { FavoriteModel } from './types.js';
+import type { WebFetchRules } from './web-tools.js';
+
+function isPageRequest(body: AnthropicRequest): boolean {
+  if (!Array.isArray(body.tools) || body.tools.length || !Array.isArray(body.messages) || body.messages.length !== 1) return false;
+  const message = body.messages[0];
+  if (message?.role !== 'user' || !Array.isArray(message.content) || message.content.length !== 1) return false;
+  const block = message.content[0];
+  return block?.type === 'text' && typeof block.text === 'string'
+    && /^Web page content:\r?\n---\r?\n[\s\S]+\n---\r?\n[\s\S]*\S/.test(block.text);
+}
+
+interface Session {
+  touched: number;
+  // Null session map: unreliable. Null agent entry: known source without ordinary access.
+  agents: Map<string, FavoriteModel | null> | null;
+}
+
+function remember<T>(entries: Map<string, T>, key: string, value: T, limit: number): void {
+  entries.delete(key);
+  entries.set(key, value);
+  if (entries.size > limit) entries.delete(entries.keys().next().value!);
+}
+
+export class WebFetchRouting {
+  private readonly sessions = new Map<string, Session>();
+
+  close(): void {
+    this.sessions.clear();
+  }
+
+  constructor(private readonly rules: WebFetchRules) {}
+
+  observe(body: AnthropicRequest, headers: IncomingHttpHeaders): {
+    page?: boolean;
+    target?: FavoriteModel;
+    bind?: (source: FavoriteModel | null) => void;
+  } {
+    const header = headers['x-claude-code-session-id'];
+    const id = extractClaudeSessionId(body, typeof header === 'string' ? header : undefined);
+    const { claudeAgentId } = extractClaudeAgentIds(headers);
+    const first = Array.isArray(body.system) ? body.system[0] : undefined;
+    const billing = typeof first === 'object' ? first?.text : undefined;
+    const kind = claudeCodeRequestClass(headers);
+    const subagent = kind === 'subagent' || (typeof billing === 'string'
+      && billing.startsWith('x-anthropic-billing-header:') && /[;\s]cc_is_subagent=true(?:[;\s]|$)/.test(billing));
+    const now = Date.now();
+    for (const [key, session] of this.sessions) {
+      if (now - session.touched < 60 * 60_000) break;
+      this.sessions.delete(key);
+    }
+    const invalid = !claudeAgentId && headers['x-claude-code-agent-id'] !== undefined;
+    let agents = id ? this.sessions.get(id)?.agents : null;
+    if (id) {
+      if (!claudeAgentId && subagent) agents = null;
+      if (agents !== undefined) remember(this.sessions, id, { touched: now, agents }, 512);
+    }
+    if (invalid) agents = null;
+    const key = claudeAgentId ?? '';
+    if (!Array.isArray(body.messages) || classifyClaudeCodeCompaction(body, claudeCodeCompactionKind(headers), kind).compactRequest) return {};
+    if (kind !== 'main' && kind !== 'workflow' && isPageRequest(body)) {
+      const known = agents?.get(key);
+      if (known === null) return { page: true };
+      return { page: true, target: known ? this.rules.targetFor(known) : this.rules.fallback };
+    }
+    if (!id || agents === null || kind === 'auxiliary' || kind === 'workflow'
+      || !Array.isArray(body.tools) || !body.tools.some(tool => tool?.name === 'WebFetch')) return {};
+    if (!agents) {
+      agents = new Map();
+      remember(this.sessions, id, { touched: now, agents }, 512);
+    }
+    const participants = agents;
+    return { bind: source => remember(participants, key, source, 128) };
+  }
+}

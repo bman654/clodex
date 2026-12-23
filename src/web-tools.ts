@@ -153,5 +153,5 @@ export function directWebFetchError(rules: WebFetchRules, args: readonly string[
     }
     if (!applies) return;
   }
-  return `${ruleLocation(rules)}: A direct connection bypasses WebFetch rules. Use a clodex version with gateway support for these rules and launch with --proxy and a saved favorite.`;
+  return `${ruleLocation(rules)}: A direct connection bypasses WebFetch rules. Launch with --endpoint and choose the Favorites Catalog to use the gateway.`;
 }

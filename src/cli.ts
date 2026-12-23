@@ -831,15 +831,17 @@ function startSingleModelGateway(
   providerId: string,
   modelId: string,
   trace: boolean,
+  webFetch?: WebFetchRules,
 ): Promise<ProxyHandle> {
   return startProxyCatalog(
-    [route],
+    [webFetch ? { ...route, catalogModelId: modelId } : route],
     route.aliasId,
     trace,
     undefined,
     undefined,
     undefined,
     singleModelAliases(savedAliases, route, { providerId, modelId }),
+    ...(webFetch ? [{ webFetch }] : []),
   );
 }
 
@@ -859,6 +861,7 @@ async function launchClaudeViaCatalog(
   trace: boolean,
   claudeArgs: string[],
   mod: MaterialisedClaudeMod | null,
+  webFetch?: WebFetchRules,
 ): Promise<number> {
   reportInactiveCatalogAliases(modelAliases);
   let proxyHandle: ProxyHandle;
@@ -871,6 +874,7 @@ async function launchClaudeViaCatalog(
       undefined,
       undefined,
       modelAliases,
+      ...(webFetch ? [{ webFetch }] : []),
     );
     p.log.info(
       `Switch menu active — proxy on port ${proxyHandle.port} ` +
@@ -1497,22 +1501,22 @@ function endpointLaunchPlan(parsed: ParsedArgs, prefs: ReturnType<typeof loadPre
   return plan;
 }
 
-interface DirectLaunch {
+interface CheckedEndpointLaunch {
   rules: WebFetchRules;
   registry: ProviderRegistry;
-  directRegistry: ProviderRegistry;
+  previewRegistry: ProviderRegistry;
 }
 
 // Keep rejected launches out of registry migrations, unrelated OAuth refreshes and client probes.
-function webFetchPreflight(parsed: ParsedArgs, rules: WebFetchRules): DirectLaunch | string {
+function webFetchPreflight(parsed: ParsedArgs, rules: WebFetchRules): CheckedEndpointLaunch | string {
   const unsupported = unsupportedWebToolsLaunch(rules);
   if (parsed.command !== 'claude' || resolveBridgeMode('claude', parsed.bridgeMode) !== 'endpoint') return unsupported;
   const prefs = loadPreferences();
   const { target, error } = endpointLaunchPlan(parsed, prefs);
-  if (error || (!target && prefs.favoriteModels?.length)) return unsupported;
+  if (error) return unsupported;
   try {
     const registry = loadRegistryStrict();
-    // The account selector applies to the entire launch, before we narrow it to direct connections.
+    // Account selection applies to the entire registry before narrowing it to this launch.
     let selection;
     try {
       selection = applySelectedOAuthAccounts(registry.providers, undefined, warnAccountSelectionOnce);
@@ -1520,19 +1524,19 @@ function webFetchPreflight(parsed: ParsedArgs, rules: WebFetchRules): DirectLaun
       if (!(error instanceof Error)) throw error;
       return error.message;
     }
-    const providers = selection.providers.filter(provider => {
-      if (!provider.enabled || (target && provider.id !== target.providerId)) return false;
-      if (provider.authType === 'oauth' || provider.authType === 'none' || hasLegacyCustomAuth(provider)) return false;
-      return availableProviderModels(provider, 'claude').some(model =>
-        (!target || model.id === target.modelId) && usesDirectEndpoint(provider.authType, model),
-      );
-    });
+    const providers = selection.providers.filter(provider =>
+      provider.enabled && (!target || provider.id === target.providerId) && !hasLegacyCustomAuth(provider)
+      && availableProviderModels(provider, 'claude').some(model => !target || model.id === target.modelId),
+    );
     if (!providers.length) return unsupported;
-    const source = target?.providerId && target.modelId
-      ? { providerId: target.providerId, modelId: target.modelId } : undefined;
-    return directWebFetchError(rules, parsed.claudeArgs, source) ?? {
-      rules, registry, directRegistry: { ...registry, providers },
-    };
+    if ((target || !prefs.favoriteModels?.length) && providers.every(provider => availableProviderModels(provider, 'claude')
+      .every(model => (target && model.id !== target.modelId) || usesDirectEndpoint(provider.authType, model)))) {
+      const source = target?.providerId && target.modelId
+        ? { providerId: target.providerId, modelId: target.modelId } : undefined;
+      const error = directWebFetchError(rules, parsed.claudeArgs, source);
+      if (error) return error;
+    }
+    return { rules, registry, previewRegistry: { ...registry, providers } };
   } catch {
     return 'Cannot verify the WebFetch route in providers.json. Check the file and its permissions.';
   }
@@ -1572,7 +1576,7 @@ async function prepareClaudeClient(parsed: ParsedArgs, claudeArgs: string[], age
   return { bridgeMode, mod, claudeVersion };
 }
 
-export async function runClaudeCommand(parsed: ParsedArgs, checked?: DirectLaunch): Promise<number> {
+export async function runClaudeCommand(parsed: ParsedArgs, checked?: CheckedEndpointLaunch): Promise<number> {
   const { dryRun, trace } = parsed;
   const rules = checked?.rules;
   // --fast: Codex fast mode for this launch. The proxy runs in this process
@@ -1615,7 +1619,7 @@ export async function runClaudeCommand(parsed: ParsedArgs, checked?: DirectLaunc
 
   let catalog: Awaited<ReturnType<typeof fetchProviderCatalog>>;
   if (checked) {
-    catalog = previewDirectProviders(checked.directRegistry);
+    catalog = previewDirectProviders(checked.previewRegistry);
   } else if (agentStdout) {
     try {
       catalog = await fetchProviderCatalog();
@@ -1763,17 +1767,18 @@ export async function runClaudeCommand(parsed: ParsedArgs, checked?: DirectLaunc
     const source = { providerId: activeProvider.id, modelId: selectedModel.id };
     const error = direct
       ? directWebFetchError(checked.rules, claudeArgs, source)
-      : unsupportedWebToolsLaunch(checked.rules);
+      : undefined;
     if (error) {
       console.error(pc.red(`\nError: ${error}\n`));
       return 1;
     }
     if (!dryRun) {
-      const providers = checked.directRegistry.providers.filter(provider => provider.id === source.providerId);
-      const live = await loadRegistryProviders(undefined, { registry: { ...checked.registry, providers } });
-      const resolved = findProviderAndModel(live, source);
-      if (!resolved || !usesDirectEndpoint(resolved.provider.authType, resolved.model)) {
-        console.error(pc.red('\nError: No direct connection available. Check your provider credentials.\n'));
+      const providers = checked.previewRegistry.providers.filter(provider => provider.id === source.providerId
+        || (switchMenuActive && favorites.some(fav => fav.providerId === provider.id)));
+      catalog = await loadRegistryProviders(undefined, { registry: { ...checked.registry, providers }, agent: 'claude' });
+      const resolved = findProviderAndModel(catalog, source);
+      if (!resolved || (!switchMenuActive && direct !== usesDirectEndpoint(resolved.provider.authType, resolved.model))) {
+        console.error(pc.red(`\nError: No ${direct ? 'direct connection' : 'gateway route'} available. Check your provider credentials.\n`));
         return 1;
       }
       activeProvider = resolved.provider;
@@ -1841,6 +1846,7 @@ export async function runClaudeCommand(parsed: ParsedArgs, checked?: DirectLaunc
       trace,
       claudeArgs,
       mod,
+      rules,
     );
   }
 
@@ -1907,7 +1913,7 @@ export async function runClaudeCommand(parsed: ParsedArgs, checked?: DirectLaunc
         },
         launchApiKey ?? '',
       );
-      proxyHandle = await startSingleModelGateway(route, prefs.modelAliases, activeProvider.id, selectedModel.id, trace);
+      proxyHandle = await startSingleModelGateway(route, prefs.modelAliases, activeProvider.id, selectedModel.id, trace, rules);
       if (!isAgentStdoutMode()) p.log.info(`Anthropic proxy started on port ${proxyHandle.port}`);
     } catch (err) {
       p.log.error(`Failed to start Anthropic proxy: ${err instanceof Error ? err.message : String(err)}`);
@@ -1935,7 +1941,7 @@ export async function runClaudeCommand(parsed: ParsedArgs, checked?: DirectLaunc
   } else {
     try {
       const route = singleModelSdkRoute(activeProvider, selectedModel, launchApiKey ?? '');
-      proxyHandle = await startSingleModelGateway(route, prefs.modelAliases, activeProvider.id, selectedModel.id, trace);
+      proxyHandle = await startSingleModelGateway(route, prefs.modelAliases, activeProvider.id, selectedModel.id, trace, rules);
       if (!isAgentStdoutMode()) {
         p.log.info(
           `SDK adapter proxy started on port ${proxyHandle.port}` +
@@ -1997,7 +2003,7 @@ export async function main(args: string[] = process.argv.slice(2)): Promise<numb
   }
 
   // Both launch paths can save preferences before they start a gateway.
-  let checked: DirectLaunch | undefined;
+  let checked: CheckedEndpointLaunch | undefined;
   if ((parsed.command === 'claude' || parsed.command === 'server') && !parsed.showHelp && !parsed.showVersion) {
     try {
       const rules = readWebFetchRules();

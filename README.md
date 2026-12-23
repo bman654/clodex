@@ -465,10 +465,22 @@ Refusals are noted in the `--trace` debug log only.
 
 #### WebFetch rules and safe startup
 
-**This build checks rules at startup but does not redirect requests.** Leave
-`web-tools.json` absent or use `{}` or `{"rules":[]}` for the usual behavior, including on
-OpenAI models. With active rules, gateway launches (`clodex claude` or `clodex server`, in
-either mode) stop before saving preferences, starting Claude Code or accepting traffic.
+**Private gateway (`clodex claude --endpoint`).** Choose which model processes a page
+without switching the conversation. Leave `web-tools.json` absent or use `{}` or `{"rules":[]}`
+for the usual behavior, including on OpenAI models. Active rules still stop `--proxy` and
+`clodex server` launches before saving preferences, starting Claude Code or accepting traffic.
+
+For a different target, save both models as favorites and select the Favorites Catalog at
+launch. Only translated models in the active menu can be targets, not Anthropic passthrough
+routes. An explicit single-model launch serves only that model, even with other favorites.
+A missing, denied or failing target returns an error instead of sending the page elsewhere.
+
+Clodex uses the last recognized conversation turn for each session and agent, not the model
+named by a background probe. Ordinary aliases use the same rule; Daybreak aliases do not.
+A known model without a rule keeps its usual route. Missing session or agent history, or a
+subagent detected without its own ID, uses `unknownSource.webFetch` if set, otherwise the
+usual route. History is bounded and expires. Overlapping turns from the same agent cannot
+be matched to individual calls, and unrecognized page requests follow the usual route.
 
 **Direct connections.** Some single-model `clodex claude --endpoint` launches send requests
 straight to an Anthropic-compatible provider. Clodex cannot see the page processing request
@@ -478,11 +490,7 @@ unchanged. Clodex never inserts a gateway automatically. If an older custom
 connection doesn't record whether it needs a key, clodex can't confirm a direct route without
 reading the key store. With active rules, use a connection with an explicit authentication type.
 
-To enforce a rule, use a version with WebFetch support on a clodex gateway, for example
-`clodex claude --proxy` with the model in your favorites. Switching modes in this build is
-not enough. Only remove the rules if you want the old routes back.
-
-To prepare rules, create `web-tools.json` by hand next to `config.json` in `~/.clodex`
+To set rules, create `web-tools.json` by hand next to `config.json` in `~/.clodex`
 (or `$CLODEX_HOME`). Clodex never creates it. Move both files together when moving your
 settings. For example, using illustrative catalog IDs:
 

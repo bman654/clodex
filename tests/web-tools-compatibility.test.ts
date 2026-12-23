@@ -166,7 +166,9 @@ it.each(['wizard', 'password', 'model'])('checks rules before saving the %s', as
   try {
     Object.defineProperty(process.stdin, 'isTTY', { value: scenario === 'wizard', configurable: true });
     writeFileSync(getConfigPath(), original);
-    writeFileSync(getWebToolsPath(), JSON.stringify({ rules: [{ source: model, webFetch: { providerId: 'other', modelId: 'model-b' } }] }));
+    // Private gateways accept valid rules; a malformed target must still stop the launch before saving.
+    const webFetch = scenario === 'model' ? {} : { providerId: 'other', modelId: 'model-b' };
+    writeFileSync(getWebToolsPath(), JSON.stringify({ rules: [{ source: model, webFetch }] }));
     savePassword.mockClear();
     vi.mocked(launchClaude).mockClear().mockResolvedValue(0);
     expect(await main(args)).toBe(1);

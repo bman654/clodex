@@ -59,6 +59,8 @@ import {
   sdkTranslationErrorSignature,
   silenceSdkWarnings,
 } from './sdk-adapter.js';
+import { WebFetchRouting } from './web-fetch.js';
+import type { WebFetchRules } from './web-tools.js';
 import { claudeCodeCompactionKind, claudeCodeRequestClass } from './claude-code-compact-prompt.js';
 import { loadContextGuard, refuseOverWindow, type ContextGuardVerdict } from './context-guard-request.js';
 import {
@@ -255,6 +257,7 @@ export interface ProxyHandle {
  */
 export interface ProxyRoute {
   aliasId: string;
+  catalogModelId?: string;
   realModelId: string;
   displayName: string;
   upstreamUrl: string;
@@ -347,6 +350,7 @@ export async function startProxyCatalog(
      * fronts it, publishes one for its own port instead.
      */
     publishBridge?: boolean;
+    webFetch?: WebFetchRules;
   } = {},
 ): Promise<ProxyHandle> {
   const proxyToken = randomUUID();
@@ -356,6 +360,7 @@ export async function startProxyCatalog(
     throw new Error('Proxy catalog requires at least one route');
   }
 
+  const webFetch = options.webFetch && new WebFetchRouting(options.webFetch);
   const byAlias = new Map(routes.map(r => [normalizeRouteLookupId(r.aliasId), r]));
   const configuredAliasNames = new Set(
     (modelAliases ?? []).flatMap(configuredAliasLookupNames),
@@ -475,6 +480,8 @@ export async function startProxyCatalog(
         return;
       }
 
+      const observation = messagesEndpoint === 'messages' ? webFetch?.observe(anthropicBody, req.headers) : undefined;
+
       // An agent whose prompt still opens with a model tag was routed by nothing; refuse it
       // before any route, the launch-model fallback included, can answer it.
       const backstop = tagBackstopRefusal(anthropicBody, messagesEndpoint, req.headers, routeIdentity);
@@ -523,7 +530,16 @@ export async function startProxyCatalog(
         anthropicError(res, 400, unservedModelMessage(originalModel, messagesEndpoint, req.headers));
         return;
       }
-      const route = resolvedRoute ?? defaultRoute;
+      const requested = resolvedRoute ?? defaultRoute;
+      const target = observation?.target;
+      const page = observation?.page;
+      const route = target ? routes.find(candidate => candidate.providerId === target.providerId
+        && candidate.catalogModelId === target.modelId && candidate.modelFormat !== 'anthropic'
+        && lookupRoute(byAlias, candidate.aliasId) === candidate) : requested;
+      if (!route) {
+        anthropicError(res, 400, 'WebFetch target unavailable. Choose a translated model in the active catalog.');
+        return;
+      }
       // Sign in with ChatGPT models serve Claude Code only (see chatgpt-terms.ts). Checked
       // on the RESOLVED route, so an alias, a clodex: id and the default-route fallback are
       // all covered, and before anything — token counting included — is answered.
@@ -542,7 +558,7 @@ export async function startProxyCatalog(
       // On a default-route fallback, report the answering/default model rather
       // than the unresolved requested id. Built-in Anthropic-format fallback is
       // routine in this PR, so the translated path must make that identity explicit.
-      const responseModelId = resolvedRoute && typeof originalModel === 'string'
+      const responseModelId = (target || resolvedRoute) && typeof originalModel === 'string'
         ? originalModel
         : route.realModelId;
       // Anthropic-format is not the same question as "implements
@@ -611,11 +627,10 @@ export async function startProxyCatalog(
           apiKey = current;
           route.apiKey = current;
         } catch (err) {
-          plog(() =>
-            `oauth credential unavailable: ${err instanceof Error ? err.message : String(err)}`,
-          );
+          plog(() => page ? 'WebFetch OAuth credential unavailable'
+            : `oauth credential unavailable: ${err instanceof Error ? err.message : String(err)}`);
           // A token-endpoint refusal carries a bounded reason and the command that fixes it.
-          const reason = oauthRefreshFailureMessage(err);
+          const reason = target ? undefined : oauthRefreshFailureMessage(err);
           anthropicError(res, 401, reason ? `OAuth credential is unavailable: ${reason}` : 'OAuth credential is unavailable');
           return;
         }
@@ -682,6 +697,10 @@ export async function startProxyCatalog(
         return;
       }
 
+      if (observation?.bind && route.providerId && route.catalogModelId) {
+        observation.bind(route.accessPrograms ? null : { providerId: route.providerId, modelId: route.catalogModelId });
+      }
+
       // ── Anthropic passthrough ───────────────────────────────────────
       // Forward raw Anthropic body (with real model id) directly to the upstream.
       // No translation needed — the upstream speaks Anthropic natively.
@@ -719,7 +738,7 @@ export async function startProxyCatalog(
           await relayAnthropicMessages(res, targetUrl, forwardBody, apiKey, clientWantsStream, {
             inboundBeta: effectiveBeta,
             authType: routeAuthType,
-            log: message => plog(message),
+            log: page ? undefined : message => plog(message),
             claudeCodeSessionId,
             extraHeaders: { ...route.headers, ...goSessionHeaders },
             refreshToken: route.refreshToken,
@@ -756,7 +775,7 @@ export async function startProxyCatalog(
         } catch (err) {
           if (clientDisconnected(clientAbort.signal)) return;
           const message = err instanceof UpstreamUnreachableError ? err.message : String(err);
-          plog(() => `anthropic-passthrough error: ${message}`);
+          plog(() => page ? 'WebFetch passthrough failed' : `anthropic-passthrough error: ${message}`);
           anthropicError(res, 502, message);
         }
         return;
@@ -786,7 +805,7 @@ export async function startProxyCatalog(
             compactionKind: claudeCodeCompactionKind(req.headers),
             requestClass: claudeCodeRequestClass(req.headers),
             maxTools: maxToolsForNpm(route.npm),
-            log: plog,
+            log: page ? undefined : plog,
             reasoningMetadata: {
               providerId: route.providerId,
               apiBaseUrl: route.baseURL,
@@ -821,7 +840,7 @@ export async function startProxyCatalog(
             preferWebSockets: route.preferWebSockets,
             compatibility: route.compatibility,
             accessPrograms: route.accessPrograms,
-            onDebug: (msg: string) => plog(() => msg),
+            onDebug: page ? undefined : (msg: string) => plog(() => msg),
             onWebSocketDiagnostic: webSocketDiagnosticsLogPath
               ? event => writeWebSocketDiagnosticLog(webSocketDiagnosticsLogPath, event)
               : undefined,
@@ -871,7 +890,7 @@ export async function startProxyCatalog(
                   params,
                   responseModelId,
                   writeStreamChunk,
-                  plog,
+                  page ? undefined : plog,
                   {
                     onPart: partType => {
                       lastUpstreamPartAt = Date.now();
@@ -950,7 +969,9 @@ export async function startProxyCatalog(
           );
           const contextLengthExceeded = upstreamStatus === 400
             && isContextLengthExceededError(err, message);
-          const clientMessage = planErrorCode !== undefined
+          const clientMessage = target && !contextLengthExceeded
+            ? `WebFetch target request failed (HTTP ${upstreamStatus}).`
+            : planErrorCode !== undefined
             ? withChatGptPlanErrorHint(message)
             : refreshFailure
               ? `${message} — OAuth credential is unavailable: ${refreshFailure}`
@@ -960,7 +981,8 @@ export async function startProxyCatalog(
                     resolveContextWindow(route.realModelId, route.contextWindow),
                   )
                 : message;
-          plog(() => `sdk error: ${message}${details?.errorContent ? ` — body: ${details.errorContent}` : ''}`);
+          const safeError = page ? `WebFetch request failed (HTTP ${upstreamStatus}).` : undefined;
+          plog(() => safeError ?? `sdk error: ${message}${details?.errorContent ? ` — body: ${details.errorContent}` : ''}`);
           if (inferenceLogPath && upstreamStatus >= 400) {
             writeInferenceResponseErrorLog(inferenceLogPath, {
               ...(relayRequestId ? { requestId: relayRequestId } : {}),
@@ -968,7 +990,7 @@ export async function startProxyCatalog(
               provider: route.providerId ?? route.aliasId.split(':')[1] ?? 'unknown',
               route: 'translated',
               statusCode: upstreamStatus,
-              errorContent: details?.errorContent ?? message,
+              errorContent: safeError ?? details?.errorContent ?? message,
               isRetryable: details?.isRetryable,
               attemptCount: details?.attemptCount,
             });
@@ -1040,6 +1062,7 @@ export async function startProxyCatalog(
     token: proxyToken,
     bridgeRoutes,
     close: () => {
+      webFetch?.close();
       bridge?.remove();
       process.off('unhandledRejection', onRejection);
       process.off('uncaughtException', onException);

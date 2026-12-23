@@ -184,19 +184,15 @@ it('distinguishes the same model behind a private gateway from a direct connecti
     saveRegistry(registry);
   });
   writeFileSync(getWebToolsPath(), JSON.stringify({ rules: [{ source: other, webFetch }] }));
-  expect(await main(args)).toBe(1);
-  expect(console.error).toHaveBeenCalledWith(expect.stringMatching(/WebFetch routing is not supported/i));
-  expect(launchClaude).not.toHaveBeenCalled();
-  expect(readFileSync(getConfigPath(), 'utf8')).toBe(saved);
-  expect(direct.received).toHaveLength(0);
-  expect(target.received).toHaveLength(0);
-
-  writeFileSync(getWebToolsPath(), '{}');
-  expect(await main(args)).toBe(0);
-  const [env] = vi.mocked(launchClaude).mock.calls[0]!;
-  expect(env.ANTHROPIC_BASE_URL).not.toBe(new URL(direct.baseURL).origin);
-  expect(env.CLAUDE_CODE_GATEWAY_HINT_HEADERS).toBe('1');
-  expect(direct.received).toHaveLength(1);
+  for (const rules of [true, false]) {
+    if (!rules) writeFileSync(getWebToolsPath(), '{}');
+    expect(await main(args)).toBe(0);
+    const [env] = vi.mocked(launchClaude).mock.calls.at(-1)!;
+    expect(env.ANTHROPIC_BASE_URL).not.toBe(new URL(direct.baseURL).origin);
+    expect(env.CLAUDE_CODE_GATEWAY_HINT_HEADERS).toBe('1');
+    expect(direct.received).toHaveLength(rules ? 1 : 2);
+    expect(target.received).toHaveLength(0);
+  }
 });
 
 it('refuses an unreadable route without printing the registry or starting the client', async () => {
@@ -221,6 +217,12 @@ it.each([['--model', other.modelId], ['--model=model-a', '--model=model-c[1m]']]
 );
 
 it('keeps the catalog refusal for a process-scoped key without revealing it', async () => {
+  // Leave no alternative gateway in the interactive picker.
+  withRegistryWriteLockSync(() => {
+    const registry = loadRegistryStrict();
+    registry.providers[1]!.enabled = false;
+    saveRegistry(registry);
+  });
   vi.stubEnv('CLODEX_KEY_CUSTOM_SOURCE', 'override-marker');
   const error = vi.spyOn(log, 'error').mockImplementation(() => {});
   writeFileSync(getWebToolsPath(), JSON.stringify({ rules: [{ source: other, webFetch }] }));
@@ -322,15 +324,15 @@ it.each([false, true])('keeps a blocked interactive launch read-only (dry run: %
   try {
     Object.defineProperty(process.stdin, 'isTTY', { value: true, configurable: true });
     writeFileSync(getConfigPath(), JSON.stringify({ favoriteModels: [source] }));
-    writeFileSync(getWebToolsPath(), JSON.stringify({ rules: [{ source: other, webFetch }] }));
+    writeFileSync(getWebToolsPath(), JSON.stringify({ rules: [{ source: other, webFetch }], invalid: true }));
     const launch = ['claude', '--endpoint', ...(dry ? ['--dry-run'] : [])];
-    vi.mocked(select).mockResolvedValueOnce('__favorites__').mockResolvedValueOnce('0');
     expect(await main(launch)).toBe(1);
-    expect(console.error).toHaveBeenCalledWith(expect.stringMatching(/WebFetch routing is not supported/i));
+    expect(console.error).toHaveBeenCalledWith(expect.stringMatching(/Unexpected field/i));
     expect(select).not.toHaveBeenCalled();
     vi.mocked(select).mockReset();
     writeFileSync(getConfigPath(), saved);
     const registry = loadRegistryStrict();
+    registry.providers[1]!.enabled = false;
     registry.providers.push({
       id: 'openai', templateId: 'openai', name: 'OpenAI', authType: 'oauth', authRef: 'env:TEST_UNUSED_KEY',
       enabled: true, api: { npm: '@ai-sdk/openai' }, addedAt: new Date().toISOString(),
