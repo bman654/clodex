@@ -51,7 +51,7 @@ export function translatedRoute(upstream: ScriptedOpenAiUpstream, refreshToken: 
   };
 }
 
-function post(port: number, path: string, payload: string, headers: Record<string, string>): Promise<Reply> {
+export function post(port: number, path: string, payload: string, headers: Record<string, string>): Promise<Reply> {
   return new Promise((resolve, reject) => {
     const request = http.request({
       hostname: '127.0.0.1',
@@ -97,7 +97,7 @@ function dechunk(raw: string): string {
 }
 
 /** One request through proxy mode's MITM of api.anthropic.com, as a proxied Claude Code sends it. */
-async function postThroughMitm(proxyPort: number, payload: string, headers: Record<string, string>): Promise<Reply> {
+export async function postThroughMitm(proxyPort: number, payload: string | Buffer, headers: Record<string, string>): Promise<Reply> {
   const socket = net.connect(proxyPort, '127.0.0.1');
   await once(socket, 'connect');
   socket.write('CONNECT api.anthropic.com:443 HTTP/1.1\r\nHost: api.anthropic.com:443\r\n\r\n');
@@ -128,7 +128,8 @@ async function postThroughMitm(proxyPort: number, payload: string, headers: Reco
     ...Object.entries(headers).map(([name, value]) => `${name}: ${value}`),
     '',
     '',
-  ].join('\r\n') + payload);
+  ].join('\r\n'));
+  secure.write(payload);
   await whole;
   secure.destroy();
   const headEnd = response.indexOf('\r\n\r\n');

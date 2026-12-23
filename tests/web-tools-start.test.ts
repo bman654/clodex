@@ -1,0 +1,198 @@
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { main } from '../src/cli.js';
+import { findClaudeBinary } from '../src/launch.js';
+import { runPatchCommand } from '../src/patcher.js';
+import { getConfigPath } from '../src/paths.js';
+import { refreshModelsDevCacheAsync } from '../src/registry/models-dev.js';
+
+vi.mock('../src/patcher.js', () => ({ runPatchCommand: vi.fn(async () => 0) }));
+vi.mock('../src/launch.js', async original => ({
+  ...await original<typeof import('../src/launch.js')>(),
+  findClaudeBinary: vi.fn(() => null),
+}));
+vi.mock('../src/http-proxy/server.js', async original => ({
+  ...await original<typeof import('../src/http-proxy/server.js')>(),
+  startHttpProxy: vi.fn(async () => { throw new Error('unexpected proxy start'); }),
+}));
+
+vi.mock('../src/registry/models-dev.js', async original => ({
+  ...await original<typeof import('../src/registry/models-dev.js')>(),
+  refreshModelsDevCacheAsync: vi.fn(),
+}));
+
+let file: string;
+beforeEach(() => {
+  const home = mkdtempSync(join(process.env.HOME!, 'web-tools-'));
+  vi.stubEnv('CLODEX_HOME', home);
+  file = join(home, 'web-tools.json');
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+});
+
+afterEach(() => {
+  vi.clearAllMocks();
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+});
+
+const source = { providerId: 'openai', modelId: 'model-a' };
+const webFetch = { providerId: 'other', modelId: 'model-b' };
+const rule = { source, webFetch };
+const direct = { source: { anthropicModelId: 'claude-haiku-5-5' }, webFetch };
+const deny = { unknownSource: { webFetch: 'deny' } };
+
+async function refusal(args: string[]): Promise<string> {
+  const code = await main(args);
+  expect(code).toBe(1);
+  expect(findClaudeBinary).not.toHaveBeenCalled();
+  expect(refreshModelsDevCacheAsync).not.toHaveBeenCalled();
+  const error = vi.mocked(console.error).mock.calls.flat().join(' ');
+  expect(error).not.toContain('private-marker');
+  return error;
+}
+
+it.each([
+  ['claude', '--endpoint', { rules: [rule] }],
+  ['claude', '--proxy', { rules: [direct] }],
+  ['server', '--proxy', deny],
+  ['server', '--endpoint', { rules: [rule, direct], unknownSource: { webFetch }, trustNetworkClients: true }],
+] as const)('stops %s %s with active rules before saving or starting', async (command, mode, rules) => {
+  writeFileSync(file, JSON.stringify(rules));
+  const saved = '{"server":{"savedPassword":"private-marker","listenMode":"network"}}';
+  writeFileSync(getConfigPath(), saved);
+  const error = await refusal([command, mode, '--save-mode']);
+  expect(error).toMatch(/web-tools\.json.*(?:rules|unknownSource).*not supported.*remove/i);
+  expect(readFileSync(getConfigPath(), 'utf8')).toBe(saved);
+});
+
+it.each([
+  ['{"private-marker":', 'invalid JSON'], ['[]', 'object'], ['null', 'object'], ['"private-marker"', 'object'],
+])('keeps damaged preferences intact with a standalone deny (%s)', async (saved, reason) => {
+  writeFileSync(file, JSON.stringify(deny));
+  writeFileSync(getConfigPath(), saved);
+  const error = await refusal(['server', '--endpoint', '--save-mode', '--quick']);
+  expect(error).toContain('config.json');
+  expect(error).toContain(reason);
+  expect(readFileSync(getConfigPath(), 'utf8')).toBe(saved);
+});
+
+it.each(['web-tools.json', 'config.json'])('does not treat unreadable %s as absent', async name => {
+  if (name === 'config.json') writeFileSync(file, JSON.stringify({ rules: [rule] }));
+  mkdirSync(join(process.env.CLODEX_HOME!, name));
+  const error = await refusal(['claude', '--endpoint', '--dry-run']);
+  expect(error).toContain(`${name}: cannot read`);
+});
+
+it.skipIf(process.platform === 'win32')('refuses a dangling symlink instead of opting out', async () => {
+  symlinkSync('missing.json', file);
+  expect(await refusal(['claude'])).toContain('web-tools.json: cannot read');
+});
+
+it('rejects invalid UTF-8 instead of replacing a byte inside a model ID', async () => {
+  const data = Buffer.from(JSON.stringify({ rules: [rule] }));
+  data[data.indexOf('model-a')] = 0xff;
+  writeFileSync(file, data);
+  expect(await refusal(['claude'])).toContain('web-tools.json: invalid JSON');
+});
+
+it('reports the invalid field even when its value is nested too deeply to stringify', async () => {
+  writeFileSync(file, `{"rules":[${'['.repeat(20000)}${']'.repeat(20000)}]}`);
+  expect(await refusal(['claude'])).toContain('web-tools.json: rules[0]:');
+});
+
+it('keeps a literal models/ prefix inside a catalog ID distinct', async () => {
+  const second = { ...rule, source: { ...source, modelId: 'models/model-a' } };
+  writeFileSync(file, JSON.stringify({ rules: [rule, second] }));
+  expect(await refusal(['server', '--endpoint'])).toContain('not supported by this launch');
+});
+
+it('allows missing preferences but does not preview an unsupported route or write anything', async () => {
+  writeFileSync(file, JSON.stringify(deny));
+  const error = await refusal(['claude', '--proxy', '--dry-run', '--save-mode']);
+  expect(error).toMatch(/web-tools\.json.*unknownSource.webFetch.*not supported/);
+  expect(readdirSync(process.env.CLODEX_HOME!)).toEqual(['web-tools.json']);
+});
+
+it.each([
+  [[], 'root'],
+  [{ 'private-marker': true }, 'root'],
+  [{ trustNetworkClients: 'yes' }, 'trustNetworkClients'],
+  [{ rules: null }, 'rules'],
+  [{ rules: [rule, null] }, 'rules[1]'],
+  [{ rules: [{ webFetch }] }, 'rules[0].source'],
+  [{ rules: [{ source }] }, 'rules[0].webFetch'],
+  [{ rules: [{ ...rule, webSearch: webFetch }] }, 'rules[0]'],
+  [{ rules: [{ ...rule, source: { ...source, ...direct.source } }] }, 'rules[0].source'],
+  [{ rules: [{ ...rule, source: { anthropicModelId: 'model-a' } }] }, 'rules[0].source.anthropicModelId'],
+  [{ rules: [{ ...rule, source: { modelId: 'a' } }] }, 'rules[0].source.providerId'],
+  [{ rules: [{ ...rule, webFetch: { providerId: 'target' } }] }, 'rules[0].webFetch.modelId'],
+  [{ rules: [{ ...rule, webFetch: { ...webFetch, apiKey: 'private-marker' } }] }, 'rules[0].webFetch'],
+  [{ rules: [{ ...rule, webFetch: { ...webFetch, baseURL: 'private-marker' } }] }, 'rules[0].webFetch'],
+  [{ rules: [rule, { ...direct, webFetch: { ...webFetch, modelId: 'https://private-marker/' } }] }, 'rules[1].webFetch.modelId'],
+  [{ rules: [{ ...rule, webFetch: { ...webFetch, providerId: 'https://private-marker/' } }] }, 'rules[0].webFetch.providerId'],
+  [{ rules: [{ ...rule, webFetch: { ...webFetch, modelId: '  ' } }] }, 'rules[0].webFetch.modelId'],
+  [{ unknownSource: {} }, 'unknownSource.webFetch'],
+  [{ unknownSource: { webFetch: 'allow' } }, 'unknownSource.webFetch'],
+  [{ unknownSource: { webSearch: 'deny' } }, 'unknownSource'],
+  [{ rules: [], unknownSource: { webFetch } }, 'unknownSource.webFetch'],
+  [{ rules: [rule], unknownSource: { webFetch: { ...webFetch, token: 'private-marker' } } }, 'unknownSource.webFetch'],
+] as const)('rejects the whole file for %j at %s', async (invalid, field) => {
+  writeFileSync(file, JSON.stringify(invalid));
+  const error = await refusal(['claude', '--proxy']);
+  expect(error).toContain(`web-tools.json: ${field}:`);
+  expect(error).not.toContain('not supported by this launch');
+  expect(existsSync(getConfigPath())).toBe(false);
+});
+
+it.each([
+  [rule, source],
+  [rule, { ...source, modelId: 'model-a[1m]' }],
+  [direct, { anthropicModelId: 'CLAUDE-HAIKU-5-5[2m]' }],
+])('refuses duplicate sources even with different targets: %j and %j', async (first, second) => {
+  writeFileSync(file, JSON.stringify({ rules: [first, { source: second, webFetch: source }] }));
+  expect(await refusal(['server', '--endpoint'])).toMatch(/rules\[1\].source: duplicate/i);
+});
+
+it('keeps same-named models on distinct connections separate', async () => {
+  const second = { ...rule, source: { ...source, providerId: 'other' } };
+  writeFileSync(file, JSON.stringify({ rules: [rule, second] }));
+  expect(await refusal(['claude'])).toContain('not supported by this launch');
+});
+
+it.each([
+  '{"rules":[null],"rules":[]}',
+  '{"unknownSource":{"webFetch":"private-marker","web\\u0046etch":"deny"}}',
+])('does not let duplicate fields silently replace a policy: %s', async json => {
+  writeFileSync(file, json);
+  expect(await refusal(['claude', '--proxy'])).toMatch(/web-tools\.json: root: duplicate/i);
+});
+
+it('keeps help, version, provider listing and restore available with both files broken', async () => {
+  writeFileSync(file, '{');
+  writeFileSync(getConfigPath(), '[');
+  vi.spyOn(console, 'log').mockImplementation(() => {});
+  for (const args of [['claude', '--help'], ['server', '--help'], ['server', '--version'], ['providers', 'list'], ['patch', '--restore']]) {
+    expect(await main(args)).toBe(0);
+  }
+  expect(runPatchCommand).toHaveBeenCalledWith(expect.objectContaining({ restore: true }));
+  expect(readFileSync(getConfigPath(), 'utf8')).toBe('[');
+});
+
+it.each([undefined, {}, { rules: [] }, { trustNetworkClients: true }])('still reaches client discovery with bad preferences and no rules (%j)', async config => {
+  if (config) writeFileSync(file, JSON.stringify(config));
+  writeFileSync(getConfigPath(), '[');
+  await main(['claude', '--endpoint', '--dry-run', '--save-mode']);
+  expect(findClaudeBinary).toHaveBeenCalledOnce();
+  expect(readFileSync(getConfigPath(), 'utf8')).toBe('[');
+});
+
+it('rejects malformed web rules before --save-mode writes the server preferences', async () => {
+  writeFileSync(file, '{"private-marker":');
+  const code = await main(['server', '--endpoint', '--save-mode', '--quick']);
+  expect(existsSync(getConfigPath())).toBe(false);
+  expect(code).toBe(1);
+  expect(console.error).toHaveBeenCalledWith(expect.stringMatching(/web-tools\.json.*JSON/));
+  expect(console.error).not.toHaveBeenCalledWith(expect.stringContaining('private-marker'));
+  expect(readFileSync(file, 'utf8')).toBe('{"private-marker":');
+});

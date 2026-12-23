@@ -28,19 +28,18 @@ export function selectionWarningAlreadyPrinted(message: string): boolean {
   return printedSelectionWarnings.has(message);
 }
 
+// A launch can load the catalog more than once, but account selection is process-wide.
+export function warnAccountSelectionOnce(message: string): void {
+  if (printedSelectionWarnings.has(message)) return;
+  printedSelectionWarnings.add(message);
+  console.warn(message);
+}
+
 export async function fetchProviderCatalog(
   opts?: { agent?: CompatibilityAgent },
 ): Promise<LoadedRegistryProviders> {
   const warn = (message: string) => console.warn(message);
-  // One launch can load the catalog more than once (`clodex server` reads it for the
-  // upstream key and again for the models); an account-selection warning describes the
-  // process's environment, so it is printed once.
-  const warnOnce = (message: string) => {
-    if (printedSelectionWarnings.has(message)) return;
-    printedSelectionWarnings.add(message);
-    warn(message);
-  };
-  return loadRegistryProviders(warn, { ...opts, warn: warnOnce });
+  return loadRegistryProviders(warn, { ...opts, warn: warnAccountSelectionOnce });
 }
 
 export function providersForPicker(providers: LocalProvider[]): LocalProvider[] {

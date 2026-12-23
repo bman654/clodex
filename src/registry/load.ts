@@ -1,25 +1,51 @@
 // src/registry/load.ts — materialize registry into runtime LocalProvider[]
 
 import {
+  resolveProviderCredentialOverrideState,
   resolveProviderCredentialWithSource,
   resolveProviderOAuthAccountId,
   resolveProviderOAuthProviderData,
 } from '../env.js';
 import type { CompatibilityAgent } from '../model-compatibility.js';
 import type { LocalProvider } from '../types.js';
-import { applySelectedOAuthAccounts, isAnonymousProvider, materializeRegistry } from './materialize.js';
+import { applySelectedOAuthAccounts, availableProviderModels, isAnonymousProvider, materializeRegistry } from './materialize.js';
+import type { ProviderRegistry } from './types.js';
 import { loadRegistry } from './io.js';
 
 export type LoadedRegistryProviders = LocalProvider[] & {
   readonly blockedProviders: ReadonlyMap<string, string>;
 };
 
+function overrideRefusal(providerId: string, variable: string): string {
+  return `${variable} is a process-scoped credential with no isolated model catalog `
+    + `for provider "${providerId}". Save that credential as a provider or account and refresh its models, `
+    + 'or unset the variable.';
+}
+
+// Even reading a legacy key can write its journal. Defer that until the selected route is allowed.
+export function previewDirectProviders(registry: ProviderRegistry): LoadedRegistryProviders {
+  const blockedProviders = new Map<string, string>();
+  const providers: LocalProvider[] = [];
+  for (const provider of registry.providers) {
+    const override = resolveProviderCredentialOverrideState(provider.id);
+    if (override) {
+      blockedProviders.set(provider.id, overrideRefusal(provider.id, override.variable));
+      continue;
+    }
+    providers.push({
+      id: provider.id, name: provider.name, authType: provider.authType, apiKey: '',
+      models: availableProviderModels(provider, 'claude'),
+    });
+  }
+  return Object.assign(providers, { blockedProviders });
+}
+
 /** Load enabled providers from ~/.clodex/providers.json with resolved credentials. */
 export async function loadRegistryProviders(
   diag?: (msg: string) => void,
-  opts?: { agent?: CompatibilityAgent; warn?: (msg: string) => void },
+  opts?: { agent?: CompatibilityAgent; warn?: (msg: string) => void; registry?: ProviderRegistry },
 ): Promise<LoadedRegistryProviders> {
-  const registry = loadRegistry(undefined, diag);
+  const registry = opts?.registry ?? loadRegistry(undefined, diag);
   const selection = applySelectedOAuthAccounts(registry.providers, undefined, opts?.warn);
   const providers = selection.providers;
   const selectedRegistry = { ...registry, providers };
@@ -44,12 +70,7 @@ export async function loadRegistryProviders(
     }
     const credentialOverride = resolved.credentialOverride !== undefined;
     if (provider.enabled && resolved.credentialOverride) {
-      blockedProviders.set(
-        provider.id,
-        `${resolved.credentialOverride.variable} is a process-scoped credential with no isolated model catalog `
-        + `for provider "${provider.id}". Save that credential as a provider or account and refresh its models, `
-        + 'or unset the variable.',
-      );
+      blockedProviders.set(provider.id, overrideRefusal(provider.id, resolved.credentialOverride.variable));
       return;
     }
     const credentialAvailable = Boolean(resolved.credential);

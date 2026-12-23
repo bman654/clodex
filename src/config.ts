@@ -41,10 +41,10 @@ function writeConfig(config: UserPreferences): void {
   }
 }
 
-function updateConfig<T>(mutate: (config: UserPreferences) => T): T {
+function updateConfig<T>(mutate: (config: UserPreferences) => T, read = readJsonFile): T {
   const configPath = getConfigPath();
   return withRegistryWriteLockSync(() => {
-    const config = readJsonFile(configPath) ?? {};
+    const config = read(configPath) ?? {};
     const result = mutate(config);
     writeConfig(config);
     return result;
@@ -162,14 +162,17 @@ export function recordLaunchSelection(
   providerId: string,
   modelId: string,
   prefs: UserPreferences,
+  checked?: { read: (path: string) => UserPreferences; mode?: UserPreferences['claudeBridgeMode'] },
 ): void {
-  const prevRecent = prefs.recentModelsByProvider?.[providerId] ?? [];
-  const updatedRecent = [modelId, ...prevRecent.filter(id => id !== modelId)].slice(0, MAX_RECENT_MODELS);
-  savePreferences({
-    lastProvider: providerId,
-    lastModel: modelId,
-    recentModelsByProvider: { ...prefs.recentModelsByProvider, [providerId]: updatedRecent },
-  });
+  updateConfig(config => {
+    const recent = (checked ? config : prefs).recentModelsByProvider;
+    const previous = recent?.[providerId] ?? [];
+    const updated = [modelId, ...previous.filter(id => id !== modelId)].slice(0, MAX_RECENT_MODELS);
+    config.lastProvider = providerId;
+    config.lastModel = modelId;
+    config.recentModelsByProvider = { ...recent, [providerId]: updated };
+    if (checked?.mode) config.claudeBridgeMode = checked.mode;
+  }, checked?.read);
 }
 
 const SERVER_PASSWORD_SERVICE = 'clodex-server-password';
