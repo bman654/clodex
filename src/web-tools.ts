@@ -58,7 +58,7 @@ function modelPair(value: unknown, field: string): FavoriteModel {
   }
   const id = typeof modelId === 'string' ? modelId : '';
   const bare = stripContextDecorations(id);
-  if (!bare || /[\s\p{Cc}]|:\/|^\/\/|^https?:/iu.test(bare)) {
+  if (!bare || /[\s\p{Cc}]|:\/|^\/\/|^(?:https?|wss?|ftp):/iu.test(bare)) {
     invalid(`${field}.modelId`, 'Specify a catalog model ID, not a URL.');
   }
   return { providerId, modelId: id };

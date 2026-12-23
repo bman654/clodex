@@ -972,8 +972,8 @@ export async function startProxyCatalog(
           const safeError = page ? `WebFetch ${target ? 'target ' : ''}request failed (HTTP ${upstreamStatus}).` : undefined;
           const clientMessage = planErrorCode !== undefined
             ? withChatGptPlanErrorHint(safeError ?? message)
-            : refreshFailure && !page
-              ? `${message} — OAuth credential is unavailable: ${refreshFailure}`
+            : refreshFailure && !target
+              ? `${safeError ?? message} — OAuth credential is unavailable: ${refreshFailure}`
               : contextLengthExceeded
                 ? anthropicPromptTooLongMessage(
                     anthropicBody,
