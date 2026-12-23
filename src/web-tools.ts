@@ -64,7 +64,7 @@ function modelPair(value: unknown, field: string): FavoriteModel {
   return { providerId, modelId: id };
 }
 
-type WebFetchSource = FavoriteModel | { anthropicModelId: string };
+export type WebFetchSource = FavoriteModel | { anthropicModelId: string };
 
 function sourceKey(source: WebFetchSource): string {
   if ('anthropicModelId' in source) return normalizeRouteLookupId(source.anthropicModelId).toLowerCase();
@@ -117,8 +117,9 @@ export function checkedLaunchPreferences(prefs: UserPreferences, providerId: str
   return { ...prefs, recentModelsByProvider: { ...recent, [providerId]: ids } };
 }
 
-export function readWebFetchPreferences(path: string, providerId: string): UserPreferences {
-  return checkedLaunchPreferences(readOptionalObject(path)?.value ?? {}, providerId);
+export function readWebFetchPreferences(path: string, providerId?: string): UserPreferences {
+  const prefs = readOptionalObject(path)?.value ?? {};
+  return providerId === undefined ? prefs : checkedLaunchPreferences(prefs, providerId);
 }
 
 export function readWebFetchRules(): WebFetchRules | undefined {

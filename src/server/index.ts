@@ -52,6 +52,7 @@ import {
 } from './catalog-filter.js';
 import { selectServerProviders, type ServerProviderOption } from './provider-select.js';
 import { runHttpProxyServerCommand } from '../http-proxy/index.js';
+import type { WebFetchRules } from '../web-tools.js';
 import {
   isDiscoveryDisabled,
   registerServerRuntimeState,
@@ -72,6 +73,7 @@ export interface ServerRunConfig {
 
 export interface ServerCommandOptions {
   httpProxy?: boolean;
+  webFetch?: WebFetchRules;
   quick?: boolean;
   listenMode?: 'local' | 'network';
   providersMode?: 'all' | 'favorites' | 'specific';
@@ -383,7 +385,7 @@ export async function runServerCommand(options: ServerCommandOptions = {}): Prom
       p.log.error('--proxy is a local-only server mode and cannot be combined with endpoint-mode server options.');
       return 1;
     }
-    return runHttpProxyServerCommand(false, options.wsDiagnostics, options.port, noDiscovery);
+    return runHttpProxyServerCommand(false, options.wsDiagnostics, options.port, noDiscovery, options.webFetch);
   }
   const apiKey = await resolveServerUpstreamApiKey();
   if (!apiKey) {

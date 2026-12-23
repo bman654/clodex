@@ -3,7 +3,7 @@ import { claudeCodeCompactionKind, claudeCodeRequestClass } from './claude-code-
 import { CLAUDE_CODE_BILLING_HEADER_PREFIX } from './oauth/claude-identity.js';
 import { classifyClaudeCodeCompaction, extractClaudeAgentIds, extractClaudeSessionId, type AnthropicRequest } from './sdk-adapter.js';
 import type { FavoriteModel } from './types.js';
-import type { WebFetchRules } from './web-tools.js';
+import type { WebFetchRules, WebFetchSource } from './web-tools.js';
 
 function isPageRequest(body: AnthropicRequest): boolean {
   if (!Array.isArray(body.tools) || body.tools.length || !Array.isArray(body.messages) || body.messages.length !== 1) return false;
@@ -17,7 +17,7 @@ function isPageRequest(body: AnthropicRequest): boolean {
 interface Session {
   touched: number;
   // Null session map: unreliable. Null agent entry: known source without ordinary access.
-  agents: Map<string, FavoriteModel | null> | null;
+  agents: Map<string, WebFetchSource | null> | null;
 }
 
 function remember<T>(entries: Map<string, T>, key: string, value: T, limit: number): void {
@@ -38,7 +38,7 @@ export class WebFetchRouting {
   observe(body: AnthropicRequest, headers: IncomingHttpHeaders): {
     page?: boolean;
     target?: FavoriteModel;
-    bind?: (source: FavoriteModel | null) => void;
+    bind?: (source: WebFetchSource | null) => void;
   } {
     const header = headers['x-claude-code-session-id'];
     const id = extractClaudeSessionId(body, typeof header === 'string' ? header : undefined);
@@ -62,7 +62,11 @@ export class WebFetchRouting {
     }
     if (invalid) agents = null;
     const key = claudeAgentId ?? '';
-    if (!Array.isArray(body.messages) || classifyClaudeCodeCompaction(body, claudeCodeCompactionKind(headers), kind).compactRequest) return {};
+    // The compaction classifier expects well-formed messages; leave malformed requests to their usual route.
+    if (!Array.isArray(body.messages) || body.messages.some(message => typeof message?.content !== 'string'
+      && (!Array.isArray(message?.content) || message.content.some(block => !block
+        || (block.type === 'text' && typeof block.text !== 'string'))))) return {};
+    if (classifyClaudeCodeCompaction(body, claudeCodeCompactionKind(headers), kind).compactRequest) return {};
     if (kind !== 'main' && kind !== 'workflow' && isPageRequest(body)) {
       const known = agents?.get(key);
       if (known === null) return { page: true };

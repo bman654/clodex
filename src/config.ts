@@ -133,11 +133,11 @@ export function setAppPathOverride(appId: string, path: string | null): Record<s
 export function resolveBridgeMode(
   command: 'claude' | 'server',
   explicit: import('./types.js').BridgeMode | undefined,
-  opts: { persist?: boolean } = {},
+  opts: { persist?: boolean; read?: (path: string) => UserPreferences } = {},
 ): import('./types.js').BridgeMode {
   const key = command === 'claude' ? 'claudeBridgeMode' : 'serverBridgeMode';
   if (explicit) {
-    if (opts.persist === true) savePreferences({ [key]: explicit });
+    if (opts.persist === true) updateConfig(config => { config[key] = explicit; }, opts.read);
     return explicit;
   }
   return loadPreferences()[key] ?? 'proxy';

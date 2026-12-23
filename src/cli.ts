@@ -1346,6 +1346,7 @@ async function runClaudeHttpProxyCommand(
   mod: MaterialisedClaudeMod | null,
   /** The binary answered with a Claude Code version: only then does it get `/model` picker rows. */
   versionKnown: boolean,
+  webFetch?: WebFetchRules,
 ): Promise<number> {
   if (parsed.launchProvider || parsed.launchModel) {
     p.log.error('--provider/--model select endpoint-mode routes and cannot be combined with --proxy.');
@@ -1357,15 +1358,20 @@ async function runClaudeHttpProxyCommand(
 
   if (parsed.dryRun) {
     try {
-      const loaded = await loadHttpProxyRoutes();
+      // Resolving a favorite can migrate the registry or refresh its OAuth token.
+      const loaded = webFetch ? undefined : await loadHttpProxyRoutes();
       console.log('');
       console.log(pc.bold(pc.cyan('  DRY RUN — proxy bridge mode')));
       console.log('  ANTHROPIC_BASE_URL is not set by clodex.');
       console.log('  HTTPS_PROXY/HTTP_PROXY=http://127.0.0.1:<random-port>');
       console.log('  NODE_EXTRA_CA_CERTS=~/.clodex/http-proxy/clodex-ca.pem');
       console.log('');
-      printHttpProxyModels(loaded.routes, loaded.aliases);
-      reportSkippedHttpProxyFavorites(loaded);
+      if (loaded) {
+        printHttpProxyModels(loaded.routes, loaded.aliases);
+        reportSkippedHttpProxyFavorites(loaded);
+      } else {
+        console.log('  WebFetch rules loaded. Favorites and credentials were not checked.');
+      }
       console.log('');
       return 0;
     } catch (err) {
@@ -1378,7 +1384,7 @@ async function runClaudeHttpProxyCommand(
   const proxyDebugLogPath = parsed.trace ? getSessionLogPath('claude-proxy-debug') : undefined;
   let started: Awaited<ReturnType<typeof startConfiguredHttpProxy>>;
   try {
-    started = await startConfiguredHttpProxy(0, parsed.trace, inferenceLogPath, proxyDebugLogPath);
+    started = await startConfiguredHttpProxy(0, parsed.trace, inferenceLogPath, proxyDebugLogPath, undefined, webFetch);
   } catch (err) {
     p.log.error(`Failed to start proxy: ${err instanceof Error ? err.message : String(err)}`);
     return 1;
@@ -1542,7 +1548,20 @@ function webFetchPreflight(parsed: ParsedArgs, rules: WebFetchRules): CheckedEnd
   }
 }
 
-async function prepareClaudeClient(parsed: ParsedArgs, claudeArgs: string[], agentStdout: boolean) {
+function launchBridgeMode(command: 'claude' | 'server', parsed: ParsedArgs, proxyRules?: WebFetchRules) {
+  try {
+    return resolveBridgeMode(command, parsed.bridgeMode, {
+      persist: Boolean(parsed.saveBridgeMode) && !parsed.dryRun,
+      ...(proxyRules ? { read: readWebFetchPreferences } : {}),
+    });
+  } catch (error) {
+    if (!(error instanceof WebToolsConfigError)) throw error;
+    console.error(pc.red(`\nError: ${error.message}\n`));
+    return;
+  }
+}
+
+async function prepareClaudeClient(parsed: ParsedArgs, claudeArgs: string[], agentStdout: boolean, proxyRules?: WebFetchRules) {
   const { dryRun } = parsed;
   // Prerequisite: claude binary
   const claudePath = findClaudeBinary();
@@ -1553,9 +1572,10 @@ async function prepareClaudeClient(parsed: ParsedArgs, claudeArgs: string[], age
     return;
   }
 
-  const bridgeMode = resolveBridgeMode('claude', parsed.bridgeMode, {
-    persist: Boolean(parsed.saveBridgeMode) && !dryRun,
-  });
+  const bridgeMode = launchBridgeMode('claude', parsed, proxyRules);
+  if (!bridgeMode) return;
+  // Checking a patch can migrate the registry even when no patch is applied.
+  if (proxyRules && dryRun) return { bridgeMode, mod: null, claudeVersion: null };
 
   // clodex's Claude Code mod, from this package, on Claude Code 2.1.324 and later. It replaces the
   // patch, so the launch-time patch check never offers the patch from the mod's floor: it is put in
@@ -1576,7 +1596,7 @@ async function prepareClaudeClient(parsed: ParsedArgs, claudeArgs: string[], age
   return { bridgeMode, mod, claudeVersion };
 }
 
-export async function runClaudeCommand(parsed: ParsedArgs, checked?: CheckedEndpointLaunch): Promise<number> {
+export async function runClaudeCommand(parsed: ParsedArgs, checked?: CheckedEndpointLaunch, proxyRules?: WebFetchRules): Promise<number> {
   const { dryRun, trace } = parsed;
   const rules = checked?.rules;
   // --fast: Codex fast mode for this launch. The proxy runs in this process
@@ -1589,13 +1609,13 @@ export async function runClaudeCommand(parsed: ParsedArgs, checked?: CheckedEndp
   const agentStdout = wantsCleanAgentStdout('claude', claudeArgs);
   setAgentStdoutMode(agentStdout);
 
-  // With rules, even --save-mode and the client's version probe must wait for the actual selection.
+  // With endpoint rules, even --save-mode and the client's version probe must wait for the actual selection.
   let client;
   if (!rules) {
-    client = await prepareClaudeClient(parsed, claudeArgs, agentStdout);
+    client = await prepareClaudeClient(parsed, claudeArgs, agentStdout, proxyRules);
     if (!client) return 1;
     if (client.bridgeMode === 'proxy') {
-      return runClaudeHttpProxyCommand(parsed, claudeArgs, agentStdout, client.mod, client.claudeVersion !== null);
+      return runClaudeHttpProxyCommand(parsed, claudeArgs, agentStdout, client.mod, client.claudeVersion !== null, proxyRules);
     }
   }
 
@@ -2004,15 +2024,21 @@ export async function main(args: string[] = process.argv.slice(2)): Promise<numb
 
   // Both launch paths can save preferences before they start a gateway.
   let checked: CheckedEndpointLaunch | undefined;
+  let proxyRules: WebFetchRules | undefined;
   if ((parsed.command === 'claude' || parsed.command === 'server') && !parsed.showHelp && !parsed.showVersion) {
     try {
       const rules = readWebFetchRules();
-      const result = rules && webFetchPreflight(parsed, rules);
-      if (typeof result === 'string') {
-        console.error(pc.red(`\nError: ${result}\n`));
-        return 1;
+      if (rules && resolveBridgeMode(parsed.command, parsed.bridgeMode) === 'proxy') {
+        parsed.bridgeMode = 'proxy';
+        proxyRules = rules;
+      } else if (rules) {
+        const result = webFetchPreflight(parsed, rules);
+        if (typeof result === 'string') {
+          console.error(pc.red(`\nError: ${result}\n`));
+          return 1;
+        }
+        checked = result;
       }
-      checked = result;
     } catch (error) {
       if (!(error instanceof WebToolsConfigError)) throw error;
       console.error(pc.red(`\nError: ${error.message}\n`));
@@ -2037,7 +2063,7 @@ export async function main(args: string[] = process.argv.slice(2)): Promise<numb
     if (!parsed.contextSave) setSessionContextStops(sessionStopsFrom(contextAssignments));
   }
 
-  if (!parsed.showVersion && !checked) {
+  if (!parsed.showVersion && !checked && !(proxyRules && parsed.dryRun)) {
     refreshModelsDevCacheAsync();
   }
 
@@ -2059,11 +2085,11 @@ export async function main(args: string[] = process.argv.slice(2)): Promise<numb
       printHelp(serverHelpText());
       return 0;
     }
-    const bridgeMode = resolveBridgeMode('server', parsed.bridgeMode, {
-      persist: Boolean(parsed.saveBridgeMode),
-    });
+    const bridgeMode = launchBridgeMode('server', parsed, proxyRules);
+    if (!bridgeMode) return 1;
     return runServerCommand({
       httpProxy: bridgeMode === 'proxy',
+      ...(proxyRules ? { webFetch: proxyRules } : {}),
       quick: parsed.serverQuick,
       listenMode: parsed.serverListenMode,
       providersMode: parsed.serverProvidersMode,
@@ -2154,17 +2180,26 @@ export async function main(args: string[] = process.argv.slice(2)): Promise<numb
   // accounting the `models` form gives, so reaching the higher-rate band is never
   // silent.
   if (contextAssignments.length > 0) {
+    let registry = checked?.registry;
+    if (proxyRules && parsed.dryRun) {
+      try {
+        registry = loadRegistryStrict();
+      } catch {
+        console.error(pc.red('Cannot preview context settings. Check providers.json and its permissions.'));
+        return 1;
+      }
+    }
     const code = applyContextStopAssignments(
       contextAssignments,
       false,
       STDERR_CONTEXT_REPORTER,
       'Save it with clodex models --context <model=stop> --save.',
-      checked?.registry,
+      registry,
     );
     if (code !== 0) return code;
   }
 
-  return runClaudeCommand(parsed, checked);
+  return runClaudeCommand(parsed, checked, proxyRules);
 }
 
 function isCliEntryPoint(): boolean {

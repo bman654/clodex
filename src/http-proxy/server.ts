@@ -7,7 +7,9 @@ import { randomUUID } from 'node:crypto';
 import { URL } from 'node:url';
 import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib';
 import type { ProxyHandle, ProxyModelAlias, ProxyRoute } from '../proxy.js';
-import { startProxyCatalog } from '../proxy.js';
+import { startProxyCatalog, webFetchRoute, type WebFetchRelay } from '../proxy.js';
+import { WebFetchRouting } from '../web-fetch.js';
+import type { WebFetchRules } from '../web-tools.js';
 import { decodeRequestBody } from '../http-utils.js';
 import { ensureHttpProxyCertificates } from './ca.js';
 import { keepLateSocketErrorsHandled } from './upstream-socket.js';
@@ -247,6 +249,7 @@ export interface HttpProxyOptions {
   host?: string;
   port?: number;
   routes: ProxyRoute[];
+  webFetch?: WebFetchRules;
   /** Short incoming model names mapped to canonical adapter route ids. */
   modelAliases?: ResolvedHttpProxyAlias[];
   /** Configured local model ids that must never fall through to Anthropic. */
@@ -860,6 +863,7 @@ function forwardToAdapter(
     progressIntervalMs: number;
   },
   isLocalShutdown: () => boolean = () => false,
+  relayRequestId = lifecycle?.requestId,
 ): Promise<void> {
   return new Promise(resolve => {
     const startedAt = Date.now();
@@ -1011,7 +1015,7 @@ function forwardToAdapter(
           ? { 'x-claude-code-parent-agent-id': req.headers['x-claude-code-parent-agent-id'] }
           : {}),
         ...compactionHints,
-        ...(lifecycle ? { 'x-relay-request-id': lifecycle.requestId } : {}),
+        ...(relayRequestId ? { 'x-relay-request-id': relayRequestId } : {}),
       },
     }, upstreamRes => {
       adapterResponse = upstreamRes;
@@ -1269,6 +1273,8 @@ export async function startHttpProxy(options: HttpProxyOptions): Promise<HttpPro
   const anthropicProxyUrl = outboundProxyUrlForTarget(anthropicOrigin.href);
   let anthropicAgent: https.Agent | undefined;
   let anthropicViaProxy = false;
+  const webFetch = options.webFetch && new WebFetchRouting(options.webFetch);
+  const webFetchRelay = webFetch && new Map<string, WebFetchRelay>();
   let adapter: ProxyHandle | null = options.adapterHandle ?? null;
   if (options.routes.length > 0) {
     adapter ??= await startProxyCatalog(
@@ -1279,7 +1285,7 @@ export async function startHttpProxy(options: HttpProxyOptions): Promise<HttpPro
       options.debugLogPath,
       options.webSocketDiagnosticsLogPath,
       options.modelAliases,
-      { publishBridge: false },
+      { publishBridge: false, webFetchRelay },
     );
   }
   const adapterAgent = adapter ? new http.Agent({ keepAlive: true }) : undefined;
@@ -1355,6 +1361,7 @@ export async function startHttpProxy(options: HttpProxyOptions): Promise<HttpPro
       const claudeSessionId = parsed
         ? extractClaudeSessionId(parsed, claudeSessionIdHeader)
         : undefined;
+      const observation = parsed && messagesEndpoint === 'messages' ? webFetch?.observe(parsed, req.headers) : undefined;
       const requestedModel = typeof parsed?.model === 'string' ? parsed.model : undefined;
       const unresolvedRoutedModel = !route && requestedModel !== undefined && (
         normalizeRouteLookupId(requestedModel).startsWith(HTTP_PROXY_MODEL_PREFIX)
@@ -1395,6 +1402,14 @@ export async function startHttpProxy(options: HttpProxyOptions): Promise<HttpPro
         return;
       }
 
+      if (observation?.target) {
+        route = webFetchRoute(options.routes, routesById, observation.target);
+        if (!route || !adapter) {
+          sendInvalidRequest(res, 'WebFetch target unavailable. Choose a translated model in the active catalog.');
+          return;
+        }
+      }
+
       if (messagesEndpoint === 'messages' && options.inferenceLogPath) {
         const provider = route
           ? (route.providerId ?? route.aliasId.split(':')[1] ?? 'unknown')
@@ -1410,7 +1425,7 @@ export async function startHttpProxy(options: HttpProxyOptions): Promise<HttpPro
           provider,
           route: route ? 'translated' : 'passthrough',
           stream: Boolean(parsed?.stream),
-          requestPreview: getLatestMessagePreview(parsed?.messages, parsed?.system),
+          requestPreview: observation?.page ? undefined : getLatestMessagePreview(parsed?.messages, parsed?.system),
         });
       }
 
@@ -1435,6 +1450,7 @@ export async function startHttpProxy(options: HttpProxyOptions): Promise<HttpPro
         // Substituting the canonical route id here broke patched/alias ids in the
         // field. The window lookup does not read the response body in 2.1.261 (see
         // `.claude/docs/claude-code-internals.md`); the echo is about identity.
+        if (observation) webFetchRelay?.set(requestId, { ...observation, selected: observation.target ? route : undefined });
         await forwardToAdapter(
           req,
           res,
@@ -1453,10 +1469,12 @@ export async function startHttpProxy(options: HttpProxyOptions): Promise<HttpPro
               }
             : undefined,
           () => shuttingDown,
-        );
+          observation ? requestId : undefined,
+        ).finally(() => webFetchRelay?.delete(requestId));
         return;
       }
 
+      if (requestedModel) observation?.bind?.({ anthropicModelId: requestedModel });
       await forwardRawAnthropicRequest(
         req,
         res,
@@ -1471,7 +1489,7 @@ export async function startHttpProxy(options: HttpProxyOptions): Promise<HttpPro
               provider: 'anthropic',
               route: 'passthrough',
               statusCode,
-              errorContent,
+              errorContent: observation?.page ? undefined : errorContent,
             })
           : undefined,
         messagesEndpoint === 'messages' && options.inferenceLogPath
@@ -1748,6 +1766,8 @@ export async function startHttpProxy(options: HttpProxyOptions): Promise<HttpPro
     webSocketDiagnosticsLogPath: options.webSocketDiagnosticsLogPath,
     close: async () => {
       shuttingDown = true;
+      webFetch?.close();
+      webFetchRelay?.clear();
       for (const socket of sockets) socket.destroy();
       await new Promise<void>(resolve => proxyServer.close(() => resolve()));
       mitmServer.close();

@@ -61,6 +61,7 @@ import {
 } from './sdk-adapter.js';
 import { WebFetchRouting } from './web-fetch.js';
 import type { WebFetchRules } from './web-tools.js';
+import type { FavoriteModel } from './types.js';
 import { claudeCodeCompactionKind, claudeCodeRequestClass } from './claude-code-compact-prompt.js';
 import { loadContextGuard, refuseOverWindow, type ContextGuardVerdict } from './context-guard-request.js';
 import {
@@ -335,6 +336,22 @@ function configuredAliasLookupNames(alias: ProxyModelAlias): string[] {
   }))].map(normalizeRouteLookupId);
 }
 
+export type WebFetchRelay = ReturnType<WebFetchRouting['observe']> & { selected?: ProxyRoute };
+
+export function webFetchRoute(routes: ProxyRoute[], byAlias: Map<string, ProxyRoute>, target: FavoriteModel): ProxyRoute | undefined {
+  const route = routes.find(candidate => candidate.providerId === target.providerId
+    && candidate.catalogModelId === target.modelId && candidate.modelFormat !== 'anthropic'
+    && lookupRoute(byAlias, candidate.aliasId) === candidate);
+  if (route?.baseURL) {
+    try {
+      if (new URL(route.baseURL).hostname.replace(/\.$/, '') === 'api.anthropic.com') return;
+    } catch {
+      return;
+    }
+  }
+  return route;
+}
+
 /** Multi-model proxy: routes each request by body.model to the correct upstream. */
 export async function startProxyCatalog(
   routes: ProxyRoute[],
@@ -351,6 +368,7 @@ export async function startProxyCatalog(
      */
     publishBridge?: boolean;
     webFetch?: WebFetchRules;
+    webFetchRelay?: Map<string, WebFetchRelay>;
   } = {},
 ): Promise<ProxyHandle> {
   const proxyToken = randomUUID();
@@ -480,7 +498,21 @@ export async function startProxyCatalog(
         return;
       }
 
-      const observation = messagesEndpoint === 'messages' ? webFetch?.observe(anthropicBody, req.headers) : undefined;
+      const relayRequestIdRaw = req.headers['x-relay-request-id'];
+      const relayRequestId = Array.isArray(relayRequestIdRaw) ? relayRequestIdRaw[0] : relayRequestIdRaw;
+      let observation: WebFetchRelay | undefined;
+      if (messagesEndpoint === 'messages') {
+        if (options.webFetchRelay) {
+          observation = relayRequestId ? options.webFetchRelay.get(relayRequestId) : undefined;
+          if (!observation || !relayRequestId) {
+            anthropicError(res, 400, 'Missing WebFetch routing decision.');
+            return;
+          }
+          options.webFetchRelay.delete(relayRequestId);
+        } else {
+          observation = webFetch?.observe(anthropicBody, req.headers);
+        }
+      }
 
       // An agent whose prompt still opens with a model tag was routed by nothing; refuse it
       // before any route, the launch-model fallback included, can answer it.
@@ -493,8 +525,6 @@ export async function startProxyCatalog(
 
       const originalModel = anthropicBody.model;
       const clientWantsStream = Boolean(anthropicBody.stream);
-      const relayRequestIdRaw = req.headers['x-relay-request-id'];
-      const relayRequestId = Array.isArray(relayRequestIdRaw) ? relayRequestIdRaw[0] : relayRequestIdRaw;
 
       // Per-request route resolution: look up the alias, fall back to default
       const resolvedRoute = typeof originalModel === 'string'
@@ -522,6 +552,7 @@ export async function startProxyCatalog(
       // a different model.
       if (
         !resolvedRoute
+        && !observation?.selected
         && typeof originalModel === 'string'
         // The same key the route lookup uses, so `models/claude-haiku-5-5` passes as it did.
         && !passesWithoutRoute('endpoint', normalizeRouteLookupId(originalModel))
@@ -533,9 +564,7 @@ export async function startProxyCatalog(
       const requested = resolvedRoute ?? defaultRoute;
       const target = observation?.target;
       const page = observation?.page;
-      const route = target ? routes.find(candidate => candidate.providerId === target.providerId
-        && candidate.catalogModelId === target.modelId && candidate.modelFormat !== 'anthropic'
-        && lookupRoute(byAlias, candidate.aliasId) === candidate) : requested;
+      const route = !target ? requested : options.webFetchRelay ? observation?.selected : webFetchRoute(routes, byAlias, target);
       if (!route) {
         anthropicError(res, 400, 'WebFetch target unavailable. Choose a translated model in the active catalog.');
         return;
@@ -768,7 +797,7 @@ export async function startProxyCatalog(
                   provider: route.providerId ?? route.aliasId.split(':')[1] ?? 'unknown',
                   route: 'passthrough',
                   statusCode,
-                  errorContent,
+                  errorContent: page ? undefined : errorContent,
                 })
               : undefined,
           });

@@ -5,10 +5,17 @@ import { main } from '../src/cli.js';
 import { findClaudeBinary } from '../src/launch.js';
 import { runPatchCommand } from '../src/patcher.js';
 import { getConfigPath } from '../src/paths.js';
+import * as env from '../src/env.js';
 import { refreshModelsDevCacheAsync } from '../src/registry/models-dev.js';
 import { readWebFetchRules } from '../src/web-tools.js';
 
-vi.mock('../src/patcher.js', () => ({ runPatchCommand: vi.fn(async () => 0) }));
+vi.mock('../src/claude-version-cache.js', async original => ({
+  ...await original<typeof import('../src/claude-version-cache.js')>(),
+  readClaudeVersionForLaunch: async () => ({ version: '2.1.323', file: '/fake/claude' }),
+}));
+vi.mock('../src/patcher.js', async original => ({
+  ...await original<typeof import('../src/patcher.js')>(), runPatchCommand: vi.fn(async () => 0),
+}));
 vi.mock('../src/launch.js', async original => ({
   ...await original<typeof import('../src/launch.js')>(),
   findClaudeBinary: vi.fn(() => null),
@@ -78,8 +85,6 @@ async function refusal(args: string[]): Promise<string> {
 
 it.each([
   ['claude', '--endpoint', { rules: [rule] }],
-  ['claude', '--proxy', { rules: [direct] }],
-  ['server', '--proxy', withFallback],
   ['server', '--endpoint', { rules: [rule, direct], unknownSource: { webFetch } }],
 ] as const)('stops %s %s with active rules before saving or starting', async (command, mode, rules) => {
   writeFileSync(file, JSON.stringify(rules));
@@ -131,11 +136,62 @@ it('keeps a literal models/ prefix inside a catalog ID distinct', async () => {
   expect(await refusal(['server', '--endpoint'])).toContain('not supported by this launch');
 });
 
-it('allows missing preferences but does not preview an unsupported route or write anything', async () => {
+it('previews proxy rules without saving a mode or requiring preferences', async () => {
   writeFileSync(file, JSON.stringify(withFallback));
-  const error = await refusal(['claude', '--proxy', '--dry-run', '--save-mode']);
-  expect(error).toMatch(/web-tools\.json.*unknownSource.webFetch.*not supported/);
+  vi.mocked(findClaudeBinary).mockReturnValueOnce('/fake/claude');
+  expect(await main(['claude', '--proxy', '--dry-run', '--save-mode'])).toBe(0);
   expect(readdirSync(process.env.CLODEX_HOME!)).toEqual(['web-tools.json']);
+});
+
+it.each([false, true])('previews proxy rules without migrating the registry or refreshing credentials (context: %s)', async context => {
+  const path = join(process.env.CLODEX_HOME!, 'providers.json');
+  const now = new Date().toISOString();
+  const registry = JSON.stringify({ schemaVersion: 1, providers: [{
+    id: 'openai', name: 'OpenAI', templateId: 'openai', enabled: true, addedAt: now,
+    authType: 'oauth', authRef: 'keyring:oauth:provider:openai-oauth', api: { npm: '@ai-sdk/openai' },
+    modelsCache: { fetchedAt: now, models: [{ id: 'gpt-5.6-sol', name: 'GPT', upstreamModelId: 'gpt-5.6-sol', modelFormat: 'openai' }] },
+  }] });
+  const prefs = JSON.stringify({ favoriteModels: [{ providerId: 'openai-oauth', modelId: 'gpt-5.6-sol' }] });
+  writeFileSync(file, JSON.stringify(withFallback));
+  writeFileSync(getConfigPath(), prefs);
+  writeFileSync(path, registry);
+  vi.mocked(findClaudeBinary).mockReturnValueOnce('/fake/claude');
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  const credential = vi.spyOn(env, 'resolveProviderCredentialWithSource').mockRejectedValue(new Error('Unexpected credential read'));
+  const extra = context ? ['--context', 'clodex:openai-oauth:gpt-5.6-sol=max'] : [];
+  expect(await main(['claude', '--proxy', '--dry-run', '--save-mode', ...extra])).toBe(0);
+  expect(credential).not.toHaveBeenCalled();
+  expect(readFileSync(path, 'utf8')).toBe(registry);
+  expect(readFileSync(getConfigPath(), 'utf8')).toBe(prefs);
+  expect(readdirSync(process.env.CLODEX_HOME!).sort()).toEqual(['config.json', 'providers.json', 'web-tools.json']);
+  expect(refreshModelsDevCacheAsync).not.toHaveBeenCalled();
+  expect(log.mock.calls.flat().join(' ')).toMatch(/credentials.*not checked/i);
+});
+
+it('does not repair or expose a broken registry during a proxy context preview', async () => {
+  writeFileSync(file, JSON.stringify(withFallback));
+  const registry = join(process.env.CLODEX_HOME!, 'providers.json');
+  writeFileSync(registry, '{"private-marker":');
+  expect(await refusal(['claude', '--proxy', '--dry-run', '--context', 'clodex:openai:model-a=max'])).toContain('providers.json');
+  expect(readFileSync(registry, 'utf8')).toBe('{"private-marker":');
+});
+
+it.each(['claude', 'server'])('keeps damaged preferences intact before saving %s proxy mode', async command => {
+  writeFileSync(file, JSON.stringify(withFallback));
+  const damaged = '{"private-marker":';
+  writeFileSync(getConfigPath(), damaged);
+  expect(await refusal([command, '--proxy', '--save-mode'])).toContain('config.json');
+  expect(readFileSync(getConfigPath(), 'utf8')).toBe(damaged);
+});
+
+it.each(['claude', 'server'])('rechecks preferences when saving %s proxy mode with active rules', async command => {
+  writeFileSync(file, JSON.stringify(withFallback));
+  const damaged = '{"private-marker":';
+  vi.mocked(refreshModelsDevCacheAsync).mockImplementationOnce(() => { writeFileSync(getConfigPath(), damaged); });
+  if (command === 'claude') vi.mocked(findClaudeBinary).mockReturnValueOnce('/fake/claude');
+  expect(await main([command, '--proxy', '--save-mode'])).toBe(1);
+  expect(readFileSync(getConfigPath(), 'utf8')).toBe(damaged);
+  expect(console.error).toHaveBeenCalledWith(expect.stringMatching(/config\.json.*invalid JSON/));
 });
 
 it.each([
@@ -196,9 +252,11 @@ it.each([
 });
 
 it('keeps same-named models on distinct connections separate', async () => {
-  const second = { ...rule, source: { ...source, providerId: 'other' } };
+  const second = { source: { ...source, providerId: 'other' }, webFetch: source };
   writeFileSync(file, JSON.stringify({ rules: [rule, second] }));
-  expect(await refusal(['claude'])).toContain('not supported by this launch');
+  const rules = readWebFetchRules();
+  expect(rules?.targetFor(source)).toEqual(webFetch);
+  expect(rules?.targetFor(second.source)).toEqual(source);
 });
 
 it.each([

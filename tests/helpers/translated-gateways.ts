@@ -97,7 +97,10 @@ function dechunk(raw: string): string {
 }
 
 /** One request through proxy mode's MITM of api.anthropic.com, as a proxied Claude Code sends it. */
-export async function postThroughMitm(proxyPort: number, payload: string | Buffer, headers: Record<string, string>): Promise<Reply> {
+export async function postThroughMitm(
+  proxyPort: number, payload: string | Buffer, headers: Record<string, string>,
+  path = '/v1/messages', signal?: AbortSignal,
+): Promise<Reply> {
   const socket = net.connect(proxyPort, '127.0.0.1');
   await once(socket, 'connect');
   socket.write('CONNECT api.anthropic.com:443 HTTP/1.1\r\nHost: api.anthropic.com:443\r\n\r\n');
@@ -118,8 +121,9 @@ export async function postThroughMitm(proxyPort: number, payload: string | Buffe
       if (length !== undefined ? Buffer.byteLength(body) >= Number(length) : body.endsWith('0\r\n\r\n')) resolve();
     });
   });
+  signal?.addEventListener('abort', () => secure.destroy(), { once: true });
   secure.write([
-    'POST /v1/messages HTTP/1.1',
+    `POST ${path} HTTP/1.1`,
     'Host: api.anthropic.com',
     'Authorization: Bearer subscription-oauth-token',
     'Content-Type: application/json',
