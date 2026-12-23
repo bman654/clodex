@@ -3,6 +3,8 @@ import { once } from 'node:events';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
+import { makeRouteResolver, resolveCatalogModelAliases } from '../src/catalog.js';
+import * as responses from '../src/oauth/responses-websocket.js';
 import { main } from '../src/cli.js';
 import { savePreferences } from '../src/config.js';
 import { launchClaude } from '../src/launch.js';
@@ -37,6 +39,7 @@ const modelB = 'anthropic-custom-b__chat';
 const deliveries: { provider: string; model: string; messages: unknown[] }[] = [];
 const servers: ReturnType<typeof createServer>[] = [];
 let rejectNext: string | undefined;
+let partialBeforeError = false;
 let holdNext: (() => void) | undefined;
 let requestFetch = false;
 const session = '11111111-1111-4111-8111-111111111111';
@@ -67,6 +70,12 @@ beforeAll(async () => {
         rejectNext = undefined;
         if (stream) {
           res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          if (partialBeforeError) {
+            partialBeforeError = false;
+            const chunk = { id: 'chat', created: 1, model, object: 'chat.completion.chunk',
+              choices: [{ index: 0, delta: { role: 'assistant', content: 'partial' }, finish_reason: null }] };
+            res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+          }
           res.end(`data: ${JSON.stringify({ error: { message, type: 'invalid_request_error', code: 'invalid' } })}\n\n`);
           return;
         }
@@ -235,6 +244,14 @@ it('keeps quotes, other tools, probes and compaction off the page route and out 
   });
 });
 
+it.each(['\n', '\r\n'])('ignores a subagent marker after the billing line (%j)', async newline => {
+  await launch(async send => {
+    const system = [{ type: 'text', text: `x-anthropic-billing-header: cc_version=2;${newline}Example: cc_is_subagent=true;` }];
+    expect((await send({ ...turn(page.model), system })).status).toBe(200);
+    await expectPage(send, x);
+  });
+});
+
 for (const hint of ['header', 'billing']) {
   for (const onPage of [true, false]) {
     it.each([true, false])(`keeps the session unreliable after a missing agent ID (${hint}, page: ${onPage}, fallback: %s)`, async configured => {
@@ -272,6 +289,15 @@ it('does not add favorites to a single-model launch or use its default for a mis
   }, { rules, ...fallback }, true);
 });
 
+it('binds a single-model launch before choosing between its model and a missing fallback', async () => {
+  await launch(async send => {
+    expect((await send(page)).status).toBe(400);
+    expect((await send(turn(page.model))).status).toBe(200);
+    await expectPage(send, a);
+    expect(deliveries).toHaveLength(2);
+  }, { rules: [{ source: a, webFetch: a }], ...fallback }, true);
+});
+
 it('echoes the client model in the stream even for a stock name', async () => {
   await launch(async send => {
     await send(turn(page.model));
@@ -300,18 +326,20 @@ it.each([true, false])('does not expose upstream echoes or change recipients on 
   });
 });
 
-it.each([true, false])('does not log a page on the unchanged route with active rules (known: %s)', async known => {
-  await launch(async send => {
-    if (known) await send(turn(modelB));
-    for (const stream of [true, false]) {
-      rejectNext = `${text} secret-marker`;
-      const response = await send({ ...page, stream });
-      expect(response.text).toContain('error');
+for (const known of [true, false]) {
+  it.each(['http', 'early', 'late'])(`hides page echoes on the unchanged route (known: ${known}, %s)`, async stage => {
+    await launch(async send => {
+      if (known) await send(turn(modelB));
+      partialBeforeError = stage === 'late';
+      rejectNext = 'Page-marker Question-marker secret-marker';
+      const response = await send({ ...page, stream: stage !== 'http' });
+      expect(response.status).toBe(stage === 'late' ? 200 : stage === 'early' ? 502 : 400);
+      expect(response.text).toContain(stage === 'late' ? 'event: error' : 'error');
       expect(deliveries.at(-1)?.provider).toBe(a.providerId);
-      expect(readFileSync(getProxyDebugLogPath(), 'utf8')).not.toMatch(/Page-marker|Question-marker|secret-marker/);
-    }
-  }, { rules: rules.slice(0, 1) });
-});
+      expect(response.text + readFileSync(getProxyDebugLogPath(), 'utf8')).not.toMatch(/Page-marker|Question-marker|secret-marker/);
+    }, { rules: rules.slice(0, 1) });
+  });
+}
 
 it('keeps upstream echoes out of stream errors and trace logs', async () => {
   await launch(async send => {
@@ -369,7 +397,7 @@ async function gateway(target: ProxyRoute, check: (send: Send) => Promise<void>)
   deliveries.length = 0;
   writeFileSync(getWebToolsPath(), JSON.stringify({ rules, unknownSource: { webFetch: x } }));
   const handle = await startProxyCatalog([route(0), route(1), target, route(3)], a.providerId, true,
-    undefined, undefined, undefined, [{ name: 'special', routeId: a.providerId, accessPrograms: { cyber: 'daybreak_blue' } }],
+    undefined, undefined, undefined, undefined,
     { webFetch: readWebFetchRules() });
   try {
     await check((body, headers) => post(handle.port, '/v1/messages', JSON.stringify({ max_tokens: 100, ...body }), {
@@ -392,12 +420,39 @@ it('never selects an Anthropic passthrough route as an explicit or fallback targ
 });
 
 it('does not inherit an ordinary rule or use the fallback for a Daybreak alias', async () => {
-  await gateway(route(2), async send => {
-    await send(turn(a.providerId));
+  const source = { providerId: 'openai-oauth', modelId: 'gpt-6-luna' };
+  const resolve = makeRouteResolver([{
+    id: source.providerId, name: 'OpenAI', apiKey: 'test', authType: 'oauth',
+    models: [{ id: source.modelId, upstreamModelId: source.modelId, name: 'Luna', family: 'gpt', brand: 'OpenAI',
+      npm: '@ai-sdk/openai', modelFormat: 'openai', cyberAccessPrograms: ['standard', 'daybreak_blue'] }],
+  }]);
+  const routes = [route(0), resolve(source.providerId, source.modelId)!, route(2), route(4)];
+  const aliases = resolveCatalogModelAliases([
+    { ...source, name: 'plain' }, { ...source, name: 'special', daybreak: true },
+  ], resolve, routes);
+  writeFileSync(getWebToolsPath(), JSON.stringify({ rules: [{ source, webFetch: x }], ...fallback }));
+  const handle = await startProxyCatalog(routes, a.providerId, false, undefined, undefined, undefined, aliases,
+    { webFetch: readWebFetchRules() });
+  const programs: unknown[] = [];
+  const transport = vi.spyOn(responses, 'createResponsesWebSocketFetch').mockImplementation(() => async (_input, init) => {
+    programs.push(JSON.parse(String(init?.body)).access_programs);
+    const event = { type: 'response.completed', response: { id: 'resp_test', usage: { input_tokens: 1, output_tokens: 1 } } };
+    return new Response(`data: ${JSON.stringify(event)}\n\n`, { headers: { 'Content-Type': 'text/event-stream' } });
+  });
+  const send: Send = body => post(handle.port, '/v1/messages', JSON.stringify({ ...body, max_tokens: 100 }), {
+    'x-api-key': handle.token, 'x-claude-code-session-id': session,
+  });
+  try {
+    await expectPage(send, z, {}, processing);
+    expect((await send(turn('plain'))).status).toBe(200);
     await expectPage(send, x, {}, processing);
     expect((await send(turn('special'))).status).toBe(200);
     await expectPage(send, a, {}, processing);
-  });
+    expect(programs).toEqual([undefined, { cyber: 'daybreak_blue' }]);
+  } finally {
+    transport.mockRestore();
+    handle.close();
+  }
 });
 
 it('keeps the previous source when a new turn cannot get its credential', async () => {

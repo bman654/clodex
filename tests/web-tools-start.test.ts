@@ -50,7 +50,7 @@ it('reads the WebFetch target for each source independently of the fallback', ()
   for (const [catalog, claude, fallback] of [
     [x, y, z], [y, x, z], [y, x, { ...z, modelId: 'models/replacement[1m]' }], [y, x, undefined],
     [x, { ...x, providerId: 'second' }, { ...x, providerId: 'third' }],
-    [{ ...x, modelId: 'model:free' }, y, z],
+    [{ ...x, modelId: 'model:free' }, { ...y, modelId: 'org/name:free' }, { ...z, modelId: 'models/name' }],
   ] as const) {
     writeFileSync(file, JSON.stringify({
       rules: [{ source, webFetch: catalog }, { source: direct.source, webFetch: claude }],
@@ -163,6 +163,9 @@ it.each([
   [{ rules: [rule, { ...direct, webFetch: { ...webFetch, modelId: 'https://private-marker/' } }] }, 'rules[1].webFetch.modelId'],
   [{ rules: [rule], unknownSource: { webFetch: { ...webFetch, modelId: 'https:[1m]//private-marker/' } } }, 'unknownSource.webFetch.modelId'],
   [{ rules: [{ ...rule, webFetch: { ...webFetch, modelId: 'file:/private-marker' } }] }, 'rules[0].webFetch.modelId'],
+  [{ rules: [{ ...rule, source: { ...source, modelId: '//example.org/model' } }] }, 'rules[0].source.modelId'],
+  [{ rules: [{ ...rule, webFetch: { ...webFetch, modelId: 'https:example.org/model' } }] }, 'rules[0].webFetch.modelId'],
+  [{ rules: [rule], unknownSource: { webFetch: { ...webFetch, modelId: 'HTTP:example.org/model' } } }, 'unknownSource.webFetch.modelId'],
   [{ rules: [{ ...rule, webFetch: { ...webFetch, providerId: 'https://private-marker/' } }] }, 'rules[0].webFetch.providerId'],
   [{ rules: [{ ...rule, webFetch: { ...webFetch, modelId: '  ' } }] }, 'rules[0].webFetch.modelId'],
   [{ unknownSource: {} }, 'unknownSource.webFetch'],

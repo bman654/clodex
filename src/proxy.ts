@@ -969,19 +969,17 @@ export async function startProxyCatalog(
           );
           const contextLengthExceeded = upstreamStatus === 400
             && isContextLengthExceededError(err, message);
-          const clientMessage = target && !contextLengthExceeded
-            ? `WebFetch target request failed (HTTP ${upstreamStatus}).`
-            : planErrorCode !== undefined
-            ? withChatGptPlanErrorHint(message)
-            : refreshFailure
+          const safeError = page ? `WebFetch ${target ? 'target ' : ''}request failed (HTTP ${upstreamStatus}).` : undefined;
+          const clientMessage = planErrorCode !== undefined
+            ? withChatGptPlanErrorHint(safeError ?? message)
+            : refreshFailure && !page
               ? `${message} — OAuth credential is unavailable: ${refreshFailure}`
               : contextLengthExceeded
                 ? anthropicPromptTooLongMessage(
                     anthropicBody,
                     resolveContextWindow(route.realModelId, route.contextWindow),
                   )
-                : message;
-          const safeError = page ? `WebFetch request failed (HTTP ${upstreamStatus}).` : undefined;
+                : safeError ?? message;
           plog(() => safeError ?? `sdk error: ${message}${details?.errorContent ? ` — body: ${details.errorContent}` : ''}`);
           if (inferenceLogPath && upstreamStatus >= 400) {
             writeInferenceResponseErrorLog(inferenceLogPath, {

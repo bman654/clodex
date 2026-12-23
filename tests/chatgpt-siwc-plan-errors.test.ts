@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import http from 'node:http';
@@ -70,6 +70,9 @@ vi.mock('../src/env.js', async original => ({
 }));
 
 import { singleModelSdkRoute } from '../src/catalog.js';
+import { getWebToolsPath } from '../src/paths.js';
+import { getProxyDebugLogPath } from '../src/trace-log.js';
+import { readWebFetchRules } from '../src/web-tools.js';
 import { startProxyCatalog } from '../src/proxy.js';
 import { startServer } from '../src/server/router.js';
 import { createGatewayModelCatalog } from '../src/server/models.js';
@@ -126,9 +129,10 @@ const siwcProvider: LocalProvider = {
 
 interface Reply { status: number; headers: Record<string, string | undefined>; body: string }
 
-function request(port: number, path: string, headers: Record<string, string>, stream: boolean): Promise<Reply> {
+function request(port: number, path: string, headers: Record<string, string>, stream: boolean, page = false): Promise<Reply> {
   return new Promise((resolve, reject) => {
-    const body = JSON.stringify({ model: 'gpt-6-sol', max_tokens: 64, stream, messages: [{ role: 'user', content: 'hi' }] });
+    const content = page ? [{ type: 'text', text: 'Web page content:\n---\nPage-marker\n---\nQuestion-marker' }] : 'hi';
+    const body = JSON.stringify({ model: 'gpt-6-sol', max_tokens: 64, stream, tools: page ? [] : undefined, messages: [{ role: 'user', content }] });
     const req = http.request({
       hostname: '127.0.0.1', port, path, method: 'POST',
       headers: {
@@ -278,6 +282,34 @@ describe('a usage-limit failure before any output (live frame sequence)', () => 
       expect(message).toContain('clodex is still enabled in ChatGPT\'s settings');
     },
   );
+});
+
+it.each([
+  [false, false], [false, true], [true, false], [true, true],
+])('keeps the plan hint but not the WebFetch error echo (fallback: %s, after output: %s)', async (fallback, partial) => {
+  const dest = { providerId: siwcProvider.id, modelId: model.id };
+  const route = { ...singleModelSdkRoute(siwcProvider, model, SIWC_TOKEN), catalogModelId: model.id };
+  writeFileSync(getWebToolsPath(), JSON.stringify({
+    rules: [{ source: dest, webFetch: dest }], unknownSource: fallback ? { webFetch: dest } : undefined,
+  }));
+  const handle = await startProxyCatalog([route], route.aliasId, true, undefined, undefined, undefined, undefined, {
+    webFetch: readWebFetchRules(),
+  });
+  try {
+    state.script = (partial ? planFailureAfterOutput : planFailure)(
+      'subscription_sharing_usage_limit_exceeded', 'Page-marker Question-marker secret-marker',
+    );
+    const reply = await request(handle.port, '/v1/messages', { 'x-api-key': handle.token }, partial, true);
+    expect(attempts()).toBe(1);
+    expect(reply.status).toBe(partial ? 200 : 429);
+    if (partial) expect(reply.body).toContain('event: error');
+    else expect(reply.headers['x-should-retry']).toBe('false');
+    expect(reply.body + readFileSync(getProxyDebugLogPath(), 'utf8')).not.toMatch(/Page-marker|Question-marker|secret-marker/);
+    expect(reply.body).toContain(CHATGPT_PLAN_ERROR_HINT);
+  } finally {
+    handle.close();
+    rmSync(getWebToolsPath());
+  }
 });
 
 describe('other documented final plan errors', () => {

@@ -1,5 +1,6 @@
 import type { IncomingHttpHeaders } from 'node:http';
 import { claudeCodeCompactionKind, claudeCodeRequestClass } from './claude-code-compact-prompt.js';
+import { CLAUDE_CODE_BILLING_HEADER_PREFIX } from './oauth/claude-identity.js';
 import { classifyClaudeCodeCompaction, extractClaudeAgentIds, extractClaudeSessionId, type AnthropicRequest } from './sdk-adapter.js';
 import type { FavoriteModel } from './types.js';
 import type { WebFetchRules } from './web-tools.js';
@@ -46,7 +47,8 @@ export class WebFetchRouting {
     const billing = typeof first === 'object' ? first?.text : undefined;
     const kind = claudeCodeRequestClass(headers);
     const subagent = kind === 'subagent' || (typeof billing === 'string'
-      && billing.startsWith('x-anthropic-billing-header:') && /[;\s]cc_is_subagent=true(?:[;\s]|$)/.test(billing));
+      && billing.startsWith(CLAUDE_CODE_BILLING_HEADER_PREFIX)
+      && /[;\s]cc_is_subagent=true(?:[;\s]|$)/.test(billing.split('\n', 1)[0]!));
     const now = Date.now();
     for (const [key, session] of this.sessions) {
       if (now - session.touched < 60 * 60_000) break;
