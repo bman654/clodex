@@ -466,15 +466,15 @@ Refusals are noted in the `--trace` debug log only.
 #### WebFetch rules and safe startup
 
 **This build checks rules at startup but does not redirect requests.** Leave
-`web-tools.json` absent for the usual behavior, including on OpenAI models. With active
-rules, gateway launches (`clodex claude` or `clodex server`, in either mode) still stop
-before saving preferences, starting Claude Code or accepting traffic.
+`web-tools.json` absent or use `{}` or `{"rules":[]}` for the usual behavior, including on
+OpenAI models. With active rules, gateway launches (`clodex claude` or `clodex server`, in
+either mode) stop before saving preferences, starting Claude Code or accepting traffic.
 
 **Direct connections.** Some single-model `clodex claude --endpoint` launches send requests
 straight to an Anthropic-compatible provider. Clodex cannot see the page processing request
-there. A rule for the selected connection and model, or any `unknownSource.webFetch` policy
-(including `"deny"`), stops the launch. Rules for other models alone leave the direct address
-and credentials unchanged. Clodex never inserts a gateway automatically. If an older custom
+there. A rule for the selected connection and model or a fallback target (`unknownSource.webFetch`)
+stops the launch. Rules for other models alone leave the direct address, model and credentials
+unchanged. Clodex never inserts a gateway automatically. If an older custom
 connection doesn't record whether it needs a key, clodex can't confirm a direct route without
 reading the key store. With active rules, use a connection with an explicit authentication type.
 
@@ -494,7 +494,7 @@ settings. For example, using illustrative catalog IDs:
       "webFetch": { "providerId": "target-provider", "modelId": "model-b" }
     }
   ],
-  "unknownSource": { "webFetch": "deny" }
+  "unknownSource": { "webFetch": { "providerId": "target-provider", "modelId": "model-c" } }
 }
 ```
 
@@ -502,9 +502,11 @@ Use one rule per source model. Use `providerId` and `modelId` for a catalog mode
 **direct connection** with a Claude model name. Only a native Claude model passed through
 by `--proxy` uses `"source": { "anthropicModelId": "claude-haiku-5-5" }` instead.
 Use connection and model IDs, never URLs or credentials.
-`unknownSource.webFetch` can be `"deny"` on its own, or a target pair if there is a model rule.
-`trustNetworkClients: true` alone activates nothing. WebFetch covers only separate processing
-of an already downloaded page. It grants no permission for WebSearch; search settings are rejected.
+
+`unknownSource.webFetch` is optional and requires at least one model rule. It names a target
+only for cases where the source model cannot be identified, not for a known model without a
+rule or a failed target. Clodex rejects `"deny"`, `trustNetworkClients` and `webSearch`.
+WebFetch covers only separate processing of an already downloaded page, not WebSearch.
 
 Fix an unreadable or invalid rules file before launching. With active rules, an existing
 `config.json` must also be a readable JSON object. Help, provider management and restore

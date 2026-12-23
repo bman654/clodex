@@ -51,57 +51,60 @@ function fields(value: unknown, field: string, allowed: string[]): Record<string
   return value;
 }
 
-function modelPairKey(value: unknown, field: string): string {
+function modelPair(value: unknown, field: string): FavoriteModel {
   const { providerId, modelId } = fields(value, field, ['providerId', 'modelId']);
   if (typeof providerId !== 'string' || !isValidProviderId(providerId)) {
     invalid(`${field}.providerId`, 'Specify a provider ID, not a URL.');
   }
-  // A catalog ID can contain a literal models/ after the provider prefix.
-  const id = typeof modelId === 'string' ? stripContextDecorations(modelId) : '';
-  if (!id || /[\s\p{Cc}]|:\/\//u.test(id)) {
+  const id = typeof modelId === 'string' ? modelId : '';
+  const bare = stripContextDecorations(id);
+  if (!bare || /[\s\p{Cc}]|:\//u.test(bare)) {
     invalid(`${field}.modelId`, 'Specify a catalog model ID, not a URL.');
   }
-  return `${providerId}:${id}`;
+  return { providerId, modelId: id };
 }
 
-function sourceKey(value: unknown, field: string): string {
-  if (!isObject(value) || !('anthropicModelId' in value)) return modelPairKey(value, field);
+type WebFetchSource = FavoriteModel | { anthropicModelId: string };
+
+function sourceKey(source: WebFetchSource): string {
+  if ('anthropicModelId' in source) return normalizeRouteLookupId(source.anthropicModelId).toLowerCase();
+  // A catalog ID can contain a literal models/ after the provider prefix.
+  return `${source.providerId}:${stripContextDecorations(source.modelId)}`;
+}
+
+function readSourceKey(value: unknown, field: string): string {
+  if (!isObject(value) || !('anthropicModelId' in value)) return sourceKey(modelPair(value, field));
   const { anthropicModelId } = fields(value, field, ['anthropicModelId']);
-  const id = typeof anthropicModelId === 'string' ? normalizeRouteLookupId(anthropicModelId) : '';
+  const id = typeof anthropicModelId === 'string' ? sourceKey({ anthropicModelId }) : '';
   if (!isStockClaudeId(id) || id.trim() !== id) {
     invalid(`${field}.anthropicModelId`, 'Specify a direct Claude model ID.');
   }
-  return id.toLowerCase();
+  return id;
 }
 
 export interface WebFetchRules {
-  sources: ReadonlySet<string>;
-  hasFallback: boolean;
+  targetFor(source: WebFetchSource): FavoriteModel | undefined;
+  fallback?: FavoriteModel;
 }
 
 function validateRules(config: Record<string, unknown>): WebFetchRules | undefined {
-  const { rules = [], unknownSource, trustNetworkClients = false } = fields(
-    config, 'root', ['rules', 'unknownSource', 'trustNetworkClients'],
-  );
-  if (typeof trustNetworkClients !== 'boolean') invalid('trustNetworkClients', 'Use true or false.');
+  const { rules = [], unknownSource } = fields(config, 'root', ['rules', 'unknownSource']);
   if (!Array.isArray(rules)) invalid('rules', 'Use an array of WebFetch rules.');
-  const sources = new Set<string>();
+  const targets = new Map<string, FavoriteModel>();
   for (const [index, rule] of rules.entries()) {
     const field = `rules[${index}]`;
     const { source, webFetch } = fields(rule, field, ['source', 'webFetch']);
-    const key = sourceKey(source, `${field}.source`);
-    if (sources.has(key)) invalid(`${field}.source`, 'Duplicate source. Keep one rule per model.');
-    sources.add(key);
-    modelPairKey(webFetch, `${field}.webFetch`);
+    const key = readSourceKey(source, `${field}.source`);
+    if (targets.has(key)) invalid(`${field}.source`, 'Duplicate source. Keep one rule per model.');
+    targets.set(key, modelPair(webFetch, `${field}.webFetch`));
   }
+  let fallback: FavoriteModel | undefined;
   if (unknownSource !== undefined) {
     const { webFetch } = fields(unknownSource, 'unknownSource', ['webFetch']);
-    if (webFetch !== 'deny') {
-      modelPairKey(webFetch, 'unknownSource.webFetch');
-      if (!rules.length) invalid('unknownSource.webFetch', 'Add a model rule first or use "deny".');
-    }
+    fallback = modelPair(webFetch, 'unknownSource.webFetch');
+    if (!targets.size) invalid('unknownSource.webFetch', 'Add a model rule first or remove unknownSource.');
   }
-  if (sources.size || unknownSource !== undefined) return { sources, hasFallback: unknownSource !== undefined };
+  if (targets.size) return { targetFor: source => targets.get(sourceKey(source)), fallback };
 }
 
 export function checkedLaunchPreferences(prefs: UserPreferences, providerId: string): UserPreferences {
@@ -130,7 +133,7 @@ export function readWebFetchRules(): WebFetchRules | undefined {
 }
 
 function ruleLocation(rules: WebFetchRules): string {
-  return `${getWebToolsPath()}: ${rules.hasFallback ? 'unknownSource.webFetch' : 'rules'}`;
+  return `${getWebToolsPath()}: ${rules.fallback ? 'unknownSource.webFetch' : 'rules'}`;
 }
 
 export function unsupportedWebToolsLaunch(rules: WebFetchRules): string {
@@ -138,9 +141,9 @@ export function unsupportedWebToolsLaunch(rules: WebFetchRules): string {
 }
 
 export function directWebFetchError(rules: WebFetchRules, args: readonly string[], source?: FavoriteModel): string | undefined {
-  if (!rules.hasFallback) {
+  if (!rules.fallback) {
     if (!source) return;
-    const matches = (id: string) => rules.sources.has(`${source.providerId}:${stripContextDecorations(id)}`);
+    const matches = (modelId: string) => rules.targetFor({ providerId: source.providerId, modelId }) !== undefined;
     let applies = matches(source.modelId);
     // The client can receive additional --model options after clodex's own launch flags.
     for (let i = 0; !applies && i < args.length && args[i] !== '--'; i++) {

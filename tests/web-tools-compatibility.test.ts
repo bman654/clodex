@@ -166,7 +166,7 @@ it.each(['wizard', 'password', 'model'])('checks rules before saving the %s', as
   try {
     Object.defineProperty(process.stdin, 'isTTY', { value: scenario === 'wizard', configurable: true });
     writeFileSync(getConfigPath(), original);
-    writeFileSync(getWebToolsPath(), '{"unknownSource":{"webFetch":"deny"},"trustNetworkClients":true}');
+    writeFileSync(getWebToolsPath(), JSON.stringify({ rules: [{ source: model, webFetch: { providerId: 'other', modelId: 'model-b' } }] }));
     savePassword.mockClear();
     vi.mocked(launchClaude).mockClear().mockResolvedValue(0);
     expect(await main(args)).toBe(1);
@@ -188,14 +188,13 @@ it.each(['wizard', 'password', 'model'])('checks rules before saving the %s', as
   }
 });
 
-for (const consent of [false, true]) {
-  const setting = consent ? 'with network consent alone' : 'without a rules file';
+for (const contents of [undefined, '{}', '{"rules":[]}']) {
+  const setting = contents ? `with ${contents}` : 'without a rules file';
   it.each([
     ['claude', '--endpoint'], ['claude', '--proxy'], ['server', '--endpoint'], ['server', '--proxy'],
   ])(`keeps the original %s %s recipients ${setting}`, async (command, mode) => {
     const file = getWebToolsPath();
-    const contents = '{"trustNetworkClients":true}';
-    if (consent) writeFileSync(file, contents);
+    if (contents) writeFileSync(file, contents);
     if (command === 'claude') {
       vi.mocked(launchClaude).mockImplementationOnce(async env => {
         const url = mode === '--proxy' ? env.HTTPS_PROXY : env.ANTHROPIC_BASE_URL;
@@ -216,7 +215,7 @@ for (const consent of [false, true]) {
       }
     }
     expect(upstream.received).toHaveLength(1);
-    if (consent) expect(readFileSync(file, 'utf8')).toBe(contents);
+    if (contents) expect(readFileSync(file, 'utf8')).toBe(contents);
     else expect(existsSync(file)).toBe(false);
   }, 30_000);
 }

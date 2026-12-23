@@ -337,7 +337,7 @@ it.each([false, true])('keeps a blocked interactive launch read-only (dry run: %
     });
     const original = JSON.stringify(registry);
     writeFileSync(getProvidersPath(), original);
-    writeFileSync(getWebToolsPath(), JSON.stringify({ unknownSource: { webFetch: 'deny' } }));
+    writeFileSync(getWebToolsPath(), JSON.stringify({ rules: [{ source: other, webFetch }], unknownSource: { webFetch } }));
     const code = await main(launch);
     expect(readFileSync(getProvidersPath(), 'utf8')).toBe(original);
     expect(code).toBe(1);
@@ -421,7 +421,7 @@ it.each([undefined, other, { ...source, providerId: 'other' }, { anthropicModelI
 it.each([
   { rules: [{ source, webFetch }] },
   { rules: [{ source: { ...source, modelId: 'model-a[1m]' }, webFetch }] },
-  { unknownSource: { webFetch: 'deny' } },
+  { rules: [{ source: { anthropicModelId: 'claude-haiku-5-5' }, webFetch }], unknownSource: { webFetch } },
   { rules: [{ source: other, webFetch }], unknownSource: { webFetch } },
 ])('refuses a direct launch before saving or starting with %j', async policy => {
   const rules = JSON.stringify(policy);

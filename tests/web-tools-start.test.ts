@@ -6,6 +6,7 @@ import { findClaudeBinary } from '../src/launch.js';
 import { runPatchCommand } from '../src/patcher.js';
 import { getConfigPath } from '../src/paths.js';
 import { refreshModelsDevCacheAsync } from '../src/registry/models-dev.js';
+import { readWebFetchRules } from '../src/web-tools.js';
 
 vi.mock('../src/patcher.js', () => ({ runPatchCommand: vi.fn(async () => 0) }));
 vi.mock('../src/launch.js', async original => ({
@@ -40,7 +41,30 @@ const source = { providerId: 'openai', modelId: 'model-a' };
 const webFetch = { providerId: 'other', modelId: 'model-b' };
 const rule = { source, webFetch };
 const direct = { source: { anthropicModelId: 'claude-haiku-5-5' }, webFetch };
-const deny = { unknownSource: { webFetch: 'deny' } };
+const withFallback = { rules: [rule], unknownSource: { webFetch } };
+
+it('reads the WebFetch target for each source independently of the fallback', () => {
+  const x = { providerId: 'first', modelId: 'model-x' };
+  const y = { providerId: 'second', modelId: 'model-y' };
+  const z = { providerId: 'third', modelId: 'model-z' };
+  for (const [catalog, claude, fallback] of [
+    [x, y, z], [y, x, z], [y, x, { ...z, modelId: 'models/replacement[1m]' }], [y, x, undefined],
+    [x, { ...x, providerId: 'second' }, { ...x, providerId: 'third' }],
+    [{ ...x, modelId: 'model:free' }, y, z],
+  ] as const) {
+    writeFileSync(file, JSON.stringify({
+      rules: [{ source, webFetch: catalog }, { source: direct.source, webFetch: claude }],
+      unknownSource: fallback && { webFetch: fallback },
+    }));
+    const rules = readWebFetchRules();
+    expect(rules?.targetFor(source)).toEqual(catalog);
+    expect(rules?.targetFor(direct.source)).toEqual(claude);
+    expect(rules?.targetFor({ anthropicModelId: 'models/CLAUDE-HAIKU-5-5[2m]' })).toEqual(claude);
+    expect(rules?.targetFor({ ...source, providerId: 'unlisted' })).toBeUndefined();
+    expect(rules?.targetFor({ anthropicModelId: 'claude-sonnet-5-5' })).toBeUndefined();
+    expect(rules?.fallback).toEqual(fallback);
+  }
+});
 
 async function refusal(args: string[]): Promise<string> {
   const code = await main(args);
@@ -55,8 +79,8 @@ async function refusal(args: string[]): Promise<string> {
 it.each([
   ['claude', '--endpoint', { rules: [rule] }],
   ['claude', '--proxy', { rules: [direct] }],
-  ['server', '--proxy', deny],
-  ['server', '--endpoint', { rules: [rule, direct], unknownSource: { webFetch }, trustNetworkClients: true }],
+  ['server', '--proxy', withFallback],
+  ['server', '--endpoint', { rules: [rule, direct], unknownSource: { webFetch } }],
 ] as const)('stops %s %s with active rules before saving or starting', async (command, mode, rules) => {
   writeFileSync(file, JSON.stringify(rules));
   const saved = '{"server":{"savedPassword":"private-marker","listenMode":"network"}}';
@@ -68,8 +92,8 @@ it.each([
 
 it.each([
   ['{"private-marker":', 'invalid JSON'], ['[]', 'object'], ['null', 'object'], ['"private-marker"', 'object'],
-])('keeps damaged preferences intact with a standalone deny (%s)', async (saved, reason) => {
-  writeFileSync(file, JSON.stringify(deny));
+])('keeps damaged preferences intact with a fallback target (%s)', async (saved, reason) => {
+  writeFileSync(file, JSON.stringify(withFallback));
   writeFileSync(getConfigPath(), saved);
   const error = await refusal(['server', '--endpoint', '--save-mode', '--quick']);
   expect(error).toContain('config.json');
@@ -108,7 +132,7 @@ it('keeps a literal models/ prefix inside a catalog ID distinct', async () => {
 });
 
 it('allows missing preferences but does not preview an unsupported route or write anything', async () => {
-  writeFileSync(file, JSON.stringify(deny));
+  writeFileSync(file, JSON.stringify(withFallback));
   const error = await refusal(['claude', '--proxy', '--dry-run', '--save-mode']);
   expect(error).toMatch(/web-tools\.json.*unknownSource.webFetch.*not supported/);
   expect(readdirSync(process.env.CLODEX_HOME!)).toEqual(['web-tools.json']);
@@ -117,7 +141,14 @@ it('allows missing preferences but does not preview an unsupported route or writ
 it.each([
   [[], 'root'],
   [{ 'private-marker': true }, 'root'],
-  [{ trustNetworkClients: 'yes' }, 'trustNetworkClients'],
+  [{ trustNetworkClients: 'yes' }, 'root'],
+  [{ trustNetworkClients: true }, 'root'],
+  [{ rules: [rule], trustNetworkClients: false }, 'root'],
+  [{ rules: [rule], webSearch: webFetch }, 'root'],
+  [{ rules: [{ source, webFetch: 'deny' }] }, 'rules[0].webFetch'],
+  [{ unknownSource: { webFetch: 'deny' } }, 'unknownSource.webFetch'],
+  [{ rules: [rule], unknownSource: { webFetch: 'deny' } }, 'unknownSource.webFetch'],
+  [{ unknownSource: { webFetch } }, 'unknownSource.webFetch'],
   [{ rules: null }, 'rules'],
   [{ rules: [rule, null] }, 'rules[1]'],
   [{ rules: [{ webFetch }] }, 'rules[0].source'],
@@ -130,6 +161,8 @@ it.each([
   [{ rules: [{ ...rule, webFetch: { ...webFetch, apiKey: 'private-marker' } }] }, 'rules[0].webFetch'],
   [{ rules: [{ ...rule, webFetch: { ...webFetch, baseURL: 'private-marker' } }] }, 'rules[0].webFetch'],
   [{ rules: [rule, { ...direct, webFetch: { ...webFetch, modelId: 'https://private-marker/' } }] }, 'rules[1].webFetch.modelId'],
+  [{ rules: [rule], unknownSource: { webFetch: { ...webFetch, modelId: 'https:[1m]//private-marker/' } } }, 'unknownSource.webFetch.modelId'],
+  [{ rules: [{ ...rule, webFetch: { ...webFetch, modelId: 'file:/private-marker' } }] }, 'rules[0].webFetch.modelId'],
   [{ rules: [{ ...rule, webFetch: { ...webFetch, providerId: 'https://private-marker/' } }] }, 'rules[0].webFetch.providerId'],
   [{ rules: [{ ...rule, webFetch: { ...webFetch, modelId: '  ' } }] }, 'rules[0].webFetch.modelId'],
   [{ unknownSource: {} }, 'unknownSource.webFetch'],
@@ -138,11 +171,13 @@ it.each([
   [{ rules: [], unknownSource: { webFetch } }, 'unknownSource.webFetch'],
   [{ rules: [rule], unknownSource: { webFetch: { ...webFetch, token: 'private-marker' } } }, 'unknownSource.webFetch'],
 ] as const)('rejects the whole file for %j at %s', async (invalid, field) => {
-  writeFileSync(file, JSON.stringify(invalid));
-  const error = await refusal(['claude', '--proxy']);
+  const contents = JSON.stringify(invalid);
+  writeFileSync(file, contents);
+  const error = await refusal(['claude', '--proxy', '--save-mode']);
+  expect(readFileSync(file, 'utf8')).toBe(contents);
   expect(error).toContain(`web-tools.json: ${field}:`);
-  expect(error).not.toContain('not supported by this launch');
-  expect(existsSync(getConfigPath())).toBe(false);
+  expect(error).not.toMatch(/not supported by this launch|deny|trustNetworkClients/);
+  expect(readdirSync(process.env.CLODEX_HOME!)).toEqual(['web-tools.json']);
 });
 
 it.each([
@@ -162,7 +197,7 @@ it('keeps same-named models on distinct connections separate', async () => {
 
 it.each([
   '{"rules":[null],"rules":[]}',
-  '{"unknownSource":{"webFetch":"private-marker","web\\u0046etch":"deny"}}',
+  `{"rules":[${JSON.stringify(rule)}],"unknownSource":{"webFetch":"private-marker","web\\u0046etch":${JSON.stringify(webFetch)}}}`,
 ])('does not let duplicate fields silently replace a policy: %s', async json => {
   writeFileSync(file, json);
   expect(await refusal(['claude', '--proxy'])).toMatch(/web-tools\.json: root: duplicate/i);
@@ -179,7 +214,7 @@ it('keeps help, version, provider listing and restore available with both files 
   expect(readFileSync(getConfigPath(), 'utf8')).toBe('[');
 });
 
-it.each([undefined, {}, { rules: [] }, { trustNetworkClients: true }])('still reaches client discovery with bad preferences and no rules (%j)', async config => {
+it.each([undefined, {}, { rules: [] }])('still reaches client discovery with bad preferences and no rules (%j)', async config => {
   if (config) writeFileSync(file, JSON.stringify(config));
   writeFileSync(getConfigPath(), '[');
   await main(['claude', '--endpoint', '--dry-run', '--save-mode']);
