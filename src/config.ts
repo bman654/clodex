@@ -1,4 +1,5 @@
 import type { UserPreferences } from './types.js';
+import type { ServerRunConfig } from './server/index.js';
 import { randomUUID } from 'node:crypto';
 import { readFileSync, renameSync, unlinkSync } from 'node:fs';
 import { getConfigPath } from './paths.js';
@@ -250,8 +251,23 @@ export async function clearSavedServerPassword(): Promise<void> {
   });
 }
 
-export function getServerExposedProviders(): string[] | null {
-  const list = readConfig().server?.exposedProviders;
+export function saveEndpointServerLaunch(
+  setup: ServerRunConfig | undefined,
+  saveMode: boolean,
+  read: (path: string) => UserPreferences,
+): UserPreferences {
+  return updateConfig(config => {
+    if (setup) {
+      const { exposedProviders, ...settings } = setup;
+      config.server = { ...config.server, ...settings, ...(exposedProviders ? { exposedProviders } : {}) };
+    }
+    if (saveMode) config.serverBridgeMode = 'endpoint';
+    return config;
+  }, read);
+}
+
+export function getServerExposedProviders(prefs = readConfig()): string[] | null {
+  const list = prefs.server?.exposedProviders;
   return list && list.length > 0 ? list : null;
 }
 
@@ -264,8 +280,8 @@ export function setServerExposedProviders(providerIds: string[]): void {
   });
 }
 
-export function getServerMaskGatewayIds(): boolean {
-  return readConfig().server?.maskGatewayIds ?? true;
+export function getServerMaskGatewayIds(prefs = readConfig()): boolean {
+  return prefs.server?.maskGatewayIds ?? true;
 }
 
 export function setServerMaskGatewayIds(mask: boolean): void {
@@ -277,8 +293,8 @@ export function setServerMaskGatewayIds(mask: boolean): void {
   });
 }
 
-export function getServerFavoritesOnly(): boolean {
-  return readConfig().server?.favoritesOnly ?? false;
+export function getServerFavoritesOnly(prefs = readConfig()): boolean {
+  return prefs.server?.favoritesOnly ?? false;
 }
 
 export function setServerFavoritesOnly(favoritesOnly: boolean): void {
@@ -290,8 +306,8 @@ export function setServerFavoritesOnly(favoritesOnly: boolean): void {
   });
 }
 
-export function getServerListenMode(): 'local' | 'network' {
-  return readConfig().server?.listenMode === 'network' ? 'network' : 'local';
+export function getServerListenMode(prefs = readConfig()): 'local' | 'network' {
+  return prefs.server?.listenMode === 'network' ? 'network' : 'local';
 }
 
 export function setServerListenMode(listenMode: 'local' | 'network'): void {

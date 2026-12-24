@@ -1,9 +1,26 @@
 import type { IncomingHttpHeaders } from 'node:http';
+import { APICallError, RetryError } from 'ai';
 import { claudeCodeCompactionKind, claudeCodeRequestClass } from './claude-code-compact-prompt.js';
 import { CLAUDE_CODE_BILLING_HEADER_PREFIX } from './oauth/claude-identity.js';
 import { classifyClaudeCodeCompaction, extractClaudeAgentIds, extractClaudeSessionId, type AnthropicRequest } from './sdk-adapter.js';
 import type { FavoriteModel } from './types.js';
 import type { WebFetchRules, WebFetchSource } from './web-tools.js';
+
+export function webFetchAddressAllowed(baseURL?: string): boolean {
+  if (!baseURL) return true;
+  try {
+    return new URL(baseURL).hostname.replace(/\.$/, '') !== 'api.anthropic.com';
+  } catch {
+    return false;
+  }
+}
+
+export function webFetchFailure(err: unknown, status: number, assigned: boolean) {
+  const failure = RetryError.isInstance(err) ? err.lastError : err;
+  const blockedRedirect = assigned && [301, 302, 303, 307, 308].includes(status)
+    && APICallError.isInstance(failure) && failure.responseHeaders?.location !== undefined;
+  return { blockedRedirect, safeError: `WebFetch ${assigned ? 'target ' : ''}request failed (HTTP ${status}).` };
+}
 
 function isPageRequest(body: AnthropicRequest): boolean {
   if (!Array.isArray(body.tools) || body.tools.length || !Array.isArray(body.messages) || body.messages.length !== 1) return false;

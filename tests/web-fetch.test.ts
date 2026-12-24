@@ -1,9 +1,10 @@
 import { select } from '@clack/prompts';
 import { once } from 'node:events';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { makeRouteResolver, resolveCatalogModelAliases } from '../src/catalog.js';
+import * as env from '../src/env.js';
 import * as responses from '../src/oauth/responses-websocket.js';
 import { main } from '../src/cli.js';
 import { savePreferences } from '../src/config.js';
@@ -12,7 +13,9 @@ import { getWebToolsPath } from '../src/paths.js';
 import { emptyRegistry, saveRegistry } from '../src/registry/io.js';
 import { withRegistryWriteLockSync } from '../src/registry/lock.js';
 import { startProxyCatalog, type ProxyRoute } from '../src/proxy.js';
-import { getProxyDebugLogPath } from '../src/trace-log.js';
+import { createGatewayModelCatalog } from '../src/server/models.js';
+import * as router from '../src/server/router.js';
+import { getInferenceRequestLogPath, getProxyDebugLogPath } from '../src/trace-log.js';
 import { WebFetchRouting } from '../src/web-fetch.js';
 import { readWebFetchRules } from '../src/web-tools.js';
 import { post } from './helpers/translated-gateways.js';
@@ -51,6 +54,7 @@ const page = { model: 'reader-chat', messages: [user(text)], tools: [] };
 
 beforeAll(async () => {
   vi.stubEnv('NO_PROXY', '*');
+  vi.stubEnv('CLODEX_CONTEXT_GUARD', 'enforce');
   vi.stubEnv('CLODEX_CLAUDE_MOD', '0');
   vi.stubEnv('CLODEX_CLAUDE_PATH', '/fake/claude');
   const registry = emptyRegistry();
@@ -157,6 +161,34 @@ async function launch(
   }
 }
 
+async function serve(
+  check: (send: Send, url: string, token: string, log: string, diagnostics?: string) => Promise<void>,
+  config: { rules: typeof rules; unknownSource?: typeof fallback.unknownSource } = { rules, ...fallback },
+  args: string[] = [],
+) {
+  deliveries.length = 0;
+  writeFileSync(getWebToolsPath(), JSON.stringify(config));
+  const start = router.startServer;
+  let handle: router.ServerHandle | undefined;
+  const listener = vi.spyOn(router, 'startServer').mockImplementation(async options => {
+    handle = await start({ ...options, port: 0 });
+    return handle;
+  });
+  const exited = main(['server', '--endpoint', '--quick', '--no-discovery', ...args]);
+  try {
+    await Promise.race([vi.waitFor(() => expect(handle).toBeDefined(), { timeout: 10_000 }), exited]);
+    expect(handle).toBeDefined();
+    const { url, port, inferenceLogPath } = handle!;
+    await check((body, headers) => post(port, '/anthropic/v1/messages', JSON.stringify({ max_tokens: 100, ...body }), {
+      'x-api-key': 'test', 'x-claude-code-session-id': session, ...headers,
+    }), `${url}/anthropic`, 'test', inferenceLogPath!, listener.mock.calls[0]![0].webSocketDiagnosticsLogPath);
+  } finally {
+    listener.mockRestore();
+    if (handle) process.emit('SIGINT');
+    expect(await exited).toBe(0);
+  }
+}
+
 async function expectPage(send: Send, recipient: typeof a, headers: Record<string, string> = {}, body: Record<string, unknown> = page) {
   const count = deliveries.length;
   const response = await send(body, headers);
@@ -168,24 +200,131 @@ async function expectPage(send: Send, recipient: typeof a, headers: Record<strin
   return String(JSON.parse(response.text).content[0].text);
 }
 
+it('routes a local server page by the published source alias, not the page model', async () => {
+  await serve(async send => {
+    expect((await send(turn(page.model))).status).toBe(200);
+    await expectPage(send, x, {}, { ...page, model: modelB });
+    const other = { ...agent, 'x-claude-code-session-id': '22222222-2222-4222-8222-222222222222' };
+    expect((await send(turn(modelB), agent)).status).toBe(200);
+    expect((await send(turn(page.model), other)).status).toBe(200);
+    await expectPage(send, y, agent);
+    const stream = await send({ ...page, model: modelB, stream: true }, other);
+    expect(stream.status).toBe(200);
+    expect(stream.text).toContain(`"model":"${modelB}"`);
+    expect(stream.text).toContain(`"text":"${x.providerId}"`);
+    expect(stream.text).toContain('message_stop');
+    expect(deliveries.map(d => d.provider)).toEqual([a.providerId, x.providerId, b.providerId, a.providerId, y.providerId, x.providerId]);
+  });
+});
+
+it.each([true, false])('blocks redirects only for assigned local server pages (reader used first: %s)', async first => {
+  await serve(async (send, _url, _token, log) => {
+    const direct = async () => {
+      redirectNext = true;
+      const response = await send({ ...page, model: 'clodex:custom-x:reader' });
+      expect(response.status).toBe(200);
+      expect(deliveries.splice(0).map(d => d.provider)).toEqual([x.providerId, y.providerId]);
+    };
+    if (first) await direct();
+    expect((await send(turn(page.model))).status).toBe(200);
+    redirectNext = true;
+    const response = await send(page);
+    expect(deliveries.splice(0).map(d => d.provider)).toEqual([a.providerId, x.providerId]);
+    expect(response.status).toBe(502);
+    expect(readFileSync(log, 'utf8').trim().split('\n').at(-1)).toContain('"statusCode":307');
+    expect((await send(turn(modelB))).status).toBe(200);
+    deliveries.length = 0;
+    await direct();
+  }, { rules: rules.slice(0, 1) });
+});
+
+it.each(['selected', 'fallback', 'ordinary'])('keeps page echoes out of local server responses and logs (%s)', async scenario => {
+  vi.stubEnv('CLODEX_LOG_REQUEST_PREVIEW', '1');
+  try {
+    await serve(async (send, _url, _token, log, diagnostics) => {
+      const start = existsSync(log) ? readFileSync(log, 'utf8').length : 0;
+      if (scenario !== 'fallback') await send(turn(scenario === 'selected' ? page.model : modelB));
+      const recipient = scenario === 'selected' ? x : scenario === 'fallback' ? z : a;
+      const count = deliveries.length;
+      for (const stage of ['http', 'early', 'late']) {
+        partialBeforeError = stage === 'late';
+        rejectNext = 'Page-marker Question-marker secret-marker';
+        const response = await send({ ...page, stream: stage !== 'http' });
+        expect(response.status).toBe(stage === 'late' ? 200 : stage === 'early' ? 502 : 400);
+        expect(response.text).toContain(stage === 'late' ? 'event: error' : 'error');
+        expect(response.text).not.toMatch(/Page-marker|Question-marker|secret-marker/);
+      }
+      expect(deliveries.slice(count).map(d => d.provider)).toEqual(Array(3).fill(recipient.providerId));
+      const entries = readFileSync(log, 'utf8').slice(start);
+      expect(entries).toContain(`"provider":"${recipient.providerId}"`);
+      const diagnostic = readFileSync(diagnostics!, 'utf8');
+      expect(diagnostic).toContain(`"provider":"${recipient.providerId}"`);
+      expect(entries + diagnostic).not.toMatch(/Page-marker|Question-marker|secret-marker/);
+      rejectNext = 'ordinary-error';
+      expect((await send(turn(page.model))).status).toBe(400);
+      expect(readFileSync(log, 'utf8').slice(start)).toContain('ordinary-error');
+    }, { rules: rules.slice(0, 1), ...fallback }, ['--ws-diagnostics']);
+  } finally {
+    vi.stubEnv('CLODEX_LOG_REQUEST_PREVIEW', undefined);
+  }
+});
+
+it.each(['custom-a,custom-b,custom-y', 'favorites'])('never replaces an excluded local server reader (--providers %s)', async filter => {
+  const menu = async (url: string) => (await (await fetch(`${url}/v1/models`)).json() as { data: { id: string }[] }).data.map(m => m.id);
+  const masked = 'anthropic-a-motsuc__tahc';
+  await serve(async (send, url) => {
+    expect(await menu(url)).toEqual([masked, 'anthropic-b-motsuc__tahc', 'anthropic-x-motsuc__redaer',
+      'anthropic-y-motsuc__redaer', 'anthropic-z-motsuc__redaer']);
+    await expectPage(send, z);
+    expect((await send(turn(masked))).status).toBe(200);
+    await expectPage(send, x, {}, { ...page, model: masked });
+  });
+  if (filter === 'favorites') savePreferences({ favoriteModels: [a, b, y] });
+  try {
+    await serve(async (send, url) => {
+      const ids = [masked, 'anthropic-b-motsuc__tahc', 'anthropic-y-motsuc__redaer'];
+      expect(await menu(url)).toEqual(ids);
+      expect((await send(page)).status).toBe(400);
+      expect((await send(turn('clodex:custom-a:chat'))).status).toBe(200);
+      expect((await send(page)).status).toBe(400);
+      expect((await send(turn('missing-model'))).status).toBe(400);
+      expect((await send(turn('clodex:custom-x:reader'))).status).toBe(400);
+      expect((await post(Number(new URL(url).port), '/anthropic/v1/messages/count_tokens', JSON.stringify(page), {})).status).toBe(200);
+      expect(deliveries.map(d => d.provider)).toEqual([a.providerId]);
+      expect((await send(turn(modelB))).status).toBe(200);
+      await expectPage(send, y);
+      expect(await menu(url)).toEqual(ids);
+    }, { rules, ...fallback }, ['--providers', filter]);
+  } finally {
+    savePreferences({ favoriteModels: favorites });
+  }
+});
+
+async function bothEndpoints(check: Parameters<typeof launch>[0], config?: Parameters<typeof launch>[1]) {
+  await launch(check, config);
+  await serve(check, config, ['--no-mask-gateway-ids']);
+}
+
 it.each([true, false])('separates identical concurrent pages in either order (agent first: %s)', async first => {
-  await launch(async send => {
-    for (const headers of [agent, { ...agent, 'x-claude-code-request-class': 'subagent' }]) {
-      const calls = [() => send(turn(page.model)), () => send(turn(modelB), headers)];
+  await bothEndpoints(async send => {
+    const billing = [{ type: 'text', text: 'x-anthropic-billing-header: cc_version=2; cc_is_subagent=true;' }];
+    for (const [headers, system] of [[agent], [{ ...agent, 'x-claude-code-request-class': 'subagent' }], [agent, billing]] as const) {
+      const calls = [() => send(turn(page.model)), () => send({ ...turn(modelB), system }, headers)];
       if (first) calls.reverse();
       for (const call of calls) expect((await call()).status).toBe(200);
       const count = deliveries.length;
-      const pages = [() => send(page), () => send(page, headers)];
+      const pages = [() => send(page), () => send({ ...page, system }, headers)];
       if (first) pages.reverse();
       const replies = await Promise.all(pages.map(call => call()));
       expect(replies.map(reply => JSON.parse(reply.text).content[0].text)).toEqual(first ? [y.providerId, x.providerId] : [x.providerId, y.providerId]);
       expect(deliveries.slice(count).map(entry => entry.provider).sort()).toEqual([x.providerId, y.providerId]);
+      for (const entry of deliveries.slice(count)) expect(entry.messages).toEqual([{ role: 'user', content: text }]);
     }
   });
 });
 
 it.each([true, false])('uses the fallback only for unknown sources (configured: %s)', async configured => {
-  await launch(async send => {
+  await bothEndpoints(async send => {
     const unknown = configured ? z : a;
     expect((await send(turn(page.model))).status).toBe(200);
     await expectPage(send, unknown, agent);
@@ -199,7 +338,7 @@ it.each([true, false])('uses the fallback only for unknown sources (configured: 
 
 for (const hints of [true, false]) {
   it.each([true, false])(`only the next turn changes recipients during a switch (hints: ${hints}, second rule: %s)`, async second => {
-    await launch(async send => {
+    await bothEndpoints(async send => {
       const mainHeaders: Record<string, string> = hints ? { 'x-claude-code-request-class': 'main' } : {};
       const aux: Record<string, string> = hints ? { 'x-claude-code-request-class': 'auxiliary' } : {};
       const metadata = { user_id: JSON.stringify({ session_id: session }) };
@@ -230,7 +369,7 @@ for (const hints of [true, false]) {
 }
 
 it('keeps quotes, other tools, probes and compaction off the page route and out of the binding', async () => {
-  await launch(async send => {
+  await bothEndpoints(async send => {
     await send(turn(page.model));
     const normal = [
       { ...page, messages: [user('ordinary')] }, { ...page, messages: [user(`quote: ${text}`)] },
@@ -262,7 +401,7 @@ it.each(['\n', '\r\n'])('ignores a subagent marker after the billing line (%j)',
 for (const hint of ['header', 'billing']) {
   for (const onPage of [true, false]) {
     it.each([true, false])(`keeps the session unreliable after a missing agent ID (${hint}, page: ${onPage}, fallback: %s)`, async configured => {
-      await launch(async send => {
+      await bothEndpoints(async send => {
         const other = { ...agent, 'x-claude-code-session-id': '22222222-2222-4222-8222-222222222222' };
         const headers: Record<string, string> = hint === 'header' ? { 'x-claude-code-request-class': 'subagent' } : {};
         const system = hint === 'billing' ? [{ type: 'text', text: 'x-anthropic-billing-header: cc_version=2; cc_is_subagent=true;' }] : [];
@@ -360,7 +499,7 @@ it('keeps upstream echoes out of stream errors and trace logs', async () => {
 });
 
 it('cancels the chosen upstream and evaluates the next page independently', async () => {
-  await launch(async (send, url, token) => {
+  await bothEndpoints(async (send, url, token) => {
     await send(turn(page.model));
     const controller = new AbortController();
     const closed = new Promise<void>(resolve => { holdNext = resolve; });
@@ -381,7 +520,7 @@ it('cancels the chosen upstream and evaluates the next page independently', asyn
 });
 
 it('returns a provider window refusal without retrying the page elsewhere', async () => {
-  await launch(async send => {
+  await bothEndpoints(async send => {
     await send(turn(page.model));
     rejectNext = 'maximum context length exceeded';
     const response = await send(page);
@@ -415,6 +554,29 @@ async function gateway(target: ProxyRoute, check: (send: Send) => Promise<void>)
   }
 }
 
+async function serverGateway(target: ProxyRoute, check: (send: Send) => Promise<void>) {
+  deliveries.length = 0;
+  writeFileSync(getWebToolsPath(), JSON.stringify({ rules, unknownSource: { webFetch: x } }));
+  const catalog = createGatewayModelCatalog([route(0), route(1), target, route(3)].map(r => ({
+    ...r, id: r.catalogModelId!, name: r.displayName, sourceBackend: r.providerId!, brand: 'Test', isFree: false,
+    modelFormat: r.modelFormat ?? 'openai', apiBaseUrl: r.baseURL, upstreamModelId: r.realModelId,
+    baseUrl: r.upstreamUrl, authRef: 'test:oauth',
+  })), undefined, favorites.map(f => ({ ...f, name: f.providerId })));
+  const credential = vi.spyOn(env, 'resolveProviderCredential').mockImplementation(async (_id, _ref, _env, options) =>
+    target.refreshToken!(options?.rejectedAccessToken));
+  const handle = await router.startServer({ host: '127.0.0.1', port: 0, apiKey: 'test', serverPassword: null,
+    catalog, webFetch: readWebFetchRules(), debugLogPath: getProxyDebugLogPath(), inferenceLogPath: getInferenceRequestLogPath() });
+  try {
+    await check((body, headers) => post(handle.port, '/anthropic/v1/messages', JSON.stringify({ max_tokens: 100, ...body }), {
+      'x-api-key': 'test', 'x-claude-code-session-id': session, ...headers,
+    }));
+  } finally {
+    credential.mockRestore();
+    await handle.close();
+  }
+}
+
+const endpoints = [{ name: 'private', start: gateway }, { name: 'server', start: serverGateway }];
 const processing = { ...page, model: a.providerId };
 
 it.each(['@ai-sdk/openai-compatible', '@ai-sdk/openai'])('keeps the selected page on the private gateway reader after a redirect (%s)', async npm => {
@@ -431,13 +593,55 @@ it.each(['@ai-sdk/openai-compatible', '@ai-sdk/openai'])('keeps the selected pag
   });
 });
 
-it('never selects an Anthropic passthrough route as an explicit or fallback target', async () => {
-  await gateway({ ...route(2), modelFormat: 'anthropic', upstreamUrl: new URL(route(2).baseURL!).origin }, async send => {
+it.each(endpoints)('$name never selects an Anthropic passthrough route as an explicit or fallback target', async ({ start }) => {
+  await start({ ...route(2), modelFormat: 'anthropic', upstreamUrl: new URL(route(2).baseURL!).origin }, async send => {
     expect((await send(processing)).status).toBe(400);
     expect((await send(turn(a.providerId))).status).toBe(200);
     expect((await send(processing)).status).toBe(400);
     expect(deliveries.map(entry => entry.provider)).toEqual([a.providerId]);
   });
+});
+
+it('refuses Anthropic as a local server reader even on a translated route', async () => {
+  const original = globalThis.fetch;
+  const external = vi.fn(async () => new Response('unexpected', { status: 403 }));
+  vi.stubGlobal('fetch', (input: string | URL | Request, init?: RequestInit) =>
+    String(input).startsWith('http://127.0.0.1:') ? original(input, init) : external());
+  try {
+    for (const baseURL of ['https://api.anthropic.com/v1', 'https://API.ANTHROPIC.COM./v1', 'invalid URL']) {
+      await serverGateway({ ...route(2), baseURL }, async send => {
+        expect((await send(processing)).status).toBe(400);
+        expect((await send(turn(a.providerId))).status).toBe(200);
+        expect((await send(processing)).status).toBe(400);
+        expect(deliveries.map(d => d.provider)).toEqual([a.providerId]);
+        expect(external).not.toHaveBeenCalled();
+      });
+    }
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it('binds a passthrough source without logging its page or rewriting the upstream error', async () => {
+  vi.stubEnv('CLODEX_LOG_REQUEST_PREVIEW', '1');
+  try {
+    await serverGateway({ ...route(2), modelFormat: 'anthropic', upstreamUrl: new URL(route(2).baseURL!).origin }, async send => {
+      await send(turn(b.providerId));
+      expect((await send(turn(x.providerId))).status).toBe(200);
+      const log = getInferenceRequestLogPath();
+      const start = readFileSync(log, 'utf8').length;
+      const message = 'Page-marker Question-marker secret-marker';
+      rejectNext = message;
+      const response = await send({ ...processing, model: x.providerId });
+      expect(response).toMatchObject({ status: 400, text: JSON.stringify({ error: { message } }) });
+      expect(deliveries.map(d => d.provider)).toEqual([b.providerId, x.providerId, x.providerId]);
+      const entries = readFileSync(log, 'utf8').slice(start);
+      expect(entries).toContain('"statusCode":400');
+      expect(entries + readFileSync(getProxyDebugLogPath(), 'utf8')).not.toMatch(/Page-marker|Question-marker|secret-marker/);
+    });
+  } finally {
+    vi.stubEnv('CLODEX_LOG_REQUEST_PREVIEW', undefined);
+  }
 });
 
 it('does not inherit an ordinary rule or use the fallback for a Daybreak alias', async () => {
@@ -476,8 +680,8 @@ it('does not inherit an ordinary rule or use the fallback for a Daybreak alias',
   }
 });
 
-it('keeps the previous source when a new turn cannot get its credential', async () => {
-  await gateway({ ...route(2), authType: 'oauth', refreshToken: async () => null }, async send => {
+it.each(endpoints)('$name keeps the previous source when a new turn cannot get its credential', async ({ start }) => {
+  await start({ ...route(2), authType: 'oauth', refreshToken: async () => null }, async send => {
     expect((await send(turn(b.providerId))).status).toBe(200);
     expect((await send(turn(x.providerId))).status).toBe(401);
     await expectPage(send, y, {}, processing);
@@ -493,9 +697,10 @@ it('does not bind a refused turn or let an unauthenticated request taint the ses
   });
 });
 
-it.each([true, false])('enforces the target client and window before dispatch (known: %s)', async known => {
+it.each(endpoints.flatMap(entry => [true, false].map(known => ({ ...entry, known }))))(
+  '$name enforces the target client and window before dispatch (known: $known)', async ({ start, known }) => {
   const refreshToken = vi.fn(async () => 'test');
-  await gateway({ ...route(2), authType: 'oauth', chatGptBackend: 'siwc', refreshToken, contextWindow: 1000 }, async send => {
+  await start({ ...route(2), authType: 'oauth', chatGptBackend: 'siwc', refreshToken, contextWindow: 1000 }, async send => {
     if (known) await send(turn(a.providerId));
     deliveries.length = 0;
     expect((await send(processing)).status).toBe(403);
@@ -505,15 +710,18 @@ it.each([true, false])('enforces the target client and window before dispatch (k
     await expectPage(send, x, client, processing);
     expect(refreshToken).toHaveBeenCalledOnce();
     // A single page has no compactable history, so the guard measures it but does not refuse it.
-    expect(readFileSync(getProxyDebugLogPath(), 'utf8')).toMatch(/context guard: sending a request for custom-x: .*threshold 500\b/);
+    const log = readFileSync(getProxyDebugLogPath(), 'utf8');
+    expect(log).toMatch(start === gateway ? /context guard: sending a request for custom-x: .*threshold 500\b/
+      : /context guard: sending a request for reader: .*threshold 500\b/);
+    expect(log).not.toMatch(/Page-marker|Question-marker/);
   });
 });
 
-it('retries only the chosen OAuth route after a 401 even if another turn arrives', async () => {
+it.each(endpoints)('$name retries only the chosen OAuth route after a 401 even if another turn arrives', async ({ start }) => {
   const refreshToken = vi.fn(async (rejected?: string) => rejected ? 'fresh' : 'expired');
   const original = globalThis.fetch;
   const attempts: { url: string; model: string; authorization: string | null }[] = [];
-  await gateway({ ...route(2), authType: 'oauth', npm: '@ai-sdk/openai', realModelId: 'gpt-3.5-turbo-instruct', refreshToken }, async send => {
+  await start({ ...route(2), authType: 'oauth', npm: '@ai-sdk/openai', realModelId: 'gpt-3.5-turbo-instruct', refreshToken }, async send => {
     await send(turn(a.providerId));
     vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
       if (String(input).startsWith('http://127.0.0.1:')) return original(input, init);

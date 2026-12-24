@@ -1,6 +1,5 @@
 // src/proxy.ts — Local Anthropic-to-OpenAI translation proxy
 // Adapted from cucoleadan/opencode-cowork-proxy (MIT)
-import { APICallError, RetryError } from 'ai';
 import { createServer } from 'node:http';
 import type { ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -60,7 +59,7 @@ import {
   sdkTranslationErrorSignature,
   silenceSdkWarnings,
 } from './sdk-adapter.js';
-import { WebFetchRouting } from './web-fetch.js';
+import { webFetchAddressAllowed, webFetchFailure, WebFetchRouting } from './web-fetch.js';
 import type { WebFetchRules } from './web-tools.js';
 import type { FavoriteModel } from './types.js';
 import { claudeCodeCompactionKind, claudeCodeRequestClass } from './claude-code-compact-prompt.js';
@@ -343,14 +342,7 @@ export function webFetchRoute(routes: ProxyRoute[], byAlias: Map<string, ProxyRo
   const route = routes.find(candidate => candidate.providerId === target.providerId
     && candidate.catalogModelId === target.modelId && candidate.modelFormat !== 'anthropic'
     && lookupRoute(byAlias, candidate.aliasId) === candidate);
-  if (route?.baseURL) {
-    try {
-      if (new URL(route.baseURL).hostname.replace(/\.$/, '') === 'api.anthropic.com') return;
-    } catch {
-      return;
-    }
-  }
-  return route;
+  return webFetchAddressAllowed(route?.baseURL) ? route : undefined;
 }
 
 /** Multi-model proxy: routes each request by body.model to the correct upstream. */
@@ -974,9 +966,6 @@ export async function startProxyCatalog(
           const message = formatUpstreamError(err);
           const details = sdkUpstreamErrorDetails(err);
           const upstreamStatus = details?.statusCode ?? upstreamHttpStatus(err, message);
-          const failure = RetryError.isInstance(err) ? err.lastError : err;
-          const blockedRedirect = target && [301, 302, 303, 307, 308].includes(upstreamStatus)
-            && APICallError.isInstance(failure) && failure.responseHeaders?.location !== undefined;
           // A plan error OpenAI documents as final: no resend here, none by the client.
           const planErrorCode = chatGptPlanTerminalCode(err);
           let refreshFailure: string | undefined;
@@ -1003,7 +992,7 @@ export async function startProxyCatalog(
           );
           const contextLengthExceeded = upstreamStatus === 400
             && isContextLengthExceededError(err, message);
-          const safeError = page ? `WebFetch ${target ? 'target ' : ''}request failed (HTTP ${upstreamStatus}).` : undefined;
+          const { safeError, blockedRedirect } = page ? webFetchFailure(err, upstreamStatus, Boolean(target)) : {};
           const clientMessage = planErrorCode !== undefined
             ? withChatGptPlanErrorHint(safeError ?? message)
             : refreshFailure && !target

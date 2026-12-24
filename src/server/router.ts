@@ -1,7 +1,10 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { isAuthorized } from './auth.js';
+import { webFetchAddressAllowed, webFetchFailure, WebFetchRouting } from '../web-fetch.js';
+import type { WebFetchRules } from '../web-tools.js';
 import {
+  gatewayAliasTarget,
   formatGatewayAnthropicModels,
   formatOpenAIModels,
   gatewayDisplayName,
@@ -87,6 +90,7 @@ export interface ServerOptions {
   apiKey: string;
   serverPassword: string | null;
   catalog: ModelCatalog;
+  webFetch?: WebFetchRules;
   gateway?: GatewayModelOptions;
   /**
    * Saved short alias names (clodex models --alias) accepted as request model
@@ -175,16 +179,17 @@ function auditSdkError(
   model: ServerModelInfo,
   err: unknown,
   message: string,
+  pageFailure?: ReturnType<typeof webFetchFailure>,
 ): { statusCode: number; retryAfterSeconds?: number } {
   const details = sdkUpstreamErrorDetails(err);
   const statusCode = details?.statusCode ?? upstreamHttpStatus(err, message);
-  if (options.inferenceLogPath && statusCode >= 400) {
+  if (options.inferenceLogPath && (statusCode >= 400 || pageFailure?.blockedRedirect)) {
     writeInferenceResponseErrorLog(options.inferenceLogPath, {
       modelId: requestedModelId,
       provider: inferenceProvider(model),
       route: 'translated',
       statusCode,
-      errorContent: details?.errorContent ?? message,
+      errorContent: pageFailure?.safeError ?? details?.errorContent ?? message,
       isRetryable: details?.isRetryable,
       attemptCount: details?.attemptCount,
     });
@@ -209,9 +214,11 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
   const plog = makeServerLog(options.debugLogPath);
   const contextGuard = loadContextGuard(message => plog(message));
 
+  const webFetch = options.webFetch && new WebFetchRouting(options.webFetch);
   const server = createServer((req, res) => {
-    void routeRequest(req, res, options, languageModelCache, plog, contextGuard);
+    void routeRequest(req, res, options, languageModelCache, plog, contextGuard, webFetch);
   });
+  if (webFetch) server.once('close', () => webFetch.close());
 
   const address = await listenTcpServer(server, options.port, options.host);
 
@@ -234,6 +241,7 @@ async function routeRequest(
   modelCache: LanguageModelCache,
   plog: PLog,
   contextGuard: ContextGuard,
+  webFetch?: WebFetchRouting,
 ): Promise<void> {
   try {
     const pathname = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`).pathname;
@@ -275,7 +283,7 @@ async function routeRequest(
     }
 
     if (req.method === 'POST' && pathname === '/anthropic/v1/messages') {
-      await handleAnthropicMessages(req, res, options, modelCache, plog, contextGuard);
+      await handleAnthropicMessages(req, res, options, modelCache, plog, contextGuard, webFetch);
       return;
     }
 
@@ -310,6 +318,7 @@ async function handleAnthropicMessages(
   modelCache: LanguageModelCache,
   plog: PLog,
   contextGuard: ContextGuard,
+  webFetch?: WebFetchRouting,
 ): Promise<void> {
   const clientAbort = watchClientDisconnect(res);
   const body = await readJson(req);
@@ -318,6 +327,9 @@ async function handleAnthropicMessages(
     return;
   }
 
+  const observation = webFetch?.observe(body as AnthropicRequest, req.headers);
+  const target = observation?.target;
+  const page = observation?.page;
   // An agent whose prompt still opens with a model tag was routed by nothing; refuse it before
   // the passthrough/translated split.
   const backstop = tagBackstopRefusal(body, 'messages', req.headers, id => {
@@ -331,9 +343,14 @@ async function handleAnthropicMessages(
     return;
   }
 
-  const model = lookupModel(res, options.catalog, body.model, { endpoint: 'messages', headers: req.headers });
-  if (!model) {
+  const requested = lookupModel(res, options.catalog, body.model, { endpoint: 'messages', headers: req.headers });
+  if (!requested) {
     plog(`model not found: ${body.model}`);
+    return;
+  }
+  const model = target ? gatewayAliasTarget(options.catalog.list(), target) : requested;
+  if (!model || (target && (model.modelFormat !== 'openai' || !webFetchAddressAllowed(model.apiBaseUrl)))) {
+    sendJson(res, 400, { error: { message: 'WebFetch target unavailable. Choose a translated model in the published catalog.' } });
     return;
   }
   if (refuseNonClaudeCodeSiwc(req, res, model, plog)) return;
@@ -383,6 +400,7 @@ async function handleAnthropicMessages(
     const isOAuth = authType === 'oauth';
     const goSessionHeaders = openCodeGoSessionHeaders(model, claudeSessionId);
 
+    observation?.bind?.(model.accessPrograms ? null : { providerId: gatewayProviderId(model), modelId: model.id });
     auditInference(options, {
       requestId,
       modelId: body.model,
@@ -390,7 +408,7 @@ async function handleAnthropicMessages(
       claudeSessionId,
       provider: inferenceProvider(model),
       route: 'passthrough',
-      requestPreview: getLatestMessagePreview(body.messages, body.system),
+      requestPreview: page ? undefined : getLatestMessagePreview(body.messages, body.system),
     });
 
     let effectiveBeta = inboundBeta;
@@ -416,7 +434,7 @@ async function handleAnthropicMessages(
       await relayAnthropicMessages(res, messagesUrl, forwardBody, apiKey, clientWantsStream, {
         inboundBeta: effectiveBeta,
         authType,
-        log: message => plog(message),
+        log: page ? undefined : message => plog(message),
         claudeCodeSessionId,
         extraHeaders: { ...model.headers, ...goSessionHeaders },
         refreshToken,
@@ -435,7 +453,7 @@ async function handleAnthropicMessages(
               provider: inferenceProvider(model),
               route: 'passthrough',
               statusCode,
-              errorContent,
+              errorContent: page ? undefined : errorContent,
             })
           : undefined,
       });
@@ -497,6 +515,7 @@ async function handleAnthropicMessages(
       });
       return;
     }
+    observation?.bind?.(model.accessPrograms ? null : { providerId: gatewayProviderId(model), modelId: model.id });
     auditInference(options, {
       requestId,
       modelId: body.model,
@@ -507,7 +526,7 @@ async function handleAnthropicMessages(
       serviceTier: isOpenAiOAuthRoute(model) ? oauthServiceTier() : undefined,
       provider: inferenceProvider(model),
       route: 'translated',
-      requestPreview: getLatestMessagePreview(body.messages, body.system),
+      requestPreview: page ? undefined : getLatestMessagePreview(body.messages, body.system),
     });
     const npmMaxTools = maxToolsForNpm(model.npm);
     const toolCount = Array.isArray((body as Record<string, unknown>).tools) ? ((body as Record<string, unknown>).tools as unknown[]).length : 0;
@@ -531,7 +550,7 @@ async function handleAnthropicMessages(
         upstreamModelId: upstreamModelId(model),
       },
       maxTools: npmMaxTools,
-      log: plog,
+      log: page ? undefined : plog,
     });
     const goSdkSessionHeaders = openCodeGoSessionHeaders(model, claudeSessionId);
     if (goSdkSessionHeaders) params.headers = { ...params.headers, ...goSdkSessionHeaders };
@@ -539,7 +558,7 @@ async function handleAnthropicMessages(
     // Use the display name in the response model field when masking is on — Claude
     // Desktop shows the response model field in its status bar chip, so this surfaces
     // human-readable names ("Grok 4.3 (xAI)") instead of the reversed gateway IDs.
-    const responseModelId = getResponseModelId(body.model, model, options);
+    const responseModelId = target ? body.model : getResponseModelId(body.model, model, options);
 
     plog(() => `sdk npm=${model.npm} upstream=${upstreamModelId(model)} responseModel=${responseModelId} stream=${clientWantsStream}`);
 
@@ -553,6 +572,7 @@ async function handleAnthropicMessages(
           model.apiBaseUrl,
           apiKey,
           options.webSocketDiagnosticsLogPath,
+          Boolean(target),
         );
         if (clientWantsStream) {
           const writeStreamChunk = (chunk: string) => {
@@ -615,20 +635,22 @@ async function handleAnthropicMessages(
           plog('sdk oauth credential replaced after 401; retrying once');
           continue;
         }
-        const { statusCode: status, retryAfterSeconds } = auditSdkError(options, body.model, model, err, message);
+        const failure = page ? webFetchFailure(err, candidateStatus, Boolean(target)) : undefined;
+        const safeError = failure?.safeError;
+        const { statusCode: status, retryAfterSeconds } = auditSdkError(options, body.model, model, err, message, failure);
         const contextLengthExceeded = status === 400
           && isContextLengthExceededError(err, message);
         const clientMessage = planErrorCode !== undefined
-          ? withChatGptPlanErrorHint(message)
-          : refreshFailure
-            ? `${message} — OAuth credential is unavailable: ${refreshFailure}`
+          ? withChatGptPlanErrorHint(safeError ?? message)
+          : refreshFailure && !target
+            ? `${safeError ?? message} — OAuth credential is unavailable: ${refreshFailure}`
             : contextLengthExceeded
               ? anthropicPromptTooLongMessage(
                   body,
                   resolveContextWindow(upstreamModelId(model), model.contextWindow),
                 )
-              : message;
-        plog(`sdk error npm=${model.npm} upstream=${upstreamModelId(model)}: ${message}`);
+              : safeError ?? message;
+        plog(safeError ?? `sdk error npm=${model.npm} upstream=${upstreamModelId(model)}: ${message}`);
         if (!res.headersSent) {
           if (contextLengthExceeded) {
             sendJson(res, 400, {
@@ -639,7 +661,7 @@ async function handleAnthropicMessages(
           } else {
             if (planErrorCode !== undefined) res.setHeader('x-should-retry', 'false');
             else if (retryAfterSeconds !== undefined) res.setHeader('retry-after', String(retryAfterSeconds));
-            sendJson(res, status === 500 ? 502 : status, { error: { message: clientMessage } });
+            sendJson(res, status === 500 || failure?.blockedRedirect ? 502 : status, { error: { message: clientMessage } });
           }
         } else {
           const errorType = anthropicErrorType(status, details?.transportCode);
@@ -1033,6 +1055,7 @@ async function getOrInitLanguageModel(
   baseURL: string | undefined,
   apiKey: string,
   webSocketDiagnosticsLogPath?: string,
+  refuseRedirects = false,
 ): Promise<LanguageModel> {
   // A Daybreak alias and its plain target share every other field, so without
   // the program here whichever is asked for first decides what both send.
@@ -1043,6 +1066,7 @@ async function getOrInitLanguageModel(
     npm,
     baseURL ?? '',
     model.accessPrograms?.cyber ?? '',
+    refuseRedirects,
   ].join('\x1f');
   let cached = modelCache.get(cacheKey);
   if (!cached || cached.apiKey !== apiKey) {
@@ -1060,6 +1084,7 @@ async function getOrInitLanguageModel(
       preferWebSockets: model.preferWebSockets,
       compatibility: model.compatibility,
       accessPrograms: model.accessPrograms,
+      ...(refuseRedirects ? { refuseRedirects } : {}),
       onWebSocketDiagnostic: webSocketDiagnosticsLogPath
         ? event => writeWebSocketDiagnosticLog(webSocketDiagnosticsLogPath, event)
         : undefined,

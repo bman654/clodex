@@ -130,10 +130,12 @@ it('reports the invalid field even when its value is nested too deeply to string
   expect(await refusal(['claude'])).toContain('web-tools.json: rules[0]:');
 });
 
-it('keeps a literal models/ prefix inside a catalog ID distinct', async () => {
-  const second = { ...rule, source: { ...source, modelId: 'models/model-a' } };
+it('keeps a literal models/ prefix inside a catalog ID distinct', () => {
+  const second = { source: { ...source, modelId: 'models/model-a' }, webFetch: source };
   writeFileSync(file, JSON.stringify({ rules: [rule, second] }));
-  expect(await refusal(['server', '--endpoint'])).toContain('not supported by this launch');
+  const rules = readWebFetchRules();
+  expect(rules?.targetFor(source)).toEqual(webFetch);
+  expect(rules?.targetFor(second.source)).toEqual(source);
 });
 
 it('previews proxy rules without saving a mode or requiring preferences', async () => {

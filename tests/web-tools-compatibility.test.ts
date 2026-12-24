@@ -10,6 +10,7 @@ import { ensureHttpProxyCertificates } from '../src/http-proxy/ca.js';
 import * as proxy from '../src/http-proxy/server.js';
 import { launchClaude } from '../src/launch.js';
 import { getConfigPath, getWebToolsPath } from '../src/paths.js';
+import { refreshModelsDevCacheAsync } from '../src/registry/models-dev.js';
 import { emptyRegistry, saveRegistry } from '../src/registry/io.js';
 import { withRegistryWriteLockSync } from '../src/registry/lock.js';
 import * as router from '../src/server/router.js';
@@ -18,11 +19,14 @@ import { post, postThroughMitm } from './helpers/translated-gateways.js';
 
 const savePassword = vi.hoisted(() => vi.fn());
 vi.mock('@napi-rs/keyring', () => ({ Entry: class { setPassword = savePassword; } }));
+const wizard = vi.hoisted(() => ({ favorites: vi.fn(async () => true), mask: vi.fn(async (): Promise<boolean | null> => null), listen: vi.fn() }));
+vi.mock('../src/server/provider-select.js', () => ({ selectServerProviders: async () => ['openai'] }));
 vi.mock('../src/server/prompts.js', async original => ({
   ...await original<typeof import('../src/server/prompts.js')>(),
   askServerStartMode: async () => 'configure',
-  askFavoritesOnly: async () => true,
-  askMaskGatewayIds: async () => null,
+  askFavoritesOnly: wizard.favorites,
+  askMaskGatewayIds: wizard.mask,
+  askListenMode: wizard.listen,
 }));
 vi.mock('../src/launch.js', async original => ({
   ...await original<typeof import('../src/launch.js')>(),
@@ -166,8 +170,8 @@ it.each(['wizard', 'password', 'model'])('checks rules before saving the %s', as
   try {
     Object.defineProperty(process.stdin, 'isTTY', { value: scenario === 'wizard', configurable: true });
     writeFileSync(getConfigPath(), original);
-    // Private gateways accept valid rules; a malformed target must still stop the launch before saving.
-    const webFetch = scenario === 'model' ? {} : { providerId: 'other', modelId: 'model-b' };
+    // Local gateways accept valid rules; a malformed target must still stop the launch before saving.
+    const webFetch = scenario === 'password' ? { providerId: 'other', modelId: 'model-b' } : {};
     writeFileSync(getWebToolsPath(), JSON.stringify({ rules: [{ source: model, webFetch }] }));
     savePassword.mockClear();
     vi.mocked(launchClaude).mockClear().mockResolvedValue(0);
@@ -184,6 +188,62 @@ it.each(['wizard', 'password', 'model'])('checks rules before saving the %s', as
     if (scenario === 'password') expect(savePassword).toHaveBeenCalledWith('fake-password');
     if (scenario === 'model') expect(prefs.lastModel).toBe(model.modelId);
   } finally {
+    writeFileSync(getConfigPath(), saved);
+    if (previous) Object.defineProperty(process.stdin, 'isTTY', previous);
+    else delete (process.stdin as { isTTY?: boolean }).isTTY;
+  }
+});
+
+it('does not publish a wider catalog if the saved filters become unreadable during startup', async () => {
+  const saved = readFileSync(getConfigPath());
+  try {
+    writeFileSync(getConfigPath(), JSON.stringify({ server: { exposedProviders: ['other'] } }));
+    writeFileSync(getWebToolsPath(), JSON.stringify({ rules: [{ source: model, webFetch: model }] }));
+    vi.mocked(refreshModelsDevCacheAsync).mockImplementationOnce(() => { writeFileSync(getConfigPath(), '{'); });
+    const exited = main(['server', '--endpoint', '--quick', '--no-discovery']);
+    await Promise.race([vi.waitFor(() => expect(serverPort).toBeDefined()), exited]);
+    if (serverPort) process.emit('SIGINT');
+    expect(await exited).toBe(1);
+    expect(serverPort).toBeUndefined();
+    expect(readFileSync(getConfigPath(), 'utf8')).toBe('{');
+  } finally {
+    writeFileSync(getConfigPath(), saved);
+  }
+});
+
+it.each(['cancel', 'network', 'damaged', 'local', 'providers'])('checks the local server wizard before saving settings (%s)', async scenario => {
+  const previous = Object.getOwnPropertyDescriptor(process.stdin, 'isTTY');
+  const saved = readFileSync(getConfigPath());
+  const original = JSON.stringify({ server: { savedPassword: 'fake-password', listenMode: scenario === 'local' ? 'network' : 'local' }, keep: true });
+  try {
+    Object.defineProperty(process.stdin, 'isTTY', { value: true, configurable: true });
+    writeFileSync(getWebToolsPath(), JSON.stringify({ rules: [{ source: model, webFetch: model }] }));
+    writeFileSync(getConfigPath(), original);
+    savePassword.mockClear();
+    if (scenario === 'providers') wizard.favorites.mockImplementationOnce(async () => {
+      Object.defineProperty(process.stdin, 'isTTY', { value: false, configurable: true });
+      return false;
+    });
+    if (scenario !== 'cancel' && scenario !== 'providers') {
+      wizard.mask.mockResolvedValueOnce(false);
+      wizard.listen.mockImplementationOnce(async () => {
+        Object.defineProperty(process.stdin, 'isTTY', { value: false, configurable: true });
+        if (scenario === 'damaged') writeFileSync(getConfigPath(), '{');
+        return scenario === 'network' ? 'network' : 'local';
+      });
+    }
+    const result = await main(['server', '--endpoint', '--save-mode']);
+    expect(result).toBe(scenario === 'cancel' || scenario === 'providers' ? 0 : 1);
+    expect(savePassword).not.toHaveBeenCalled();
+    const contents = readFileSync(getConfigPath(), 'utf8');
+    if (scenario === 'local') {
+      // No favorites: the wizard saves its choices, then the empty catalog stops startup.
+      expect(JSON.parse(contents)).toEqual({ serverBridgeMode: 'endpoint', keep: true,
+        server: { savedPassword: 'fake-password', favoritesOnly: true, maskGatewayIds: false, listenMode: 'local' } });
+    } else expect(contents).toBe(scenario === 'damaged' ? '{' : original);
+  } finally {
+    wizard.mask.mockReset().mockResolvedValue(null);
+    wizard.listen.mockReset();
     writeFileSync(getConfigPath(), saved);
     if (previous) Object.defineProperty(process.stdin, 'isTTY', previous);
     else delete (process.stdin as { isTTY?: boolean }).isTTY;

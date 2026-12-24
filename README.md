@@ -467,7 +467,6 @@ Refusals are noted in the `--trace` debug log only.
 
 Choose which model processes a page without switching the conversation. Leave `web-tools.json`
 absent or use `{}` or `{"rules":[]}` for the usual behavior, including on OpenAI models.
-Active rules still stop `clodex server --endpoint` before the server starts.
 
 **Proxy (`clodex claude --proxy` and `clodex server --proxy`).** Both native Claude and
 Clodex models can have rules. The proxy chooses an available favorite based on the model
@@ -480,7 +479,14 @@ Claude Code credentials. A rule does not prevent other traffic to Anthropic. Wit
 as favorites and select the Favorites Catalog at launch. An explicit single-model launch
 serves only that model, even with other favorites.
 
-In both modes, targets must be available translated models, not Anthropic passthrough routes.
+**Local server (`clodex server --endpoint --listen local`).** For `/anthropic/v1/messages`,
+use the connection and model IDs from the server's catalog, not a masked name or alias in
+`web-tools.json`. Clients can still use those names. Provider and favorites filters apply to
+both the conversation and the page reader, including the fallback. Rules never publish extra
+models. Network listening with active rules is not supported.
+
+Targets must be available translated models, not Anthropic passthrough routes or connections
+to `api.anthropic.com`.
 A missing, denied or failing target returns an error instead of sending the page elsewhere.
 
 Clodex uses the last recognized conversation turn for each session and agent, not the model

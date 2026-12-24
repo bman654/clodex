@@ -40,7 +40,7 @@ import {
   singleModelAliases,
   singleModelSdkRoute,
 } from './catalog.js';
-import { endpointServerAnswersModelId, runServerCommand } from './server/index.js';
+import { endpointServerAnswersModelId, runServerCommand, shouldUseQuickServerMode } from './server/index.js';
 import { loadPreferences, savePreferences, recordLaunchSelection, resolveBridgeMode } from './config.js';
 import {
   checkedLaunchPreferences, directWebFetchError, readWebFetchPreferences, readWebFetchRules,
@@ -2008,6 +2008,17 @@ export async function runClaudeCommand(parsed: ParsedArgs, checked?: CheckedEndp
   return exitCode;
 }
 
+function serverRunOptions(parsed: ParsedArgs) {
+  return {
+    quick: parsed.serverQuick,
+    listenMode: parsed.serverListenMode,
+    providersMode: parsed.serverProvidersMode,
+    providerIds: parsed.serverProviderIds,
+    maskGatewayIds: parsed.serverMaskGatewayIds,
+    password: parsed.serverPassword,
+  };
+}
+
 export async function main(args: string[] = process.argv.slice(2)): Promise<number> {
   // Pin clodex's fetch calls to HTTP/1.1 so Node 26 cannot retain a destroyed
   // HTTP/2 session, while still honoring HTTP_PROXY/HTTPS_PROXY/NO_PROXY.
@@ -2024,13 +2035,18 @@ export async function main(args: string[] = process.argv.slice(2)): Promise<numb
 
   // Both launch paths can save preferences before they start a gateway.
   let checked: CheckedEndpointLaunch | undefined;
-  let proxyRules: WebFetchRules | undefined;
+  let gatewayRules: WebFetchRules | undefined;
   if ((parsed.command === 'claude' || parsed.command === 'server') && !parsed.showHelp && !parsed.showVersion) {
     try {
       const rules = readWebFetchRules();
-      if (rules && resolveBridgeMode(parsed.command, parsed.bridgeMode) === 'proxy') {
-        parsed.bridgeMode = 'proxy';
-        proxyRules = rules;
+      const mode = rules && resolveBridgeMode(parsed.command, parsed.bridgeMode);
+      if (rules && (mode === 'proxy' || parsed.command === 'server')) {
+        if (mode !== 'proxy' && shouldUseQuickServerMode(serverRunOptions(parsed))
+          && (parsed.serverListenMode ?? loadPreferences().server?.listenMode) === 'network') {
+          throw new WebToolsConfigError(unsupportedWebToolsLaunch(rules));
+        }
+        parsed.bridgeMode = mode;
+        gatewayRules = rules;
       } else if (rules) {
         const result = webFetchPreflight(parsed, rules);
         if (typeof result === 'string') {
@@ -2063,7 +2079,7 @@ export async function main(args: string[] = process.argv.slice(2)): Promise<numb
     if (!parsed.contextSave) setSessionContextStops(sessionStopsFrom(contextAssignments));
   }
 
-  if (!parsed.showVersion && !checked && !(proxyRules && parsed.dryRun)) {
+  if (!parsed.showVersion && !checked && !(gatewayRules && parsed.dryRun)) {
     refreshModelsDevCacheAsync();
   }
 
@@ -2085,17 +2101,14 @@ export async function main(args: string[] = process.argv.slice(2)): Promise<numb
       printHelp(serverHelpText());
       return 0;
     }
-    const bridgeMode = launchBridgeMode('server', parsed, proxyRules);
+    const checkedEndpoint = gatewayRules && parsed.bridgeMode === 'endpoint';
+    const bridgeMode = checkedEndpoint ? 'endpoint' : launchBridgeMode('server', parsed, gatewayRules);
     if (!bridgeMode) return 1;
     return runServerCommand({
       httpProxy: bridgeMode === 'proxy',
-      ...(proxyRules ? { webFetch: proxyRules } : {}),
-      quick: parsed.serverQuick,
-      listenMode: parsed.serverListenMode,
-      providersMode: parsed.serverProvidersMode,
-      providerIds: parsed.serverProviderIds,
-      maskGatewayIds: parsed.serverMaskGatewayIds,
-      password: parsed.serverPassword,
+      ...(gatewayRules ? { webFetch: gatewayRules } : {}),
+      ...(checkedEndpoint && parsed.saveBridgeMode ? { saveEndpointMode: true } : {}),
+      ...serverRunOptions(parsed),
       wsDiagnostics: parsed.serverWsDiagnostics,
       port: parsed.serverPort,
       noDiscovery: parsed.serverNoDiscovery,
@@ -2181,7 +2194,7 @@ export async function main(args: string[] = process.argv.slice(2)): Promise<numb
   // silent.
   if (contextAssignments.length > 0) {
     let registry = checked?.registry;
-    if (proxyRules && parsed.dryRun) {
+    if (gatewayRules && parsed.dryRun) {
       try {
         registry = loadRegistryStrict();
       } catch {
@@ -2199,7 +2212,7 @@ export async function main(args: string[] = process.argv.slice(2)): Promise<numb
     if (code !== 0) return code;
   }
 
-  return runClaudeCommand(parsed, checked, proxyRules);
+  return runClaudeCommand(parsed, checked, gatewayRules);
 }
 
 function isCliEntryPoint(): boolean {
