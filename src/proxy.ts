@@ -645,7 +645,7 @@ export async function startProxyCatalog(
       if (route.authType === 'oauth' && route.refreshToken) {
         try {
           const current = await route.refreshToken();
-          if (clientDisconnected(clientAbort.signal)) return;
+          if (observation && clientDisconnected(clientAbort.signal)) return;
           if (!current) throw new Error('credential is missing');
           apiKey = current;
           route.apiKey = current;

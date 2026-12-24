@@ -1576,7 +1576,7 @@ async function prepareClaudeClient(parsed: ParsedArgs, claudeArgs: string[], age
   }
 
   const bridgeMode = launchBridgeMode('claude', parsed, proxyRules);
-  if (!bridgeMode) return;
+  if (bridgeMode === undefined) return;
   // Checking a patch can migrate the registry even when no patch is applied.
   if (proxyRules && dryRun) return { bridgeMode, mod: null, claudeVersion: null };
 
@@ -2114,7 +2114,7 @@ export async function main(args: string[] = process.argv.slice(2)): Promise<numb
     }
     const checkedEndpoint = gatewayRules && parsed.bridgeMode === 'endpoint';
     const bridgeMode = checkedEndpoint ? 'endpoint' : launchBridgeMode('server', parsed, gatewayRules);
-    if (!bridgeMode) return 1;
+    if (bridgeMode === undefined) return 1;
     return runServerCommand({
       httpProxy: bridgeMode === 'proxy',
       ...(gatewayRules ? { webFetch: gatewayRules } : {}),

@@ -341,6 +341,35 @@ it.each(['cancel', 'network', 'damaged', 'local', 'providers'])('checks the serv
   }
 });
 
+it.each(['claude', 'server'])('keeps the endpoint for an empty saved %s mode without rules', async command => {
+  const saved = readFileSync(getConfigPath());
+  try {
+    writeFileSync(getConfigPath(), JSON.stringify({ [command + 'BridgeMode']: '' }));
+    if (command === 'claude') {
+      vi.mocked(launchClaude).mockImplementationOnce(async env => {
+        await checkRoutes(Number(new URL(env.ANTHROPIC_BASE_URL!).port), '--endpoint', env.ANTHROPIC_API_KEY);
+        return 0;
+      });
+      expect(await main(['claude', '--provider', model.providerId, '--model', model.modelId])).toBe(0);
+    } else {
+      const exited = main(['server', '--quick', '--no-discovery', '--no-mask-gateway-ids']);
+      try {
+        await Promise.race([exited, vi.waitFor(() => expect(serverPort ?? proxyPort).toBeDefined(), { timeout: 10_000 })]);
+        expect(serverPort).toBeDefined();
+        await checkRoutes(serverPort!, '--endpoint');
+      } finally {
+        if (serverPort ?? proxyPort) process.emit('SIGINT');
+        expect(await exited).toBe(0);
+      }
+    }
+    expect(upstream.received).toHaveLength(1);
+    expect(existsSync(getWebToolsPath())).toBe(false);
+  } finally {
+    vi.mocked(launchClaude).mockReset();
+    writeFileSync(getConfigPath(), saved);
+  }
+}, 30_000);
+
 for (const contents of [undefined, '{}', '{"rules":[]}']) {
   const setting = contents ? `with ${contents}` : 'without a rules file';
   it.each([

@@ -515,7 +515,7 @@ async function handleAnthropicMessages(
       });
       return;
     }
-    if (clientDisconnected(clientAbort.signal)) return;
+    if (observation && clientDisconnected(clientAbort.signal)) return;
     observation?.bind?.(model.accessPrograms ? null : { providerId: gatewayProviderId(model), modelId: model.id });
     auditInference(options, {
       requestId,
