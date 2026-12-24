@@ -40,7 +40,7 @@ import {
   singleModelAliases,
   singleModelSdkRoute,
 } from './catalog.js';
-import { endpointServerAnswersModelId, runServerCommand, shouldUseQuickServerMode } from './server/index.js';
+import { endpointServerAnswersModelId, runServerCommand } from './server/index.js';
 import { loadPreferences, savePreferences, recordLaunchSelection, resolveBridgeMode } from './config.js';
 import {
   checkedLaunchPreferences, directWebFetchError, readWebFetchPreferences, readWebFetchRules,
@@ -2041,10 +2041,6 @@ export async function main(args: string[] = process.argv.slice(2)): Promise<numb
       const rules = readWebFetchRules();
       const mode = rules && resolveBridgeMode(parsed.command, parsed.bridgeMode);
       if (rules && (mode === 'proxy' || parsed.command === 'server')) {
-        if (mode !== 'proxy' && shouldUseQuickServerMode(serverRunOptions(parsed))
-          && (parsed.serverListenMode ?? loadPreferences().server?.listenMode) === 'network') {
-          throw new WebToolsConfigError(unsupportedWebToolsLaunch(rules));
-        }
         parsed.bridgeMode = mode;
         gatewayRules = rules;
       } else if (rules) {

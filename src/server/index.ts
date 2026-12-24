@@ -54,7 +54,7 @@ import {
 } from './catalog-filter.js';
 import { selectServerProviders, type ServerProviderOption } from './provider-select.js';
 import { runHttpProxyServerCommand } from '../http-proxy/index.js';
-import { readWebFetchPreferences, unsupportedWebToolsLaunch, WebToolsConfigError, type WebFetchRules } from '../web-tools.js';
+import { readWebFetchPreferences, WebToolsConfigError, type WebFetchRules } from '../web-tools.js';
 import {
   isDiscoveryDisabled,
   registerServerRuntimeState,
@@ -223,10 +223,11 @@ function waitForShutdown(): Promise<void> {
 
 async function getServerPasswordForMode(
   mode: 'local' | 'network',
+  read?: typeof readWebFetchPreferences,
 ): Promise<{ password: string | null; wasSaved: boolean } | undefined> {
   if (mode === 'local') return { password: null, wasSaved: false };
 
-  const savedPassword = await getSavedServerPassword();
+  const savedPassword = await getSavedServerPassword(read);
   let serverPassword: string | null = null;
   let wasSaved = false;
 
@@ -249,7 +250,7 @@ async function getServerPasswordForMode(
     const savePassword = await askSaveServerPassword();
     if (savePassword === null) return undefined;
     if (savePassword) {
-      await setSavedServerPassword(serverPassword);
+      await setSavedServerPassword(serverPassword, read);
       wasSaved = true;
     }
   }
@@ -260,13 +261,14 @@ async function getServerPasswordForMode(
 async function getServerPasswordForQuickMode(
   mode: 'local' | 'network',
   passwordOverride?: string,
+  read?: typeof readWebFetchPreferences,
 ): Promise<{ password: string | null; wasSaved: boolean } | undefined> {
   if (mode === 'local') return { password: null, wasSaved: false };
 
   const trimmedOverride = passwordOverride?.trim();
   if (trimmedOverride) return { password: trimmedOverride, wasSaved: false };
 
-  const savedPassword = await getSavedServerPassword();
+  const savedPassword = await getSavedServerPassword(read);
   if (savedPassword) return { password: savedPassword, wasSaved: true };
 
   p.log.error('Network server quick-start needs a saved server password or `--password <value>`.');
@@ -310,7 +312,7 @@ function applyServerRunOverrides(config: ServerRunConfig, options: ServerCommand
   return next;
 }
 
-export function shouldUseQuickServerMode(options: ServerCommandOptions): boolean {
+function shouldUseQuickServerMode(options: ServerCommandOptions): boolean {
   return Boolean(options.quick || hasServerRunOverrides(options) || !process.stdin.isTTY);
 }
 
@@ -395,26 +397,24 @@ export async function runServerCommand(options: ServerCommandOptions = {}): Prom
 
   let runConfig: ServerRunConfig;
   let checked: ReturnType<typeof loadPreferences> | undefined;
+  let pwResult: Awaited<ReturnType<typeof getServerPasswordForMode>>;
   try {
+    const read = options.webFetch ? readWebFetchPreferences : undefined;
     // A damaged file must not turn a restricted catalog into an unrestricted one.
-    if (options.webFetch && !setup) checked = readWebFetchPreferences(getConfigPath());
+    if (read && !setup) checked = read(getConfigPath());
     runConfig = setup ?? applyServerRunOverrides(savedServerRunConfig(checked), options);
-    if (options.webFetch && runConfig.listenMode === 'network') {
-      p.log.error(unsupportedWebToolsLaunch(options.webFetch));
-      return 1;
-    }
-    if (options.webFetch && (setup || options.saveEndpointMode)) {
-      const saved = saveEndpointServerLaunch(setup, Boolean(options.saveEndpointMode), readWebFetchPreferences);
+    if (read && (setup || options.saveEndpointMode)) {
+      const saved = saveEndpointServerLaunch(setup, Boolean(options.saveEndpointMode), read);
       checked ??= saved;
     }
+    pwResult = configure
+      ? await getServerPasswordForMode(runConfig.listenMode, read)
+      : await getServerPasswordForQuickMode(runConfig.listenMode, options.password, read);
   } catch (error) {
     if (!(error instanceof WebToolsConfigError)) throw error;
     p.log.error(error.message);
     return 1;
   }
-  const pwResult = configure
-    ? await getServerPasswordForMode(runConfig.listenMode)
-    : await getServerPasswordForQuickMode(runConfig.listenMode, options.password);
   if (pwResult === undefined) return configure ? 0 : 1;
   const { password: serverPassword, wasSaved: passwordWasSaved } = pwResult;
 

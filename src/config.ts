@@ -61,10 +61,11 @@ async function updateConfigAsync<T>(
   mutate: (
     config: UserPreferences,
   ) => Promise<AsyncConfigUpdate<T>> | AsyncConfigUpdate<T>,
+  read = readJsonFile,
 ): Promise<T> {
   const configPath = getConfigPath();
   return withRegistryWriteLock(async () => {
-    const config = readJsonFile(configPath) ?? {};
+    const config = read(configPath) ?? {};
     const update = await mutate(config);
     if (update.write) writeConfig(config);
     return update.result;
@@ -188,9 +189,9 @@ async function getServerPasswordKeyring(): Promise<any | null> {
   }
 }
 
-export async function getSavedServerPassword(): Promise<string | null> {
+export async function getSavedServerPassword(read = readJsonFile): Promise<string | null> {
   const keyring = await getServerPasswordKeyring();
-  if (!keyring) return readConfig().server?.savedPassword ?? null;
+  if (!keyring) return read(getConfigPath())?.server?.savedPassword ?? null;
 
   const savedPassword = await updateConfigAsync(async config => {
     const server = config.server;
@@ -205,7 +206,7 @@ export async function getSavedServerPassword(): Promise<string | null> {
       // Fallback: keep in config.json if keyring fails
       return { result: password, write: false };
     }
-  });
+  }, read);
   if (savedPassword) return savedPassword;
 
   try {
@@ -215,23 +216,27 @@ export async function getSavedServerPassword(): Promise<string | null> {
   }
 }
 
-export async function setSavedServerPassword(password: string): Promise<void> {
+export async function setSavedServerPassword(password: string, read?: (path: string) => UserPreferences): Promise<void> {
   const keyring = await getServerPasswordKeyring();
-  if (keyring) {
+  const saveToKeyring = async () => {
+    if (!keyring) return false;
     try {
       await keyring.setPassword(password);
-      return;
+      return true;
     } catch {
-      // Fallback
+      return false;
     }
-  }
-  await updateConfigAsync(config => {
+  };
+  // Only a checked launch needs the config lock before touching the keyring.
+  if (!read && await saveToKeyring()) return;
+  await updateConfigAsync(async config => {
+    if (read && await saveToKeyring()) return { result: undefined, write: false };
     config.server = {
       ...(config.server ?? {}),
       savedPassword: password,
     };
     return { result: undefined, write: true };
-  });
+  }, read);
 }
 
 export async function clearSavedServerPassword(): Promise<void> {

@@ -83,15 +83,20 @@ async function refusal(args: string[]): Promise<string> {
   return error;
 }
 
-it.each([
-  ['claude', '--endpoint', { rules: [rule] }],
-  ['server', '--endpoint', { rules: [rule, direct], unknownSource: { webFetch } }],
-] as const)('stops %s %s with active rules before saving or starting', async (command, mode, rules) => {
-  writeFileSync(file, JSON.stringify(rules));
+it('stops an unavailable Claude endpoint before saving or starting with active rules', async () => {
+  writeFileSync(file, JSON.stringify({ rules: [rule] }));
   const saved = '{"server":{"savedPassword":"private-marker","listenMode":"network"}}';
   writeFileSync(getConfigPath(), saved);
-  const error = await refusal([command, mode, '--save-mode']);
+  const error = await refusal(['claude', '--endpoint', '--save-mode']);
   expect(error).toMatch(/web-tools\.json.*(?:rules|unknownSource).*not supported.*remove/i);
+  expect(readFileSync(getConfigPath(), 'utf8')).toBe(saved);
+});
+
+it('rejects network trust flags before saving a mode or migrating the saved password', async () => {
+  writeFileSync(file, JSON.stringify({ rules: [rule, direct], unknownSource: { webFetch }, trustNetworkClients: true }));
+  const saved = '{"server":{"savedPassword":"private-marker","listenMode":"network"}}';
+  writeFileSync(getConfigPath(), saved);
+  expect(await refusal(['server', '--endpoint', '--save-mode'])).toMatch(/web-tools\.json.*unexpected field/i);
   expect(readFileSync(getConfigPath(), 'utf8')).toBe(saved);
 });
 

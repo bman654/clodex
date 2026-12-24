@@ -187,12 +187,14 @@ The Codex sign-in and every other provider are untouched by this section.
 and `/openai/v1` (via `src/openai-adapter.ts`). Wizard/quick-start settings persist to config;
 network mode requires a password; default port 17645 (`--port` overrides).
 
-With active WebFetch rules, the local endpoint server resolves the incoming name as usual,
-then selects a reader by exact provider and model from the filtered catalog. Only translated
-models outside `api.anthropic.com` can be selected. Assigned requests echo the incoming name even under masking and
-do not follow redirects; the server caches their SDK clients separately. Network mode with
-rules is refused before password handling. The wizard defers its settings until the listen
-mode is known and rechecks preferences under the write lock.
+With active WebFetch rules, both local and network endpoint servers check access before
+observing the session and agent. These client-supplied IDs separate turns, not users. The
+server resolves the incoming name as usual, then selects a reader by exact provider and model
+from the filtered catalog. Only translated models outside `api.anthropic.com` can be selected.
+Assigned requests echo the incoming name even under masking and do not follow redirects;
+the server caches their SDK clients separately. The wizard defers its settings until the
+listen mode is known. Settings writes, password migration and password saves recheck
+preferences under the config lock.
 
 Every inference and count_tokens request builds a client-disconnect controller (`watchClientDisconnect`
 in `src/http-utils.ts`, shared with `src/proxy.ts`) and passes its signal to the upstream call — the

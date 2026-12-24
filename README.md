@@ -479,11 +479,16 @@ Claude Code credentials. A rule does not prevent other traffic to Anthropic. Wit
 as favorites and select the Favorites Catalog at launch. An explicit single-model launch
 serves only that model, even with other favorites.
 
-**Local server (`clodex server --endpoint --listen local`).** For `/anthropic/v1/messages`,
+**Server (`clodex server --endpoint`, local or network).** For `/anthropic/v1/messages`,
 use the connection and model IDs from the server's catalog, not a masked name or alias in
 `web-tools.json`. Clients can still use those names. Provider and favorites filters apply to
 both the conversation and the page reader, including the fallback. Rules never publish extra
-models. Network listening with active rules is not supported.
+models.
+
+With `--listen network`, the server checks its usual password before a request can select
+or change a page reader. The same agent ID in different sessions can use different readers.
+Session and agent IDs come from clients, not from authentication: clients sharing the password
+and the same IDs can change each other's reader. Share the server only with trusted clients.
 
 Targets must be available translated models, not Anthropic passthrough routes or connections
 to `api.anthropic.com`.

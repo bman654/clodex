@@ -161,6 +161,8 @@ async function launch(
   }
 }
 
+const network = ['--listen', 'network', '--password', 'test'];
+
 async function serve(
   check: (send: Send, url: string, token: string, log: string, diagnostics?: string) => Promise<void>,
   config: { rules: typeof rules; unknownSource?: typeof fallback.unknownSource } = { rules, ...fallback },
@@ -171,7 +173,8 @@ async function serve(
   const start = router.startServer;
   let handle: router.ServerHandle | undefined;
   const listener = vi.spyOn(router, 'startServer').mockImplementation(async options => {
-    handle = await start({ ...options, port: 0 });
+    expect(options.host).toBe(args.includes('network') ? '0.0.0.0' : '127.0.0.1');
+    handle = await start({ ...options, host: '127.0.0.1', port: 0 });
     return handle;
   });
   const exited = main(['server', '--endpoint', '--quick', '--no-discovery', ...args]);
@@ -199,6 +202,26 @@ async function expectPage(send: Send, recipient: typeof a, headers: Record<strin
   }]);
   return String(JSON.parse(response.text).content[0].text);
 }
+
+it('requires the network password before routing a page or changing either session', async () => {
+  await serve(async (send, url) => {
+    const other = { ...agent, 'x-claude-code-session-id': '22222222-2222-4222-8222-222222222222' };
+    expect((await send(turn(page.model), agent)).status).toBe(200);
+    expect((await send(turn(modelB), other)).status).toBe(200);
+    for (const password of [undefined, 'wrong']) {
+      const headers = { 'x-claude-code-session-id': session, ...(password && { 'x-api-key': password }) };
+      const denied: Send = (body, extra) => post(Number(new URL(url).port), '/anthropic/v1/messages',
+        JSON.stringify({ max_tokens: 100, ...body }), { ...headers, ...extra });
+      const before = deliveries.length;
+      expect((await denied(turn(modelB), agent)).status).toBe(401);
+      expect((await denied(page, agent)).status).toBe(401);
+      expect((await denied(page, { 'x-claude-code-request-class': 'subagent' })).status).toBe(401);
+      expect(deliveries).toHaveLength(before);
+      await expectPage(send, x, agent);
+      await expectPage(send, y, other);
+    }
+  }, { rules, ...fallback }, network);
+});
 
 it('routes a local server page by the published source alias, not the page model', async () => {
   await serve(async send => {
@@ -303,6 +326,7 @@ it.each(['custom-a,custom-b,custom-y', 'favorites'])('never replaces an excluded
 async function bothEndpoints(check: Parameters<typeof launch>[0], config?: Parameters<typeof launch>[1]) {
   await launch(check, config);
   await serve(check, config, ['--no-mask-gateway-ids']);
+  await serve(check, config, [...network, '--no-mask-gateway-ids']);
 }
 
 it.each([true, false])('separates identical concurrent pages in either order (agent first: %s)', async first => {
