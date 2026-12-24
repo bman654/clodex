@@ -392,6 +392,23 @@ for (const hints of [true, false]) {
   });
 }
 
+it('routes a page with at most one leading LF and preserves the entire text', async () => {
+  await bothEndpoints(async send => {
+    expect((await send(turn(page.model), { 'x-claude-code-request-class': 'main' })).status).toBe(200);
+    for (const [prefix, recipient] of [
+      ['', x], ['\n', x], ['\n\n', a], [' ', a], ['other text\n', a], ['> ', a],
+    ] as const) {
+      const content = prefix + text;
+      const offset = deliveries.length;
+      const reply = await send({ ...page, messages: [user(content)] }, { 'x-claude-code-request-class': 'auxiliary' });
+      expect(reply.status, reply.text).toBe(200);
+      expect(deliveries.slice(offset), JSON.stringify(prefix)).toMatchObject([{
+        provider: recipient.providerId, model: `wire-${recipient.modelId}`, messages: [{ role: 'user', content }],
+      }]);
+    }
+  });
+});
+
 it('keeps quotes, other tools, probes and compaction off the page route and out of the binding', async () => {
   await bothEndpoints(async send => {
     await send(turn(page.model));

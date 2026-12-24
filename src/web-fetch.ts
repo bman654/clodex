@@ -28,7 +28,7 @@ function isPageRequest(body: AnthropicRequest): boolean {
   if (message?.role !== 'user' || !Array.isArray(message.content) || message.content.length !== 1) return false;
   const block = message.content[0];
   return block?.type === 'text' && typeof block.text === 'string'
-    && /^Web page content:\r?\n---\r?\n[\s\S]+\n---\r?\n[\s\S]*\S/.test(block.text);
+    && /^\n?Web page content:\r?\n---\r?\n[\s\S]+\n---\r?\n[\s\S]*\S/.test(block.text);
 }
 
 interface Session {

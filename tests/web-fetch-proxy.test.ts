@@ -282,6 +282,23 @@ for (const command of ['claude', 'server']) {
     }, { rules, ...(configured ? fallback : {}) });
   });
 
+  it(`${command} routes a page with at most one leading LF and preserves the entire text`, async () => {
+    await launch(command, async () => {
+      expect((await send(turn(claude), { 'x-claude-code-request-class': 'main' })).status).toBe(200);
+      for (const [prefix, recipient] of [
+        ['', x.providerId], ['\n', x.providerId], ['\n\n', standard], [' ', standard], ['other text\n', standard], ['> ', standard],
+      ] as const) {
+        const content = prefix + text;
+        const offset = deliveries.length;
+        const reply = await send({ ...page, messages: [user(content)] }, { 'x-claude-code-request-class': 'auxiliary' });
+        expect(reply.status, reply.text).toBe(200);
+        expect(deliveries.slice(offset), JSON.stringify(prefix)).toMatchObject([recipient === standard
+          ? { provider: standard, model: haiku, messages: [user(content)] }
+          : { provider: recipient, model: 'wire-reader', messages: [{ role: 'user', content }] }]);
+      }
+    });
+  });
+
   it(`${command} leaves a two-message conversation quoting the exact page template on its usual route`, async () => {
     await launch(command, async () => {
       await send(turn(claude));
