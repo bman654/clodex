@@ -645,6 +645,7 @@ export async function startProxyCatalog(
       if (route.authType === 'oauth' && route.refreshToken) {
         try {
           const current = await route.refreshToken();
+          if (clientDisconnected(clientAbort.signal)) return;
           if (!current) throw new Error('credential is missing');
           apiKey = current;
           route.apiKey = current;
@@ -907,7 +908,7 @@ export async function startProxyCatalog(
             keepAlive.unref();
             try {
               await withResponsesWebSocketDiagnosticContext(
-                { requestId: relayRequestId, claudeSessionId, ...claudeAgentIds },
+                { requestId: relayRequestId, claudeSessionId, ...claudeAgentIds, omitHistoryDump: page },
                 () => streamAnthropicResponse(
                   model,
                   params,
@@ -936,7 +937,7 @@ export async function startProxyCatalog(
             // outright ("Stream must be set to true"), so always stream internally
             // for it and collect the result, regardless of what the client asked for.
             const anthropicResponse = await withResponsesWebSocketDiagnosticContext(
-              { requestId: relayRequestId, claudeSessionId, ...claudeAgentIds },
+              { requestId: relayRequestId, claudeSessionId, ...claudeAgentIds, omitHistoryDump: page },
               () => generateAnthropicResponse(
                 model,
                 params,

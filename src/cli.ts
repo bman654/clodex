@@ -4,6 +4,7 @@ import { relayIntro, relayOutro, providerSelectOption, fmtModel, fmtEnabledStar,
 import * as p from '@clack/prompts';
 import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { findClaudeBinary, launchClaude } from './launch.js';
 import { detectConflicts, buildChildEnv, buildHttpProxyChildEnv } from './env.js';
 import { claudeCodeClientModelId } from './context-model-id.js';
@@ -44,7 +45,7 @@ import { endpointServerAnswersModelId, runServerCommand } from './server/index.j
 import { loadPreferences, savePreferences, recordLaunchSelection, resolveBridgeMode } from './config.js';
 import {
   checkedLaunchPreferences, directWebFetchError, readWebFetchPreferences, readWebFetchRules,
-  unsupportedWebToolsLaunch, WebToolsConfigError, type WebFetchRules,
+  WebToolsConfigError, type WebFetchRules,
 } from './web-tools.js';
 import { pickLocalModel } from './prompts.js';
 import {
@@ -1515,11 +1516,9 @@ interface CheckedEndpointLaunch {
 
 // Keep rejected launches out of registry migrations, unrelated OAuth refreshes and client probes.
 function webFetchPreflight(parsed: ParsedArgs, rules: WebFetchRules): CheckedEndpointLaunch | string {
-  const unsupported = unsupportedWebToolsLaunch(rules);
-  if (parsed.command !== 'claude' || resolveBridgeMode('claude', parsed.bridgeMode) !== 'endpoint') return unsupported;
   const prefs = loadPreferences();
   const { target, error } = endpointLaunchPlan(parsed, prefs);
-  if (error) return unsupported;
+  if (error) return error;
   try {
     const registry = loadRegistryStrict();
     // Account selection applies to the entire registry before narrowing it to this launch.
@@ -1534,7 +1533,11 @@ function webFetchPreflight(parsed: ParsedArgs, rules: WebFetchRules): CheckedEnd
       provider.enabled && (!target || provider.id === target.providerId) && !hasLegacyCustomAuth(provider)
       && availableProviderModels(provider, 'claude').some(model => !target || model.id === target.modelId),
     );
-    if (!providers.length) return unsupported;
+    if (!providers.length) {
+      return target
+        ? 'Provider/model not found or unavailable. Check --provider and --model against clodex providers.'
+        : 'No providers available. Run clodex providers to configure or refresh your models.';
+    }
     if ((target || !prefs.favoriteModels?.length) && providers.every(provider => availableProviderModels(provider, 'claude')
       .every(model => (target && model.id !== target.modelId) || usesDirectEndpoint(provider.authType, model)))) {
       const source = target?.providerId && target.modelId
@@ -1793,6 +1796,18 @@ export async function runClaudeCommand(parsed: ParsedArgs, checked?: CheckedEndp
       return 1;
     }
     if (!dryRun) {
+      // Persist OAuth selections only after admission, and never use a stale preflight after a concurrent edit.
+      try {
+        if (!isDeepStrictEqual(loadRegistry().providers, checked.registry.providers)) {
+          console.error(pc.red('\nError: providers.json changed during model selection. Check your providers and retry.\n'));
+          return 1;
+        }
+      } catch {
+        // A parse error from the locked reread can quote part of the registry.
+        console.error(pc.red('\nError: Could not safely persist the selected OAuth account before launch. '
+          + 'Check permissions and repair or restore providers.json, then retry.\n'));
+        return 1;
+      }
       const providers = checked.previewRegistry.providers.filter(provider => provider.id === source.providerId
         || (switchMenuActive && favorites.some(fav => fav.providerId === provider.id)));
       catalog = await loadRegistryProviders(undefined, { registry: { ...checked.registry, providers }, agent: 'claude' });

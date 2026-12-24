@@ -83,13 +83,27 @@ async function refusal(args: string[]): Promise<string> {
   return error;
 }
 
-it('stops an unavailable Claude endpoint before saving or starting with active rules', async () => {
-  writeFileSync(file, JSON.stringify({ rules: [rule] }));
-  const saved = '{"server":{"savedPassword":"private-marker","listenMode":"network"}}';
-  writeFileSync(getConfigPath(), saved);
-  const error = await refusal(['claude', '--endpoint', '--save-mode']);
-  expect(error).toMatch(/web-tools\.json.*(?:rules|unknownSource).*not supported.*remove/i);
-  expect(readFileSync(getConfigPath(), 'utf8')).toBe(saved);
+it.each([
+  { args: ['--provider', 'openai'], reason: /both --provider and --model are required/i },
+  { args: [], reason: /wizard requires a TTY.*--provider and --model/i },
+  { args: ['--', '--print'], reason: /print mode requires --provider and --model/i },
+  { args: ['--model', 'openai__missing'], reason: /provider\/model not found.*clodex providers/i },
+  { args: [], tty: true, reason: /no providers available.*clodex providers/i },
+])('reports the launch error ($reason) before saving or starting with active rules', async ({ args, reason, tty }) => {
+  const previous = Object.getOwnPropertyDescriptor(process.stdin, 'isTTY');
+  try {
+    Object.defineProperty(process.stdin, 'isTTY', { value: tty ?? false, configurable: true });
+    writeFileSync(file, JSON.stringify({ rules: [rule] }));
+    const saved = '{"server":{"savedPassword":"private-marker","listenMode":"network"}}';
+    writeFileSync(getConfigPath(), saved);
+    const error = await refusal(['claude', '--endpoint', '--save-mode', ...args]);
+    expect(error).toMatch(reason);
+    expect(error).not.toMatch(/WebFetch|remove the rules/i);
+    expect(readFileSync(getConfigPath(), 'utf8')).toBe(saved);
+  } finally {
+    if (previous) Object.defineProperty(process.stdin, 'isTTY', previous);
+    else delete (process.stdin as { isTTY?: boolean }).isTTY;
+  }
 });
 
 it('rejects network trust flags before saving a mode or migrating the saved password', async () => {

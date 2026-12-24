@@ -3,14 +3,16 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { main } from '../src/cli.js';
+import * as env from '../src/env.js';
 import { findClaudeBinary, launchClaude } from '../src/launch.js';
 import { runLaunchPatchCheck } from '../src/patcher.js';
 import { getConfigPath, getLogsPath, getProvidersPath, getWebToolsPath } from '../src/paths.js';
 import { emptyRegistry, loadRegistryStrict, saveRegistry } from '../src/registry/io.js';
-import { withRegistryWriteLockSync } from '../src/registry/lock.js';
+import * as lock from '../src/registry/lock.js';
 import { startScriptedOpenAiUpstream, type ScriptedOpenAiUpstream } from './helpers/scripted-openai-upstream.js';
 import { post } from './helpers/translated-gateways.js';
 
+const { withRegistryWriteLockSync } = lock;
 const openKeyring = vi.hoisted(() => vi.fn());
 vi.mock('@napi-rs/keyring', () => ({
   Entry: class {
@@ -216,6 +218,38 @@ it.each([['--model', other.modelId], ['--model=model-a', '--model=model-c[1m]']]
   },
 );
 
+it.each([false, true])('keeps anonymous custom models in the catalog despite a key override (TTY: %s)', async tty => {
+  const previous = Object.getOwnPropertyDescriptor(process.stdin, 'isTTY');
+  try {
+    Object.defineProperty(process.stdin, 'isTTY', { value: tty, configurable: true });
+    vi.stubEnv('CLODEX_KEY_CUSTOM_TARGET', 'override-marker');
+    writeFileSync(getConfigPath(), JSON.stringify({ recentModelsByProvider: { [webFetch.providerId]: [webFetch.modelId] } }));
+    for (const rules of [false, true]) {
+      if (rules) writeFileSync(getWebToolsPath(), JSON.stringify({ rules: [{ source, webFetch }] }));
+      if (tty) {
+        vi.mocked(select).mockImplementationOnce(async options => {
+          expect(options.options).toContainEqual(expect.objectContaining({ value: webFetch.providerId }));
+          return webFetch.providerId;
+        }).mockResolvedValueOnce(webFetch.modelId);
+        vi.mocked(confirm).mockResolvedValueOnce(true);
+      }
+      vi.mocked(launchClaude).mockImplementationOnce(async env => {
+        const result = await post(Number(new URL(env.ANTHROPIC_BASE_URL!).port), '/v1/messages', JSON.stringify({
+          model: webFetch.modelId, max_tokens: 100, messages: [{ role: 'user', content: 'hello' }],
+        }), { 'x-api-key': env.ANTHROPIC_API_KEY! });
+        return result.status === 200 ? 0 : 1;
+      });
+      const explicit = tty ? [] : ['--provider', webFetch.providerId, '--model', webFetch.modelId];
+      expect(await main(['claude', '--endpoint', ...explicit])).toBe(0);
+      expect(target.received.map(request => request.model)).toEqual(Array(rules ? 2 : 1).fill(webFetch.modelId));
+    }
+    expect(direct.received).toHaveLength(0);
+  } finally {
+    if (previous) Object.defineProperty(process.stdin, 'isTTY', previous);
+    else delete (process.stdin as { isTTY?: boolean }).isTTY;
+  }
+});
+
 it('keeps the catalog refusal for a process-scoped key without revealing it', async () => {
   // Leave no alternative gateway in the interactive picker.
   withRegistryWriteLockSync(() => {
@@ -263,6 +297,90 @@ function useStoredDirectKey() {
     saveRegistry(registry);
   });
 }
+
+function legacySelection(schemaVersion: number) {
+  addOAuthAccount('chatgpt', 'work');
+  const registry = loadRegistryStrict();
+  const chat = registry.providers.find(provider => provider.id === 'chatgpt')!;
+  chat.activeAuthAccount = 'work';
+  if (schemaVersion === 4) chat.authAccounts!.work!.modelsCache = registry.providers[1]!.modelsCache!;
+  return { schemaVersion, providers: registry.providers };
+}
+
+it.each([3, 4])('persists the selected OAuth account from v%s only on an allowed launch', async version => {
+  const legacy = legacySelection(version);
+  const chat = legacy.providers.at(-1)!;
+  const original = JSON.stringify(legacy);
+  writeFileSync(getProvidersPath(), original);
+  writeFileSync(getWebToolsPath(), JSON.stringify({ rules: [{ source, webFetch }] }));
+  expect(await main(args)).toBe(1);
+  expect(readFileSync(getProvidersPath(), 'utf8')).toBe(original);
+  writeFileSync(getWebToolsPath(), JSON.stringify({ rules: [{ source: other, webFetch }] }));
+  expect(await main([...args, '--dry-run'])).toBe(0);
+  expect(readFileSync(getProvidersPath(), 'utf8')).toBe(original);
+  expect(launchClaude).not.toHaveBeenCalled();
+  expect(await main(args)).toBe(0);
+  const persisted = JSON.parse(readFileSync(getProvidersPath(), 'utf8'));
+  expect(persisted.schemaVersion).toBe(5);
+  expect(persisted.providers.at(-1)).toMatchObject({
+    activeAuthAccount: 'work', authRef: chat.authAccounts!.work!.authRef, defaultAuthRef: chat.authRef,
+  });
+  expect(persisted.providers.at(-1).modelsCache).toEqual(chat.authAccounts!.work!.modelsCache);
+  expect(openKeyring).not.toHaveBeenCalled();
+  expect(direct.received).toEqual([{ model: source.modelId }]);
+});
+
+it.each(['env', 'stored'])('stops before using the %s key if the OAuth selection cannot be persisted', async key => {
+  if (key === 'stored') useStoredDirectKey();
+  const legacy = legacySelection(3);
+  // A dormant selector with a missing slot is readable in v3 but cannot be saved in v5.
+  legacy.providers.push({ ...legacy.providers.at(-1)!, id: 'disabled', enabled: false, activeAuthAccount: 'missing' });
+  const original = JSON.stringify(legacy);
+  writeFileSync(getProvidersPath(), original);
+  writeFileSync(getWebToolsPath(), JSON.stringify({ rules: [{ source: other, webFetch }] }));
+  const resolve = vi.spyOn(env, 'resolveProviderCredentialWithSource');
+  expect(await main(args)).toBe(1);
+  expect(resolve).not.toHaveBeenCalled();
+  expect(console.error).toHaveBeenCalledWith(expect.stringMatching(/safely persist the selected OAuth account.*repair/i));
+  expect(readFileSync(getProvidersPath(), 'utf8')).toBe(original);
+  expect(openKeyring).not.toHaveBeenCalled();
+  expect(launchClaude).not.toHaveBeenCalled();
+});
+
+it('does not quote registry contents if a concurrent edit breaks the OAuth migration', async () => {
+  writeFileSync(getProvidersPath(), JSON.stringify(legacySelection(3)));
+  writeFileSync(getWebToolsPath(), JSON.stringify({ rules: [{ source: other, webFetch }] }));
+  vi.spyOn(lock, 'withRegistryWriteLockSync').mockImplementationOnce((operation, options) => {
+    writeFileSync(getProvidersPath(), 'private-marker');
+    return withRegistryWriteLockSync(operation, options);
+  });
+  expect(await main(args)).toBe(1);
+  expect(console.error).toHaveBeenCalledWith(expect.stringMatching(/safely persist the selected OAuth account.*repair/i));
+  expect(vi.mocked(console.error).mock.calls.flat().join(' ')).not.toContain('private-marker');
+  expect(readFileSync(getProvidersPath(), 'utf8')).toBe('private-marker');
+  expect(launchClaude).not.toHaveBeenCalled();
+});
+
+it('does not use stale credentials if the registry changes during the picker', async () => {
+  const previous = Object.getOwnPropertyDescriptor(process.stdin, 'isTTY');
+  try {
+    Object.defineProperty(process.stdin, 'isTTY', { value: true, configurable: true });
+    writeFileSync(getConfigPath(), JSON.stringify({ recentModelsByProvider: { [source.providerId]: [source.modelId] } }));
+    writeFileSync(getWebToolsPath(), JSON.stringify({ rules: [{ source: other, webFetch }] }));
+    vi.mocked(select).mockResolvedValueOnce(source.providerId).mockResolvedValueOnce(source.modelId);
+    vi.mocked(confirm).mockImplementationOnce(async () => {
+      useStoredDirectKey();
+      return true;
+    });
+    expect(await main(['claude', '--endpoint'])).toBe(1);
+    expect(console.error).toHaveBeenCalledWith(expect.stringMatching(/providers\.json changed.*retry/i));
+    expect(openKeyring).not.toHaveBeenCalled();
+    expect(launchClaude).not.toHaveBeenCalled();
+  } finally {
+    if (previous) Object.defineProperty(process.stdin, 'isTTY', previous);
+    else delete (process.stdin as { isTTY?: boolean }).isTTY;
+  }
+});
 
 it.each(['launch', 'preview', 'stored key'])('refuses a missing OAuth account even with unrelated WebFetch rules (%s)', async mode => {
   vi.stubEnv('CLODEX_OAUTH_ACCOUNT', 'work');

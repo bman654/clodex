@@ -27,7 +27,7 @@ export function previewDirectProviders(registry: ProviderRegistry): LoadedRegist
   const blockedProviders = new Map<string, string>();
   const providers: LocalProvider[] = [];
   for (const provider of registry.providers) {
-    const override = resolveProviderCredentialOverrideState(provider.id);
+    const override = isAnonymousProvider(provider) ? null : resolveProviderCredentialOverrideState(provider.id);
     if (override) {
       blockedProviders.set(provider.id, overrideRefusal(provider.id, override.variable));
       continue;

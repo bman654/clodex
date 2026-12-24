@@ -137,10 +137,6 @@ function ruleLocation(rules: WebFetchRules): string {
   return `${getWebToolsPath()}: ${rules.fallback ? 'unknownSource.webFetch' : 'rules'}`;
 }
 
-export function unsupportedWebToolsLaunch(rules: WebFetchRules): string {
-  return `${ruleLocation(rules)}: WebFetch routing is not supported by this launch. Remove the rules to use the original routes.`;
-}
-
 export function directWebFetchError(rules: WebFetchRules, args: readonly string[], source?: FavoriteModel): string | undefined {
   if (!rules.fallback) {
     if (!source) return;
