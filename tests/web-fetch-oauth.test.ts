@@ -1,0 +1,256 @@
+import { select } from '@clack/prompts';
+import { EventEmitter, once } from 'node:events';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { afterAll, beforeAll, expect, it, vi } from 'vitest';
+import { main } from '../src/cli.js';
+import { savePreferences } from '../src/config.js';
+import * as env from '../src/env.js';
+import * as proxy from '../src/http-proxy/server.js';
+import * as http from '../src/http-utils.js';
+import { launchClaude } from '../src/launch.js';
+import { resetResponsesWebSocketConnectionsForTests } from '../src/oauth/responses-websocket.js';
+import { getWebToolsPath } from '../src/paths.js';
+import { getProxyDebugLogPath } from '../src/trace-log.js';
+import { emptyRegistry, saveRegistry } from '../src/registry/io.js';
+import { withRegistryWriteLockSync } from '../src/registry/lock.js';
+import * as router from '../src/server/router.js';
+import { postThroughMitm } from './helpers/translated-gateways.js';
+
+vi.mock('@clack/prompts', async original => ({ ...await original<typeof import('@clack/prompts')>(), select: vi.fn() }));
+vi.mock('../src/launch.js', async original => ({
+  ...await original<typeof import('../src/launch.js')>(), findClaudeBinary: () => '/fake/claude', launchClaude: vi.fn(),
+}));
+vi.mock('../src/patcher.js', async original => ({ ...await original<typeof import('../src/patcher.js')>(), runLaunchPatchCheck: vi.fn() }));
+vi.mock('../src/registry/models-dev.js', async original => ({
+  ...await original<typeof import('../src/registry/models-dev.js')>(), refreshModelsDevCacheAsync: vi.fn(),
+}));
+
+const token = `e30.${Buffer.from(JSON.stringify({ client_id: 'oaiapp_test', sub: 'user-1' })).toString('base64url')}`;
+const fresh = `${token}.fresh`;
+const expired = `${token}.expired`;
+const attempts: { url: string; authorization: string | null; model: string; input: unknown[] }[] = [];
+class FakeWebSocket extends EventEmitter {
+  close = vi.fn();
+  terminate = vi.fn();
+  constructor(readonly url: string, readonly options: { headers: Record<string, string> }) {
+    super();
+    setImmediate(() => this.emit('open'));
+  }
+  send(data: string) {
+    const { model, input } = JSON.parse(data);
+    const authorization = new Headers(this.options.headers).get('authorization');
+    attempts.push({ url: this.url, authorization, model, input });
+    const id = `resp_${attempts.length}`;
+    const emit = (event: object) => this.emit('message', Buffer.from(JSON.stringify(event)));
+    setImmediate(() => {
+      if (authorization === `Bearer ${expired}`) {
+        emit({ type: 'response.failed', response: { id, status: 'failed', error: { type: 'authentication_error', message: 'expired' } } });
+        return;
+      }
+      const item = { type: 'message', id: `msg_${id}`, role: 'assistant', content: [] };
+      emit({ type: 'response.output_item.added', output_index: 0, item });
+      emit({ type: 'response.output_text.delta', item_id: item.id, output_index: 0, content_index: 0, delta: 'read-ok' });
+      emit({ type: 'response.output_item.done', output_index: 0, item: { ...item, content: [{ type: 'output_text', text: 'read-ok' }] } });
+      emit({ type: 'response.completed', response: { id, usage: { input_tokens: 1, output_tokens: 1 } } });
+    });
+  }
+}
+vi.mock('ws', () => ({ WebSocket: FakeWebSocket, default: FakeWebSocket }));
+
+const chat = { providerId: 'chatgpt', modelId: 'gpt-6-sol' };
+const local = (modelId: string) => ({ providerId: 'custom-local', modelId });
+const models = ['initiator', 'reader-x', 'reader-y', 'fallback', 'ordinary'];
+const headers = { 'user-agent': 'claude-cli/2', 'x-claude-code-session-id': '11111111-1111-4111-8111-111111111111' };
+const user = (text: string) => ({ role: 'user', content: [{ type: 'text', text }] });
+const turn = (model: string) => ({ model: `wf-${model}`, messages: [user('read')], tools: [{ name: 'WebFetch', input_schema: { type: 'object' } }] });
+const text = 'Web page content:\n---\nPage-marker\n---\nUser request:\nQuestion-marker';
+const page = { model: 'wf-ordinary', messages: [user(text)], tools: [] };
+const deliveries: { model: string; messages: unknown[] }[] = [];
+const upstream = createServer(async (req, res) => {
+  let raw = '';
+  for await (const chunk of req) raw += chunk;
+  const { model, messages } = JSON.parse(raw);
+  deliveries.push({ model, messages });
+  const call = { id: 'fetch-a', type: 'function', function: { name: 'WebFetch', arguments: '{}' } };
+  const message = model === 'initiator' ? { content: null, tool_calls: [call] } : { content: model };
+  res.writeHead(200, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify({ id: 'chat', model, created: 1, object: 'chat.completion', choices: [{ index: 0,
+    message: { role: 'assistant', ...message }, finish_reason: message.tool_calls ? 'tool_calls' : 'stop' }] }));
+});
+
+beforeAll(async () => {
+  vi.stubEnv('NO_PROXY', '*');
+  vi.stubEnv('CLODEX_CLAUDE_PATH', '/fake/claude');
+  vi.stubEnv('CLODEX_CLAUDE_MOD', '0');
+  vi.spyOn(env, 'resolveProviderCredentialWithSource').mockResolvedValue({ credential: 'test' });
+  vi.spyOn(env, 'resolveProviderOAuthAccountId').mockResolvedValue(undefined);
+  vi.spyOn(env, 'resolveProviderOAuthProviderData').mockResolvedValue(undefined);
+  vi.spyOn(env, 'resolveProviderCredential').mockResolvedValue(fresh);
+  upstream.listen(0, '127.0.0.1');
+  await once(upstream, 'listening');
+  const address = upstream.address();
+  if (!address || typeof address === 'string') throw new Error('No upstream port');
+  const now = new Date().toISOString();
+  const registry = emptyRegistry();
+  const model = (id: string) => ({ id, name: id, upstreamModelId: id, modelFormat: 'openai' as const, contextWindow: 200_000 });
+  registry.providers.push({
+    id: 'custom-local', name: 'Local', enabled: true, addedAt: now, templateId: 'custom-openai',
+    authType: 'none', authRef: 'none:anonymous', api: { npm: '@ai-sdk/openai-compatible', url: `http://127.0.0.1:${address.port}/v1` },
+    modelsCache: { fetchedAt: now, models: models.map(model) },
+  }, {
+    id: 'chatgpt', name: 'ChatGPT', enabled: true, addedAt: now, templateId: 'chatgpt',
+    authType: 'oauth', authRef: 'keyring:oauth:provider:chatgpt', api: { npm: '@ai-sdk/openai', url: 'https://api.openai.com/v1' },
+    modelsCache: { fetchedAt: now, models: [model(chat.modelId)] },
+  });
+  withRegistryWriteLockSync(() => saveRegistry(registry));
+  const favoriteModels = [...models.map(local), chat];
+  savePreferences({ favoriteModels, modelAliases: favoriteModels.map(entry => ({ ...entry, name: `wf-${entry.modelId}` })) });
+  writeFileSync(getWebToolsPath(), JSON.stringify({ rules: [
+    { source: local('initiator'), webFetch: local('reader-x') }, { source: chat, webFetch: local('reader-y') },
+    { source: local('reader-y'), webFetch: chat },
+  ], unknownSource: { webFetch: local('fallback') } }));
+});
+
+afterAll(async () => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+  await new Promise<void>(resolve => upstream.close(() => resolve()));
+});
+
+type Send = (body: object, signal?: AbortSignal) => Promise<{ status: number; text: string }>;
+const launches = ['claude --endpoint', 'server --endpoint', 'claude --proxy', 'server --proxy'];
+
+async function launch(command: string, check: (send: Send, log: string) => Promise<void>) {
+  deliveries.length = 0;
+  attempts.length = 0;
+  const [bin, mode] = command.split(' ');
+  const mitm = mode === '--proxy';
+  let port: number | undefined;
+  const start = proxy.startHttpProxy;
+  const serve = router.startServer;
+  const proxyStart = vi.spyOn(proxy, 'startHttpProxy').mockImplementation(async options => {
+    const handle = await start({ ...options, port: 0 });
+    port = handle.port;
+    return handle;
+  });
+  const serverStart = vi.spyOn(router, 'startServer').mockImplementation(async options => {
+    const handle = await serve({ ...options, port: 0 });
+    port = handle.port;
+    return handle;
+  });
+  const run = (url?: string, token = 'test') => check(async (body, signal) => {
+    const payload = JSON.stringify({ max_tokens: 100, ...body });
+    if (mitm) return postThroughMitm(port!, payload, headers, '/v1/messages', signal);
+    const reply = await fetch(`${url}/v1/messages`, { method: 'POST', body: payload, signal,
+      headers: { ...headers, 'Content-Type': 'application/json', 'x-api-key': token } });
+    return { status: reply.status, text: await reply.text() };
+  }, proxyStart.mock.calls[0]?.[0].debugLogPath ?? getProxyDebugLogPath());
+  const previous = Object.getOwnPropertyDescriptor(process.stdin, 'isTTY');
+  try {
+    if (bin === 'claude') {
+      if (!mitm) {
+        Object.defineProperty(process.stdin, 'isTTY', { value: true, configurable: true });
+        vi.mocked(select).mockResolvedValueOnce('__favorites__').mockResolvedValueOnce('0');
+      }
+      vi.mocked(launchClaude).mockReset().mockImplementationOnce(async child => {
+        await run(child.ANTHROPIC_BASE_URL, child.ANTHROPIC_API_KEY);
+        return 0;
+      });
+      expect(await main([bin, mode!, '--trace'])).toBe(0);
+      expect(launchClaude).toHaveBeenCalledOnce();
+    } else {
+      const exited = main(['server', mode!, '--no-discovery', ...mitm ? [] : ['--quick']]);
+      try {
+        await vi.waitFor(() => expect(port).toBeDefined());
+        await run(`http://127.0.0.1:${port}/anthropic`);
+      } finally {
+        if (port) process.emit('SIGINT');
+        expect(await exited).toBe(0);
+      }
+    }
+  } finally {
+    resetResponsesWebSocketConnectionsForTests();
+    proxyStart.mockRestore();
+    serverStart.mockRestore();
+    if (previous) Object.defineProperty(process.stdin, 'isTTY', previous);
+    else delete (process.stdin as { isTTY?: boolean }).isTTY;
+  }
+}
+
+it.each(launches)('%s ignores a cancelled turn whose OAuth credential arrives after the next WebFetch call', async command => {
+  await launch(command, async send => {
+    const watch = vi.spyOn(http, 'watchClientDisconnect');
+    let release!: (token: string) => void;
+    const waiting = new Promise<void>(resolve => {
+      vi.mocked(env.resolveProviderCredential).mockImplementationOnce(() => new Promise<string>(ready => {
+        release = ready;
+        resolve();
+      }));
+    });
+    const client = new AbortController();
+    const pending = send(turn(chat.modelId), client.signal).catch(err => {
+      if (err.name !== 'AbortError') throw err;
+    });
+    try {
+      await Promise.race([waiting, pending]);
+      expect(release).toBeDefined();
+      const signal = watch.mock.results.at(-1)!.value.signal;
+      const disconnected = once(signal, 'abort');
+      client.abort();
+      await Promise.all([pending, disconnected]);
+      expect(http.clientDisconnected(signal)).toBe(true);
+      const reply = await send(turn('initiator'));
+      expect(JSON.parse(reply.text).content).toMatchObject([{ type: 'tool_use', name: 'WebFetch', id: 'fetch-a' }]);
+    } finally {
+      watch.mockRestore();
+      release?.('late');
+    }
+    await new Promise(resolve => setImmediate(resolve));
+    expect((await send(page)).status).toBe(200);
+    expect(deliveries).toMatchObject([{ model: 'initiator' }, { model: 'reader-x', messages: [{ role: 'user', content: text }] }]);
+    expect((await send(turn('ordinary'))).status).toBe(200);
+    expect((await send(page)).status).toBe(200);
+    expect(deliveries.slice(2).map(d => d.model)).toEqual(['ordinary', 'ordinary']);
+    expect(attempts).toEqual([]);
+  });
+});
+
+it.each(launches)('%s keeps the ChatGPT reader when the initiator changes during a 401 refresh', async command => {
+  await launch(command, async send => {
+    expect((await send(turn('reader-y'))).status).toBe(200);
+    vi.mocked(env.resolveProviderCredential).mockResolvedValueOnce(expired).mockImplementationOnce(async (_id, _ref, _diag, options) => {
+      expect(options?.rejectedAccessToken).toBe(expired);
+      expect((await send(turn('initiator'))).status).toBe(200);
+      return fresh;
+    });
+    const reply = await send(page);
+    expect(reply.status, reply.text).toBe(200);
+    expect(JSON.parse(reply.text).content).toMatchObject([{ text: 'read-ok' }]);
+    expect(attempts).toMatchObject([expired, fresh].map(key => ({ url: 'wss://api.openai.com/v1/responses',
+      authorization: `Bearer ${key}`, model: chat.modelId, input: [{ role: 'user', content: [{ text }] }] })));
+    expect((await send(page)).status).toBe(200);
+    expect(deliveries.map(d => d.model)).toEqual(['reader-y', 'initiator', 'reader-x']);
+  });
+});
+
+it.each(['claude --endpoint', 'claude --proxy'])('%s keeps WebFetch out of later ChatGPT mismatch dumps', async command => {
+  vi.stubEnv('CLODEX_MISMATCH_DUMP', '1');
+  await launch(command, async (send, path) => {
+    expect((await send(turn('reader-y'))).status).toBe(200);
+    expect((await send({ ...page, stream: command === 'claude --proxy' })).status).toBe(200);
+    const ordinary = (marker: string) => send({ ...turn(chat.modelId), messages: [user(marker)] });
+    expect((await ordinary('Ordinary-marker')).status).toBe(200);
+    const log = readFileSync(path, 'utf8');
+    expect(log).toContain('expected_hash=');
+    expect(log).toMatch(/mismatch dump actual.*Ordinary-marker/);
+    expect(log).not.toMatch(/Page-marker|Question-marker/);
+    expect(log).not.toContain(fresh);
+    expect((await ordinary('Another-marker')).status).toBe(200);
+    expect(readFileSync(path, 'utf8')).toMatch(/mismatch dump expected.*Ordinary-marker/);
+    expect((await send(turn('reader-y'))).status).toBe(200);
+    expect((await send({ ...page, messages: [user(`${text} again`)] })).status).toBe(200);
+    expect(attempts).toHaveLength(4);
+    expect(readFileSync(path, 'utf8')).not.toMatch(/Page-marker|Question-marker/);
+  });
+});

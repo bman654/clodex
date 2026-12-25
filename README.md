@@ -76,7 +76,7 @@ into this category.
 
 Another way to tell: if a tool needs you to set `ANTHROPIC_BASE_URL` to a custom value, Claude Code can't run on your plan credentials — so the only way that tool can use your plan is by duplicating Claude Code's OAuth flow, which is against the ToS.
 
-Clodex avoids this. In proxy mode it uses an HTTP proxy to intercept requests bound for `api.anthropic.com`: requests for an Anthropic model pass through unmodified, still carrying Claude Code's own auth token untouched — your plan credentials are never duplicated or replaced.
+Clodex avoids this. In proxy mode it uses an HTTP proxy to intercept requests bound for `api.anthropic.com`: by default, requests for an Anthropic model pass through unmodified, still carrying Claude Code's own auth token untouched — your plan credentials are never duplicated or replaced.
 
 ### ChatGPT plans and OpenAI's terms
 
@@ -118,11 +118,11 @@ Both providers can stay configured side by side; their models differ only in the
 
 Both `clodex claude` and `clodex server` support two bridge modes. A mode flag applies to **that run only**; to change a command's default, add `--save-mode` (e.g. `clodex claude --endpoint --save-mode`). With no flag and nothing saved, both commands default to **proxy** mode, which works with your existing Claude auth.
 
-- **`--proxy`** (the default): a selective man-in-the-middle proxy for `api.anthropic.com`. Claude Code keeps its normal Anthropic login — Anthropic models work untouched — while models named `clodex:<provider-id>:<model-id>` (or their saved aliases) route to the selected configured provider. Switch with `/model clodex:chatgpt:gpt-6-sol` or `/model sol` after patching.
-- **`--endpoint`**: clodex runs a local Anthropic-format gateway and launches Claude Code with `ANTHROPIC_BASE_URL` pointed at it. All traffic goes through the gateway. With favorites saved, the gateway is multi-route and Claude Code's `/model` menu lists your starting model plus favorites for live switching.
+- **`--proxy`** (the default): a selective man-in-the-middle proxy for `api.anthropic.com`. Claude Code keeps its normal Anthropic login while models named `clodex:<provider-id>:<model-id>` (or their saved aliases) route to the selected configured provider. Switch with `/model clodex:chatgpt:gpt-6-sol` or `/model sol` after patching.
+- **`--endpoint`**: `clodex server` runs a local Anthropic-format gateway. `clodex claude` sets `ANTHROPIC_BASE_URL` to its own gateway or, for some single-model launches, [directly to the provider](#webfetch-rules-and-safe-startup). When you use the interactive picker with favorites, the gateway serves your starting model plus favorites for live switching in `/model`.
 
 > [!TIP]
-> Proxy mode allows you to continue using your Claude Code plan: login to claude code like normal and the proxy will intercept requests and leave requests for Anthropic models untouched, while requests for your favorite clodex models are routed to their configured providers.
+> Sign in to Claude Code as usual to keep using your plan. The proxy leaves Anthropic requests untouched unless you opt into [WebFetch rules](#webfetch-rules-and-safe-startup) for separate page processing. The diagram shows the default behavior.
 
 ```mermaid
 flowchart LR
@@ -132,7 +132,7 @@ flowchart LR
     DEC -->|"no — passed through untouched,<br/>Claude Code's Anthropic credentials ride along"| ANT["api.anthropic.com"]
 ```
 
-In endpoint mode, no Anthropic account is involved — Claude Code is launched pointing at the local gateway with a local API key, and its startup `/v1/models` fetch powers the `/model` menu:
+When endpoint mode uses the local gateway, Claude Code connects with a local API key rather than Anthropic account credentials. Its startup `/v1/models` fetch powers the `/model` menu:
 
 ```mermaid
 flowchart LR
@@ -156,7 +156,7 @@ Launch Claude Code bridged to configured model providers. Unrecognized flags (an
 
 | Flag | Effect |
 | --- | --- |
-| `--endpoint` | Endpoint bridge mode for this run: local gateway + `ANTHROPIC_BASE_URL` |
+| `--endpoint` | Set `ANTHROPIC_BASE_URL` to a local gateway or, for some single-model launches, the provider directly |
 | `--proxy` | Proxy bridge mode for this run: keep Claude Code's Anthropic auth; `clodex:` models route to configured providers (default when nothing is saved) |
 | `--save-mode` | With `--endpoint`/`--proxy`: save that mode as the `claude` default |
 | `--dry-run` | Run the wizard but print a launch preview instead of launching (never persists anything) |
@@ -312,8 +312,8 @@ keeps working.
 If you remove an alias that a session or agent still uses, clodex refuses requests for it with
 "clodex does not serve '…'" instead of answering them with another model. In the default proxy
 mode a removed name that starts with `claude-` goes to Anthropic, which refuses it. A
-`clodex claude --endpoint` launch of one model serves your aliases for that model and refuses an
-alias for any other model, saying it is configured but this launch serves only the one model.
+single-model `clodex claude --endpoint` gateway serves aliases for that model and refuses aliases
+for other models. A direct connection bypasses the gateway, so clodex cannot resolve aliases there.
 
 clodex also refuses an agent whose prompt begins with a `[model: …]` routing tag that nothing in
 the session acted on, including a near miss such as `[Model: sol]` or `[model: sol] please`,
@@ -462,6 +462,86 @@ What `enforce` does not do:
   room. If you work with auto-compact off, set the guard to `off`.
 
 Refusals are noted in the `--trace` debug log only.
+
+#### WebFetch rules and safe startup
+
+Choose which model processes a page without switching the conversation. Leave `web-tools.json`
+absent or use `{}` or `{"rules":[]}` for the usual behavior, including on OpenAI models.
+
+**Proxy (`clodex claude --proxy` and `clodex server --proxy`).** Both native Claude and
+Clodex models can have rules. The proxy chooses an available favorite based on the model
+that requested WebFetch, even when the separate page request names Haiku. Only that request
+is redirected. Other requests for Claude still go to Anthropic with their original bytes and
+Claude Code credentials. A rule does not prevent other traffic to Anthropic. With active rules,
+`clodex claude --proxy --dry-run` previews the bridge without loading favorites or checking credentials.
+
+**Private gateway (`clodex claude --endpoint`).** For a different target, save both models
+as favorites and select the Favorites Catalog at launch. An explicit single-model launch
+serves only that model, even with other favorites.
+
+**Server (`clodex server --endpoint`, local or network).** For `/anthropic/v1/messages`,
+use the connection and model IDs from the server's catalog, not a masked name or alias in
+`web-tools.json`. Clients can still use those names. Provider and favorites filters apply to
+both the conversation and the page reader, including the fallback. Rules never publish extra
+models.
+
+With `--listen network`, the server checks its usual password before a request can select
+or change a page reader. The same agent ID in different sessions can use different readers.
+Session and agent IDs come from clients, not from authentication: clients sharing the password
+and the same IDs can change each other's reader. Share the server only with trusted clients.
+
+Targets must be available translated models, not Anthropic passthrough routes or connections
+to `api.anthropic.com`.
+A missing, denied or failing target returns an error instead of sending the page elsewhere.
+
+Clodex uses the last recognized conversation turn for each session and agent, not the model
+named by a background probe. Ordinary aliases use the same rule; Daybreak aliases do not.
+A known model without a rule keeps its usual route. Missing session or agent history, or a
+subagent detected without its own ID, uses `unknownSource.webFetch` if set, otherwise the
+usual route. History is bounded and expires. Overlapping turns from the same agent cannot
+be matched to individual calls, and unrecognized page requests follow the usual route.
+
+**Direct connections.** Some single-model `clodex claude --endpoint` launches send requests
+straight to an Anthropic-compatible provider. Clodex cannot see the page processing request
+there. A rule for the selected connection and model or a fallback target (`unknownSource.webFetch`)
+stops the launch. Rules for other models alone leave the direct address, model and credentials
+unchanged. Clodex never inserts a gateway automatically. If an older custom
+connection doesn't record whether it needs a key, clodex can't confirm a direct route without
+reading the key store. With active rules, use a connection with an explicit authentication type.
+
+To set rules, create `web-tools.json` by hand next to `config.json` in `~/.clodex`
+(or `$CLODEX_HOME`). Clodex never creates it. Move both files together when moving your
+settings. For example, using illustrative catalog IDs:
+
+```json
+{
+  "rules": [
+    {
+      "source": { "providerId": "source-provider", "modelId": "model-a" },
+      "webFetch": { "providerId": "target-provider", "modelId": "model-b" }
+    }
+  ],
+  "unknownSource": { "webFetch": { "providerId": "target-provider", "modelId": "model-c" } }
+}
+```
+
+Use one rule per source model. Use `providerId` and `modelId` for a catalog model, even on a
+**direct connection** with a Claude model name. Only a native Claude model passed through
+by `--proxy` uses `"source": { "anthropicModelId": "claude-haiku-5-5" }` instead.
+Use connection and model IDs, never URLs or credentials.
+
+`unknownSource.webFetch` is optional and requires at least one model rule. It names a target
+only for cases where the source model cannot be identified, not for a known model without a
+rule or a failed target. Clodex rejects `"deny"`, `trustNetworkClients` and `webSearch`.
+WebFetch covers only separate processing of an already downloaded page, not WebSearch.
+
+Fix an unreadable or invalid rules file before launching. With active rules, an existing
+`config.json` must also be a readable JSON object. Help, provider management and restore
+remain available. With active rules, `clodex claude --endpoint --dry-run` checks the direct route
+against the saved catalog without opening the credential store or running Claude Code.
+A successful preview does not confirm that the key or the client is available.
+If preferences become unreadable during an allowed direct launch with active rules,
+clodex warns and skips saving both the mode and model. Repair `config.json` and retry.
 
 ### `clodex providers [subcommand]`
 

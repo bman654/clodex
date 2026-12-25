@@ -7,6 +7,7 @@ import { formatContextWindow } from '../context-window.js';
 import { fetchProviderCatalog, resolveLocalProviderApiKey } from '../provider-catalog.js';
 import { providersForTarget } from '../target-compatibility.js';
 import type { ProxyRoute } from '../proxy.js';
+import type { WebFetchRules } from '../web-tools.js';
 import { buildHttpProxyRoutes, type HttpProxyRouteResult } from './routes.js';
 import { daybreakProgramLabel, type AliasDaybreak } from '../daybreak.js';
 import type { FavoriteModel, LocalProvider, ModelAlias } from '../types.js';
@@ -190,6 +191,7 @@ export async function startConfiguredHttpProxy(
   inferenceLogPath = getInferenceRequestLogPath(),
   debugLogPath?: string,
   webSocketDiagnosticsLogPath?: string,
+  webFetch?: WebFetchRules,
 ): Promise<{
   handle: HttpProxyHandle;
   loaded: LoadedHttpProxyRoutes;
@@ -197,14 +199,9 @@ export async function startConfiguredHttpProxy(
   caWarning?: string;
 }> {
   const loaded = await loadHttpProxyRoutes();
-  const handle = await startHttpProxy(buildConfiguredHttpProxyOptions(
-    loaded,
-    port,
-    debug,
-    inferenceLogPath,
-    debugLogPath,
-    webSocketDiagnosticsLogPath,
-  ));
+  const options = buildConfiguredHttpProxyOptions(loaded, port, debug, inferenceLogPath, debugLogPath, webSocketDiagnosticsLogPath);
+  if (webFetch) options.webFetch = webFetch;
+  const handle = await startHttpProxy(options);
   let caWarning: string | undefined;
   handle.caCertPath = ensureHttpProxyCaBundle(
     handle.caCertPath,
@@ -231,6 +228,7 @@ export async function runHttpProxyServerCommand(
   webSocketDiagnostics = false,
   port?: number,
   noDiscovery = false,
+  webFetch?: WebFetchRules,
 ): Promise<number> {
   const webSocketDiagnosticsLogPath = webSocketDiagnostics
     ? getSessionLogPath('server-websocket-diagnostics', 'jsonl')
@@ -244,6 +242,7 @@ export async function runHttpProxyServerCommand(
       inferenceLogPath,
       undefined,
       webSocketDiagnosticsLogPath,
+      webFetch,
     );
   } catch (err) {
     p.log.error(`Failed to start HTTP proxy: ${err instanceof Error ? err.message : String(err)}`);
@@ -275,7 +274,9 @@ export async function runHttpProxyServerCommand(
   printHttpProxyModels(loaded.routes, loaded.aliases);
   reportSkippedHttpProxyFavorites(loaded);
   console.log('');
-  console.log(pc.dim('Anthropic requests keep Claude Code auth and pass through unchanged.'));
+  console.log(pc.dim(webFetch
+    ? 'WebFetch rules can route page processing separately. Other Anthropic requests keep Claude Code auth.'
+    : 'Anthropic requests keep Claude Code auth and pass through unchanged.'));
   console.log(pc.dim('Use `/model <listed-name>` for a favorite or saved alias.'));
   console.log(pc.dim('Press Ctrl+C to stop.'));
 

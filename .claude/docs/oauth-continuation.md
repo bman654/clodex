@@ -732,7 +732,10 @@ tool-defaults map as head matching, so a default-stripped continuation records t
 prefix instead of a misleading normalization gap.
 
 `CLODEX_MISMATCH_DUMP=1` additionally writes both divergent items' canonical bytes (capped per line,
-`(absent)` past a history's end) into the adapter debug log. **Privacy tradeoff:** the dump contains
+`(absent)` past a history's end) into the adapter debug log. A recognized WebFetch page request
+with active rules emits no dump. When a later request diverges from that saved history, the
+expected item stays out of the dump; the hashes and the incoming ordinary item remain available.
+**Privacy tradeoff:** the dump contains
 raw conversation content. Reaching disk takes a double opt-in — `--trace` **and**
 `CLODEX_MISMATCH_DUMP=1` — and the write path runs `redactTraceLine`, scrubbing bearer tokens and
 known API-key shapes. The exposure is the durable artifact itself: the mode-0600 file clodex prints

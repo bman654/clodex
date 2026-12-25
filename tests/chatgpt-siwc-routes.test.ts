@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
+import { getAppHome, getWebToolsPath } from '../src/paths.js';
+import { getProxyDebugLogPath } from '../src/trace-log.js';
+import { readWebFetchRules } from '../src/web-tools.js';
+import { post as postMessage } from './helpers/translated-gateways.js';
 import { createLanguageModel } from '../src/provider-factory.js';
 import { resolveProviderCredential } from '../src/env.js';
 import { singleModelSdkRoute } from '../src/catalog.js';
@@ -129,9 +134,9 @@ describe('Sign in with ChatGPT error statuses', () => {
 describe('a refused token refresh tells the client why', () => {
   const REASON = 'ChatGPT sign-in has expired or was revoked (invalid_grant) — run clodex providers auth chatgpt';
   const refusal = () => new OAuthEndpointError(REASON, 400, 'invalid_grant');
-  const unauthorized = () => new APICallError({
-    message: 'Unauthorized', url: 'https://api.openai.com/v1/responses', requestBodyValues: {},
-    statusCode: 401, responseBody: JSON.stringify({ error: { message: 'Unauthorized' } }),
+  const unauthorized = (message = 'Unauthorized') => new APICallError({
+    message, url: 'https://api.openai.com/v1/responses', requestBodyValues: {},
+    statusCode: 401, responseBody: JSON.stringify({ error: { message } }),
   });
 
   function send(port: number, path: string, headers: Record<string, string>): Promise<{ status: number; message: string }> {
@@ -198,6 +203,47 @@ describe('a refused token refresh tells the client why', () => {
       expect(reply.message).toContain('OAuth credential is unavailable');
       expect(reply.message).toContain(REASON);
       expect(resolveProviderCredential).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it.each(['usual route', 'assigned target', 'no rules', 'ordinary turn', 'unknown failure'])(
+    'reports a refused refresh after a 401 according to the WebFetch route (%s)', async scenario => {
+      const dest = { providerId: 'chatgpt', modelId: model.id };
+      const route = { ...singleModelSdkRoute(provider({}), model, 'launch-token'), catalogModelId: model.id };
+      const assigned = scenario === 'assigned target';
+      const page = scenario !== 'ordinary turn';
+      const active = scenario !== 'no rules';
+      if (active) {
+        mkdirSync(getAppHome(), { recursive: true });
+        writeFileSync(getWebToolsPath(), JSON.stringify({
+          rules: [{ source: dest, webFetch: dest }], unknownSource: assigned ? { webFetch: dest } : undefined,
+        }));
+      }
+      const handle = await startProxyCatalog([route], route.aliasId, true, undefined, undefined, undefined, undefined,
+        { webFetch: readWebFetchRules() });
+      try {
+        const echo = 'provider-marker Page-marker Question-marker secret-marker';
+        vi.mocked(resolveProviderCredential).mockResolvedValueOnce('fresh-token')
+          .mockRejectedValueOnce(scenario === 'unknown failure' ? new Error('internal-marker') : refusal());
+        vi.mocked(generateAnthropicResponse).mockRejectedValueOnce(unauthorized(echo));
+        const text = page ? 'Web page content:\n---\nPage-marker\n---\nQuestion-marker' : 'hi';
+        const reply = await postMessage(handle.port, '/v1/messages', JSON.stringify({
+          model: model.id, max_tokens: 8, tools: [], messages: [{ role: 'user', content: [{ type: 'text', text }] }],
+        }), { 'x-api-key': handle.token, 'user-agent': 'claude-cli/2.1.325' });
+        expect(reply.status).toBe(401);
+        expect(generateAnthropicResponse).toHaveBeenCalledOnce();
+        expect(resolveProviderCredential).toHaveBeenCalledTimes(2);
+        const message = JSON.parse(reply.text).error.message;
+        if (page && active) {
+          expect(reply.text + readFileSync(getProxyDebugLogPath(), 'utf8')).not.toMatch(/-marker/);
+        } else expect(message).toContain(echo);
+        if (assigned) expect(message).toBe('WebFetch target request failed (HTTP 401).');
+        else if (scenario === 'unknown failure') expect(message).toBe('WebFetch request failed (HTTP 401).');
+        else expect(message).toContain(REASON);
+      } finally {
+        handle.close();
+        if (active) rmSync(getWebToolsPath());
+      }
     },
   );
 

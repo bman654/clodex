@@ -198,14 +198,17 @@ export function isAnonymousProvider(
   return provider.authType === 'none' && provider.authRef === 'none:anonymous';
 }
 
+export function hasLegacyCustomAuth(provider: RegistryProvider): boolean {
+  return provider.authType === undefined
+    && (provider.templateId === 'custom-openai' || provider.templateId === 'custom-anthropic')
+    && provider.authRef === `keyring:provider:${provider.id}`;
+}
+
 export function isLegacyAnonymousCustomEndpoint(
   provider: RegistryProvider,
   credential: string | null,
 ): boolean {
-  return provider.authType === undefined
-    && (provider.templateId === 'custom-openai' || provider.templateId === 'custom-anthropic')
-    && provider.authRef === `keyring:provider:${provider.id}`
-    && credential === 'local';
+  return hasLegacyCustomAuth(provider) && credential === 'local';
 }
 
 /**
@@ -370,21 +373,8 @@ export function projectSelectedOAuthAccount(
   return dormantOAuth ? { ...projected, enabled: false } : projected;
 }
 
-function materializeOne(
-  provider: RegistryProvider,
-  resolveCredential: CredentialResolver,
-  agent: CompatibilityAgent,
-): LocalProvider | null {
-  if (!provider.enabled) return null;
-  if (!isValidProviderId(provider.id)) return null;
-
+export function availableProviderModels(provider: RegistryProvider, agent: CompatibilityAgent): LocalProviderModel[] {
   const freeOnly = provider.subscriptionFilter === 'free';
-  const explicitAnonymous = isAnonymousProvider(provider);
-  const credential = explicitAnonymous ? null : resolveCredential(provider);
-  const legacyAnonymous = isLegacyAnonymousCustomEndpoint(provider, credential);
-  if (provider.authType === undefined && credential === 'local' && !legacyAnonymous) return null;
-  const anonymous = explicitAnonymous || legacyAnonymous;
-  const apiKey = anonymous ? '' : credential ?? '';
   const models: LocalProviderModel[] = [];
   for (const cached of projectProviderCachedModels(provider)) {
     const freeStatus = classifyFreeStatus({
@@ -398,6 +388,24 @@ function materializeOne(
     if (shouldHideModel({ providerId: provider.id, modelId: model.id, agent })) continue;
     models.push(model);
   }
+  return models;
+}
+
+function materializeOne(
+  provider: RegistryProvider,
+  resolveCredential: CredentialResolver,
+  agent: CompatibilityAgent,
+): LocalProvider | null {
+  if (!provider.enabled) return null;
+  if (!isValidProviderId(provider.id)) return null;
+
+  const explicitAnonymous = isAnonymousProvider(provider);
+  const credential = explicitAnonymous ? null : resolveCredential(provider);
+  const legacyAnonymous = isLegacyAnonymousCustomEndpoint(provider, credential);
+  if (provider.authType === undefined && credential === 'local' && !legacyAnonymous) return null;
+  const anonymous = explicitAnonymous || legacyAnonymous;
+  const apiKey = anonymous ? '' : credential ?? '';
+  const models = availableProviderModels(provider, agent);
   if (models.length === 0) return null;
 
   if (!apiKey.trim() && !anonymous) return null;

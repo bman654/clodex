@@ -9,6 +9,7 @@ import {
   getServerListenMode,
   getServerMaskGatewayIds,
   loadPreferences,
+  saveEndpointServerLaunch,
   setSavedServerPassword,
   setServerExposedProviders,
   setServerFavoritesOnly,
@@ -16,6 +17,7 @@ import {
   setServerMaskGatewayIds,
 } from '../config.js';
 import { MAX_MODEL_CATALOG, DEFAULT_SERVER_PORT } from '../constants.js';
+import { getConfigPath } from '../paths.js';
 import {
   fetchProviderCatalog,
   localProvidersToServerModels,
@@ -52,6 +54,7 @@ import {
 } from './catalog-filter.js';
 import { selectServerProviders, type ServerProviderOption } from './provider-select.js';
 import { runHttpProxyServerCommand } from '../http-proxy/index.js';
+import { readWebFetchPreferences, WebToolsConfigError, type WebFetchRules } from '../web-tools.js';
 import {
   isDiscoveryDisabled,
   registerServerRuntimeState,
@@ -72,6 +75,8 @@ export interface ServerRunConfig {
 
 export interface ServerCommandOptions {
   httpProxy?: boolean;
+  webFetch?: WebFetchRules;
+  saveEndpointMode?: boolean;
   quick?: boolean;
   listenMode?: 'local' | 'network';
   providersMode?: 'all' | 'favorites' | 'specific';
@@ -218,10 +223,11 @@ function waitForShutdown(): Promise<void> {
 
 async function getServerPasswordForMode(
   mode: 'local' | 'network',
+  read?: typeof readWebFetchPreferences,
 ): Promise<{ password: string | null; wasSaved: boolean } | undefined> {
   if (mode === 'local') return { password: null, wasSaved: false };
 
-  const savedPassword = await getSavedServerPassword();
+  const savedPassword = await getSavedServerPassword(read);
   let serverPassword: string | null = null;
   let wasSaved = false;
 
@@ -244,7 +250,7 @@ async function getServerPasswordForMode(
     const savePassword = await askSaveServerPassword();
     if (savePassword === null) return undefined;
     if (savePassword) {
-      await setSavedServerPassword(serverPassword);
+      await setSavedServerPassword(serverPassword, read);
       wasSaved = true;
     }
   }
@@ -255,13 +261,14 @@ async function getServerPasswordForMode(
 async function getServerPasswordForQuickMode(
   mode: 'local' | 'network',
   passwordOverride?: string,
+  read?: typeof readWebFetchPreferences,
 ): Promise<{ password: string | null; wasSaved: boolean } | undefined> {
   if (mode === 'local') return { password: null, wasSaved: false };
 
   const trimmedOverride = passwordOverride?.trim();
   if (trimmedOverride) return { password: trimmedOverride, wasSaved: false };
 
-  const savedPassword = await getSavedServerPassword();
+  const savedPassword = await getSavedServerPassword(read);
   if (savedPassword) return { password: savedPassword, wasSaved: true };
 
   p.log.error('Network server quick-start needs a saved server password or `--password <value>`.');
@@ -269,12 +276,12 @@ async function getServerPasswordForQuickMode(
   return undefined;
 }
 
-function savedServerRunConfig(): ServerRunConfig {
+function savedServerRunConfig(prefs?: ReturnType<typeof loadPreferences>): ServerRunConfig {
   return {
-    exposedProviders: getServerExposedProviders(),
-    maskGatewayIds: getServerMaskGatewayIds(),
-    favoritesOnly: getServerFavoritesOnly(),
-    listenMode: getServerListenMode(),
+    exposedProviders: getServerExposedProviders(prefs),
+    maskGatewayIds: getServerMaskGatewayIds(prefs),
+    favoritesOnly: getServerFavoritesOnly(prefs),
+    listenMode: getServerListenMode(prefs),
   };
 }
 
@@ -309,7 +316,7 @@ function shouldUseQuickServerMode(options: ServerCommandOptions): boolean {
   return Boolean(options.quick || hasServerRunOverrides(options) || !process.stdin.isTTY);
 }
 
-async function configureExposedProviders(): Promise<string[] | null | undefined> {
+async function configureExposedProviders(deferSave: boolean): Promise<string[] | null | undefined> {
   p.log.info('Add providers to expose. Listed providers are removed when selected — like favorites.');
   const spinner = p.spinner();
   spinner.start('Loading providers...');
@@ -319,47 +326,36 @@ async function configureExposedProviders(): Promise<string[] | null | undefined>
   const available = providerOptionsFromCatalog(catalog);
   const picked = await selectServerProviders(available, getServerExposedProviders() ?? undefined);
   if (!picked) return undefined;
-  setServerExposedProviders(picked);
-  p.log.success(`Saved ${picked.length} provider${picked.length !== 1 ? 's' : ''} for future server runs.`);
+  if (!deferSave) {
+    setServerExposedProviders(picked);
+    p.log.success(`Saved ${picked.length} provider${picked.length !== 1 ? 's' : ''} for future server runs.`);
+  }
   return picked;
 }
 
-async function runServerWizard(): Promise<{ runConfig: ServerRunConfig; promptForPassword: boolean } | undefined> {
-  relayIntro('Server');
-
-  const startMode = await askServerStartMode();
-  if (!startMode) return undefined;
-
-  if (startMode === 'quick') {
-    return { runConfig: savedServerRunConfig(), promptForPassword: false };
-  }
-
+async function runServerWizard(deferSave: boolean): Promise<ServerRunConfig | undefined> {
   const favoritesOnly = await askFavoritesOnly(getServerFavoritesOnly());
   if (favoritesOnly === null) return undefined;
-  setServerFavoritesOnly(favoritesOnly);
+  if (!deferSave) setServerFavoritesOnly(favoritesOnly);
   if (favoritesOnly) {
     p.log.info('Manage favorites with `clodex models`.');
   }
 
-
   let exposedProviders: string[] | null | undefined = null;
   if (!favoritesOnly) {
-    exposedProviders = await configureExposedProviders();
+    exposedProviders = await configureExposedProviders(deferSave);
     if (exposedProviders === undefined) return undefined;
   }
 
   const maskGatewayIds = await askMaskGatewayIds(getServerMaskGatewayIds());
   if (maskGatewayIds === null) return undefined;
-  setServerMaskGatewayIds(maskGatewayIds);
+  if (!deferSave) setServerMaskGatewayIds(maskGatewayIds);
 
   const listenMode = await askListenMode();
   if (!listenMode) return undefined;
-  setServerListenMode(listenMode);
+  if (!deferSave) setServerListenMode(listenMode);
 
-  return {
-    runConfig: { exposedProviders, maskGatewayIds, favoritesOnly, listenMode },
-    promptForPassword: true,
-  };
+  return { exposedProviders, maskGatewayIds, favoritesOnly, listenMode };
 }
 
 export async function resolveServerUpstreamApiKey(): Promise<string | null> {
@@ -383,7 +379,7 @@ export async function runServerCommand(options: ServerCommandOptions = {}): Prom
       p.log.error('--proxy is a local-only server mode and cannot be combined with endpoint-mode server options.');
       return 1;
     }
-    return runHttpProxyServerCommand(false, options.wsDiagnostics, options.port, noDiscovery);
+    return runHttpProxyServerCommand(false, options.wsDiagnostics, options.port, noDiscovery, options.webFetch);
   }
   const apiKey = await resolveServerUpstreamApiKey();
   if (!apiKey) {
@@ -392,19 +388,34 @@ export async function runServerCommand(options: ServerCommandOptions = {}): Prom
   }
 
   const quickMode = shouldUseQuickServerMode(options);
-  const resolved = quickMode
-    ? {
-        runConfig: applyServerRunOverrides(savedServerRunConfig(), options),
-        promptForPassword: false,
-      }
-    : await runServerWizard();
-  if (!resolved) return 0;
+  if (!quickMode) relayIntro('Server');
+  const startMode = quickMode ? 'quick' : await askServerStartMode();
+  if (!startMode) return 0;
+  const configure = startMode === 'configure';
+  const setup = configure ? await runServerWizard(Boolean(options.webFetch)) : undefined;
+  if (configure && !setup) return 0;
 
-  const { runConfig, promptForPassword } = resolved;
-  const pwResult = promptForPassword
-    ? await getServerPasswordForMode(runConfig.listenMode)
-    : await getServerPasswordForQuickMode(runConfig.listenMode, options.password);
-  if (pwResult === undefined) return promptForPassword ? 0 : 1;
+  let runConfig: ServerRunConfig;
+  let checked: ReturnType<typeof loadPreferences> | undefined;
+  let pwResult: Awaited<ReturnType<typeof getServerPasswordForMode>>;
+  try {
+    const read = options.webFetch ? readWebFetchPreferences : undefined;
+    // A damaged file must not turn a restricted catalog into an unrestricted one.
+    if (read && !setup) checked = read(getConfigPath());
+    runConfig = setup ?? applyServerRunOverrides(savedServerRunConfig(checked), options);
+    if (read && (setup || options.saveEndpointMode)) {
+      const saved = saveEndpointServerLaunch(setup, Boolean(options.saveEndpointMode), read);
+      checked ??= saved;
+    }
+    pwResult = configure
+      ? await getServerPasswordForMode(runConfig.listenMode, read)
+      : await getServerPasswordForQuickMode(runConfig.listenMode, options.password, read);
+  } catch (error) {
+    if (!(error instanceof WebToolsConfigError)) throw error;
+    p.log.error(error.message);
+    return 1;
+  }
+  if (pwResult === undefined) return configure ? 0 : 1;
   const { password: serverPassword, wasSaved: passwordWasSaved } = pwResult;
 
   const mode = runConfig.listenMode;
@@ -419,7 +430,7 @@ export async function runServerCommand(options: ServerCommandOptions = {}): Prom
       models = filterServerModelsByProviders(models, runConfig.exposedProviders);
     }
     if (runConfig.favoritesOnly) {
-      const favorites = loadPreferences().favoriteModels ?? [];
+      const favorites = (checked ?? loadPreferences()).favoriteModels ?? [];
       if (favorites.length === 0) {
         spinner.stop(pc.red('No favorite models configured'));
         p.log.error('Run `clodex models` to add favorites, or turn off favorites-only in the server wizard.');
@@ -464,7 +475,7 @@ export async function runServerCommand(options: ServerCommandOptions = {}): Prom
   // ids — the same alias table the proxy-mode MITM resolves — so a patched
   // Claude Code or a direct API client can send e.g. "luna". They are never
   // advertised in /models listings; see createGatewayModelCatalog.
-  const normalizedAliases = normalizeModelAliases(loadPreferences().modelAliases);
+  const normalizedAliases = normalizeModelAliases((checked ?? loadPreferences()).modelAliases);
   const baseCatalog = createGatewayModelCatalog(models, gateway);
   const unavailableAliases = normalizedAliases.accepted.filter(({ alias }) => (
     !models.some(model => (
@@ -542,6 +553,7 @@ export async function runServerCommand(options: ServerCommandOptions = {}): Prom
     apiKey,
     serverPassword,
     catalog,
+    ...(options.webFetch ? { webFetch: options.webFetch } : {}),
     gateway,
     aliasNames: new Set(modelAliases.map(alias => alias.name)),
     openAiAliasNames: new Set(openAiModelAliases.map(alias => alias.name)),

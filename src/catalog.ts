@@ -49,6 +49,7 @@ export function localModelToRoute(lp: LocalProvider, model: LocalProviderModel):
   const upstreamUrl = model.modelFormat === 'anthropic' ? model.baseUrl : model.completionsUrl;
   return {
     aliasId: claudeCodeClientModelId(aliasModelId(model.id, lp.id), model.contextWindow),
+    catalogModelId: model.id,
     realModelId: model.upstreamModelId,
     displayName: `${model.name || model.id} (${lp.name})`,
     upstreamUrl: upstreamUrl ?? '',
