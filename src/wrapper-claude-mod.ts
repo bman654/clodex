@@ -151,7 +151,7 @@ export async function wrapperClaudeModLaunch(options: {
   let pickerNote: string | null = null;
   const pickerArg = options.state?.mode === 'proxy'
     ? (launch: PickerLaunch) => {
-      const picker = modelPickerSettings(bridge, env, launch);
+      const picker = modelPickerSettings(bridge, env, launch, options.state?.webFetch);
       pickerNote = picker.note;
       return picker.value;
     }

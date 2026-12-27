@@ -201,6 +201,7 @@ async function launch(
 async function startServer(
   mode: 'proxy' | 'endpoint',
   bridge: { baseWindow: number; legacy?: boolean; pid?: number; port?: number; routes?: Record<string, unknown> } | null,
+  webFetch?: boolean,
 ): Promise<number> {
   const server = createServer(socket => socket.end());
   await new Promise<void>(done => server.listen({ port: 0, host: '127.0.0.1' }, () => done()));
@@ -212,7 +213,7 @@ async function startServer(
     mode,
     port,
     pid: process.pid,
-    ...(mode === 'proxy' ? { caPath } : {}),
+    ...(mode === 'proxy' ? { caPath, webFetch } : {}),
     startedAt: new Date().toISOString(),
   }])}\n`);
   if (bridge) {
@@ -763,6 +764,18 @@ describe('clodex-claude gives a proxy-mode launch /model picker rows', () => {
     const args = ['--setting-sources', 'project,local', '-p', 'hi'];
     const { launched } = await launch(fakeClaude('claude', '2.1.341'), args);
     expect(decoded(launched.args)).toEqual(['--plugin-dir', modFolder(), '--settings', { modelPicker: { options: [SOL_ROW] } }, ...args]);
+  });
+
+  it('uses the running proxy\'s WebFetch setting without overriding caller settings', async () => {
+    await startServer('proxy', { baseWindow: 500_000, routes: ROUTES }, true);
+    const claude = fakeClaude('claude', '2.1.341');
+    const { launched } = await launch(claude, ['-p', 'hi']);
+    expect(decoded(launched.args)).toEqual(['--plugin-dir', modFolder(), '--settings', {
+      modelPicker: { options: [SOL_ROW] }, permissions: { deny: ['Agent(web-fetch)'] },
+    }, '-p', 'hi']);
+    for (const args of [['--settings', 'mine.json'], ['--settings={}'], ['--initialize-fields', 'settings']]) {
+      expect((await launch(claude, args)).launched.args).toEqual(['--plugin-dir', modFolder(), ...args]);
+    }
   });
 
   it('passes no rows to an endpoint-mode launch, which gets them through model discovery', async () => {

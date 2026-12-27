@@ -3,6 +3,7 @@ import { APICallError, RetryError } from 'ai';
 import { claudeCodeCompactionKind, claudeCodeRequestClass } from './claude-code-compact-prompt.js';
 import { CLAUDE_CODE_BILLING_HEADER_PREFIX } from './oauth/claude-identity.js';
 import { classifyClaudeCodeCompaction, extractClaudeAgentIds, extractClaudeSessionId, type AnthropicRequest } from './sdk-adapter.js';
+import { emitParentNotice } from './parent-notice.js';
 import type { FavoriteModel } from './types.js';
 import type { WebFetchRules, WebFetchSource } from './web-tools.js';
 
@@ -51,6 +52,22 @@ export class WebFetchRouting {
   }
 
   constructor(private readonly rules: WebFetchRules) {}
+
+  warnUnavailable(isAvailable: (target: FavoriteModel) => boolean): void {
+    const limit = 3;
+    const unavailable = new Set<string>();
+    for (const target of this.rules.targets()) {
+      const id = `${target.providerId}:${target.modelId}`;
+      if (unavailable.has(id) || isAvailable(target)) continue;
+      unavailable.add(id);
+      if (unavailable.size > limit) continue;
+      emitParentNotice(`clodex: WebFetch target ${id} is unavailable. Choose a translated model in this gateway's catalog.`);
+    }
+    if (unavailable.size > limit) {
+      const others = [...unavailable].slice(limit);
+      emitParentNotice(`clodex: ${others.length} more unavailable WebFetch targets in web-tools.json: ${others.join(', ')}`);
+    }
+  }
 
   observe(body: AnthropicRequest, headers: IncomingHttpHeaders): {
     page?: boolean;

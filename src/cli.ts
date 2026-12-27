@@ -1450,7 +1450,7 @@ async function runClaudeHttpProxyCommand(
       claudeModLaunchEnv(childEnv, mod, { path: bridgePath, seed: proxyLaunchSeed(bridge, claudeArgs) }, true),
       undefined,
       [...traceArgs, ...claudeArgs],
-      { modFolder: mod?.folder, ...(mod && versionKnown ? { settings: proxyLaunchPickerArg(bridge, childEnv, traceLaunch) } : {}) },
+      { modFolder: mod?.folder, ...(mod && versionKnown ? { settings: proxyLaunchPickerArg(bridge, childEnv, traceLaunch, !!webFetch) } : {}) },
     );
     if (debugLogPath) printTraceLog(debugLogPath);
     return exitCode;

@@ -268,10 +268,11 @@ the mod cannot route it refuses with a reason; it never lets a tagged agent run 
   settings (`--setting-sources` without `user`, or `--restricted`) does not have their picker
   carried in. A user file that cannot be read or merged leaves clodex's rows alone; a value over
   `MAX_PICKER_SETTINGS_LENGTH` (16 KiB, measured as Windows quotes it) or one `JSON.stringify`
-  cannot write passes nothing, so the user's own picker still applies. Each says why on the trace
+  cannot write omits the picker, so the user's own picker still applies. Each says why on the trace
   log (`clodex claude --trace`'s proxy debug log, or stderr before exec under `CLODEX_TRACE=1` for
-  the wrapper). Nothing is passed when the bridge advertises nothing, when every row is already the
-  user's, when the argv carries a `--settings` of its own before `--` or names `settings` in
+  the wrapper). Active WebFetch rules add `permissions.deny: ["Agent(web-fetch)"]` to the same
+  argument, even when the picker is omitted or has no new rows. No settings are injected when
+  the argv carries a `--settings` of its own before `--` or names `settings` in
   `--initialize-fields` (2.1.341 refuses to start with both), or when the binary gave no Claude
   Code version. A shell spawn carries no clodex argument, so it gets no rows. The value is inline
   JSON: 2.1.341 reads a `--settings` value that parses as JSON as settings and writes no file for
@@ -444,9 +445,10 @@ the mod cannot route it refuses with a reason; it never lets a tagged agent run 
 
 `clodex server` (both modes) registers itself in `~/.clodex/server-runtime.json` — an **array** of
 `{mode, port, pid, caPath (proxy only), startedAt}` records keyed by pid, so a proxy server and an
-endpoint server can be advertised simultaneously. Each server removes only its own record on
-SIGINT/SIGTERM. The legacy single-object file shape is tolerated on read, wrapped as a one-element
-list.
+endpoint server can be advertised simultaneously. A proxy with active WebFetch rules also records
+`webFetch: true` so the wrapper follows the selected server, not later edits to `web-tools.json`.
+Each server removes only its own record on SIGINT/SIGTERM. The legacy single-object file shape is
+tolerated on read, wrapped as a one-element list.
 
 - Read-modify-write is serialized by `~/.clodex/server-runtime.lock`, deliberately the **same pid +
   staleness + ESRCH-liveness pattern as the patcher's `patch.lock`** (10s staleness); after a bounded wait a writer proceeds lockless rather than losing its

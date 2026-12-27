@@ -391,6 +391,7 @@ export async function startProxyCatalog(
       byAlias.set(aliasId, alias.accessPrograms ? { ...route, accessPrograms: alias.accessPrograms } : route);
     }
   }
+  webFetch?.warnUnavailable(target => !!webFetchRoute(routes, byAlias, target));
   const defaultRoute = lookupRoute(byAlias, defaultAliasId) ?? routes[0]!;
   /** A configured clodex id or alias this launch cannot serve: refused, never answered by fallback. */
   const isConfiguredButUnavailable = (id: string): boolean => {

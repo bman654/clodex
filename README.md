@@ -474,6 +474,11 @@ that requested WebFetch, even when the separate page request names Haiku. Only t
 is redirected. Other requests for Claude still go to Anthropic with their original bytes and
 Claude Code credentials. A rule does not prevent other traffic to Anthropic.
 
+With active rules, `clodex claude --proxy` and `clodex-claude` using `clodex server --proxy`
+include `Agent(web-fetch)` in `permissions.deny` when passing their own `--settings`. This
+turns off the built-in agent for the whole launch, not the WebFetch tool. If you supply your
+own settings, add that entry yourself. Restart the server after changing the rules.
+
 **Private gateway (`clodex claude --endpoint`).** For a different target, save both models
 as favorites and select the Favorites Catalog at launch. An explicit single-model launch
 serves only that model, even with other favorites.
@@ -490,7 +495,9 @@ Session and agent IDs come from clients, not from authentication: clients sharin
 and the same IDs can change each other's reader. Share the server only with trusted clients.
 
 Targets must be available translated models, not Anthropic passthrough routes or connections
-to `api.anthropic.com`.
+to `api.anthropic.com`. At startup the gateway checks each target, including the fallback,
+against its catalog without probing them or blocking launch. It warns about unavailable targets
+(fallback first) and groups any beyond the first three on one line. Long lists are truncated.
 A missing, denied or failing target returns an error instead of sending the page elsewhere.
 
 Clodex uses the last recognized conversation turn for each session and agent, not the model

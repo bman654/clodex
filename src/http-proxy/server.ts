@@ -1274,6 +1274,7 @@ export async function startHttpProxy(options: HttpProxyOptions): Promise<HttpPro
   let anthropicAgent: https.Agent | undefined;
   let anthropicViaProxy = false;
   const webFetch = options.webFetch && new WebFetchRouting(options.webFetch);
+  webFetch?.warnUnavailable(target => !!webFetchRoute(options.routes, routesById, target));
   const webFetchRelay = webFetch && new Map<string, WebFetchRelay>();
   let adapter: ProxyHandle | null = options.adapterHandle ?? null;
   if (options.routes.length > 0) {

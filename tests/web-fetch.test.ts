@@ -9,6 +9,7 @@ import * as responses from '../src/oauth/responses-websocket.js';
 import { main } from '../src/cli.js';
 import { savePreferences } from '../src/config.js';
 import { launchClaude } from '../src/launch.js';
+import { installParentNoticeSink } from '../src/parent-notice.js';
 import { getWebToolsPath } from '../src/paths.js';
 import { emptyRegistry, saveRegistry } from '../src/registry/io.js';
 import { withRegistryWriteLockSync } from '../src/registry/lock.js';
@@ -463,6 +464,48 @@ for (const hint of ['header', 'billing']) {
     });
   }
 }
+
+it('warns once per unavailable reader in the actual launch or filtered server catalog', async () => {
+  const notices: string[] = [];
+  const release = installParentNoticeSink(line => notices.push(line));
+  const config = { rules, unknownSource: { webFetch: x } };
+  try {
+    await launch(async () => {
+      expect(notices.filter(line => line.includes('WebFetch')).sort()).toEqual([
+        expect.stringMatching(/custom-x:reader.*unavailable/),
+        expect.stringMatching(/custom-y:reader.*unavailable/),
+      ]);
+    }, config, true);
+    notices.length = 0;
+    await serve(async () => {
+      expect(notices.filter(line => line.includes('WebFetch')).sort()).toEqual([
+        expect.stringMatching(/custom-x:reader.*unavailable/),
+        expect.stringMatching(/custom-z:reader.*unavailable/),
+      ]);
+    }, { rules, ...fallback }, ['--providers', 'custom-a,custom-b,custom-y']);
+  } finally {
+    release();
+  }
+});
+
+it('bounds startup warnings without hiding an unavailable fallback', async () => {
+  const notices: string[] = [];
+  const release = installParentNoticeSink(line => notices.push(line));
+  const many = Array.from({ length: 10 }, (_, i) => ({
+    source: { ...a, modelId: `chat-${i}` }, webFetch: { ...x, modelId: `reader-${i}` },
+  }));
+  try {
+    await launch(async () => {
+      const warnings = notices.filter(line => line.includes('WebFetch'));
+      expect(warnings).toHaveLength(4);
+      expect(warnings[0]).toContain('custom-z:reader');
+      expect(warnings.at(-1)).toContain('8 more');
+      for (const { webFetch } of many) expect(warnings.join('')).toContain(`custom-x:${webFetch.modelId}`);
+    }, { rules: many, ...fallback }, true);
+  } finally {
+    release();
+  }
+});
 
 it('does not add favorites to a single-model launch or use its default for a missing target', async () => {
   await launch(async (send, url, token) => {

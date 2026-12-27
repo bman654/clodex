@@ -145,37 +145,31 @@ export function mergeModelPicker(
   return added === 0 ? undefined : { ...base, options };
 }
 
-/**
- * The inline `--settings` value for a proxy-mode launch whose gateway published `bridge`:
- * `{"modelPicker": …}`, or no value when the gateway advertises nothing or every row is already the
- * user's own. A launch that does not load user settings (`launch.userSettings`: `--setting-sources`
- * without `user`, or `--restricted`) does not have them carried in. A user settings file that cannot
- * be merged leaves clodex's rows to go alone; a value too large to pass
- * (`MAX_PICKER_SETTINGS_LENGTH`), or one that cannot be written as JSON, passes nothing, so the
- * user's own picker still applies. Each says why in a note for the trace log. Never throws.
- */
+/** Proxy settings keep the WebFetch agent denial even when the picker adds no rows or cannot fit. */
 export function modelPickerSettings(
   bridge: BridgeRead | undefined,
   env: NodeJS.ProcessEnv,
   launch: PickerLaunch = { userSettings: true },
+  webFetch = false,
 ): ModelPickerSettings {
-  if (bridge === undefined) return { value: undefined, note: null };
-  const rows = pickerRowsFromBridge(bridge);
-  if (rows.length === 0) return { value: undefined, note: null };
+  const permissions = webFetch ? { deny: ['Agent(web-fetch)'] } : undefined;
+  const withoutPicker = permissions && JSON.stringify({ permissions });
+  const rows = bridge ? pickerRowsFromBridge(bridge) : [];
+  if (rows.length === 0) return { value: withoutPicker, note: null };
   const user: UserModelPicker = launch.userSettings ? readUserModelPicker(env) : { kind: 'none' };
   const picker = mergeModelPicker(rows, user);
-  if (picker === undefined) return { value: undefined, note: null };
+  if (picker === undefined) return { value: withoutPicker, note: null };
   let value: string;
   try {
-    value = JSON.stringify({ modelPicker: picker });
+    value = JSON.stringify({ modelPicker: picker, permissions });
   } catch {
     // JSON.parse accepts nesting deep enough that JSON.stringify overflows the stack on the way out.
-    return { value: undefined, note: '/model picker: your own modelPicker could not be written out, so no clodex rows were added' };
+    return { value: withoutPicker, note: '/model picker: your own modelPicker could not be written out, so no clodex rows were added' };
   }
   const length = quotedArgLength(value);
   if (length > MAX_PICKER_SETTINGS_LENGTH) {
     return {
-      value: undefined,
+      value: withoutPicker,
       note: `/model picker: the rows came to ${length} characters quoted, over the ${MAX_PICKER_SETTINGS_LENGTH} clodex passes on a command line, so no clodex rows were added`,
     };
   }

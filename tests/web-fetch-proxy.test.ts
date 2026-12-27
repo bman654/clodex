@@ -9,9 +9,11 @@ import { savePreferences } from '../src/config.js';
 import { ensureHttpProxyCertificates } from '../src/http-proxy/ca.js';
 import * as proxy from '../src/http-proxy/server.js';
 import { launchClaude } from '../src/launch.js';
+import { installParentNoticeSink } from '../src/parent-notice.js';
 import { getWebToolsPath } from '../src/paths.js';
 import type { ProxyRoute } from '../src/proxy.js';
 import { emptyRegistry, saveRegistry } from '../src/registry/io.js';
+import { readLiveServerRuntimeState } from '../src/server-runtime.js';
 import { getInferenceSessionLogPath, getProxyDebugLogPath } from '../src/trace-log.js';
 import { readWebFetchRules } from '../src/web-tools.js';
 import { withRegistryWriteLockSync } from '../src/registry/lock.js';
@@ -175,6 +177,30 @@ async function launch(command: string, check: () => Promise<void>, config: objec
     }
   }
 }
+
+it('advertises WebFetch to wrappers until the proxy restarts, not until the rules file changes', async () => {
+  for (const active of [true, false]) {
+    writeFileSync(getWebToolsPath(), JSON.stringify(active ? { rules } : {}));
+    // Wait for shutdown to be armed even if the proxy takes a while to register.
+    let onListener: (event: string | symbol) => void;
+    const ready = new Promise<void>(resolve => {
+      onListener = event => { if (event === 'SIGINT') resolve(); };
+      process.on('newListener', onListener);
+    });
+    const exited = main(['server', '--proxy']);
+    try {
+      await Promise.race([ready, exited]);
+      writeFileSync(getWebToolsPath(), JSON.stringify(active ? {} : { rules }));
+      const state = readLiveServerRuntimeState();
+      expect(state?.mode).toBe('proxy');
+      expect(state?.webFetch).toBe(active ? true : undefined);
+    } finally {
+      process.off('newListener', onListener!);
+      process.emit('SIGINT');
+      expect(await exited).toBe(0);
+    }
+  }
+});
 
 function send(body: object, headers: Record<string, string> = {}) {
   return postThroughMitm(port!, JSON.stringify({ max_tokens: 100, ...body }), { 'x-claude-code-session-id': session, ...headers });
@@ -411,6 +437,25 @@ for (const command of ['claude', 'server']) {
       }, { rules, unknownSource: { webFetch: x } });
     } finally {
       redirect = undefined;
+    }
+  });
+
+  it(`${command} warns before processing about a typo and a fallback outside favorites`, async () => {
+    const notices: string[] = [];
+    const release = installParentNoticeSink(line => notices.push(line));
+    savePreferences({ favoriteModels: [chat, x, y] });
+    try {
+      await launch(command, async () => {
+        expect(notices.filter(line => line.includes('WebFetch')).sort()).toEqual([
+          expect.stringMatching(/custom-x:typo.*unavailable/),
+          expect.stringMatching(/custom-z:reader.*unavailable/),
+        ]);
+        expect((await send(page)).status).toBe(400);
+        expect(deliveries).toEqual([]);
+      }, { rules: [{ source: chat, webFetch: { ...x, modelId: 'typo' } }, { source: x, webFetch: y }], ...fallback });
+    } finally {
+      release();
+      savePreferences({ favoriteModels: favorites, modelAliases: [{ ...chat, name: 'my-chat' }] });
     }
   });
 

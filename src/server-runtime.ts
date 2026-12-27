@@ -43,6 +43,7 @@ export interface ServerRuntimeState {
   pid: number;
   /** Proxy mode only: absolute path to the CA bundle a client must trust. */
   caPath?: string;
+  webFetch?: boolean;
   startedAt: string;
 }
 
@@ -90,7 +91,7 @@ export function parseServerRuntimeRecord(value: unknown): ServerRuntimeState | n
   if (mode === 'proxy') {
     // A proxy-mode server without a CA path is unusable to clients — treat as invalid.
     if (typeof caPath !== 'string' || !caPath.trim()) return null;
-    return { mode, port: record['port'], pid, caPath, startedAt };
+    return { mode, port: record['port'], pid, caPath, startedAt, ...(record['webFetch'] === true ? { webFetch: true } : {}) };
   }
   return { mode, port: record['port'], pid, startedAt };
 }

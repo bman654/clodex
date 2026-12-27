@@ -2,6 +2,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { randomUUID } from 'node:crypto';
 import { isAuthorized } from './auth.js';
 import { webFetchAddressAllowed, webFetchFailure, WebFetchRouting } from '../web-fetch.js';
+import type { FavoriteModel } from '../types.js';
 import type { WebFetchRules } from '../web-tools.js';
 import {
   gatewayAliasTarget,
@@ -208,6 +209,11 @@ function openAiEffort(body: JsonBody): string | undefined {
   return undefined;
 }
 
+function webFetchModel(catalog: ModelCatalog, target: FavoriteModel): ServerModelInfo | undefined {
+  const model = gatewayAliasTarget(catalog.list(), target);
+  return model?.modelFormat === 'openai' && webFetchAddressAllowed(model.apiBaseUrl) ? model : undefined;
+}
+
 export async function startServer(options: ServerOptions): Promise<ServerHandle> {
   silenceSdkWarnings();
   const languageModelCache: LanguageModelCache = new Map();
@@ -215,6 +221,7 @@ export async function startServer(options: ServerOptions): Promise<ServerHandle>
   const contextGuard = loadContextGuard(message => plog(message));
 
   const webFetch = options.webFetch && new WebFetchRouting(options.webFetch);
+  webFetch?.warnUnavailable(target => !!webFetchModel(options.catalog, target));
   const server = createServer((req, res) => {
     void routeRequest(req, res, options, languageModelCache, plog, contextGuard, webFetch);
   });
@@ -348,8 +355,8 @@ async function handleAnthropicMessages(
     plog(`model not found: ${body.model}`);
     return;
   }
-  const model = target ? gatewayAliasTarget(options.catalog.list(), target) : requested;
-  if (!model || (target && (model.modelFormat !== 'openai' || !webFetchAddressAllowed(model.apiBaseUrl)))) {
+  const model = target ? webFetchModel(options.catalog, target) : requested;
+  if (!model) {
     sendJson(res, 400, { error: { message: 'WebFetch target unavailable. Choose a translated model in the published catalog.' } });
     return;
   }

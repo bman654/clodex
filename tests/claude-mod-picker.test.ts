@@ -261,6 +261,17 @@ describe('modelPickerSettings', () => {
     expect(modelPickerSettings(BRIDGE, env)).toEqual({ value: undefined, note: null });
   });
 
+  it('keeps the WebFetch setting when there are no new rows or the picker is too large', () => {
+    const settings = proxyLaunchPickerArg(BRIDGE, env, undefined, true);
+    const onlyDeny = { permissions: { deny: ['Agent(web-fetch)'] } };
+    const launch = { userSettings: true };
+    expect(settingsOf(proxyLaunchPickerArg(bridgeOf([]), env, undefined, true)(launch))).toEqual(onlyDeny);
+    writeUserSettings({ modelPicker: { options: [SOL, LUNA, KIMI] } });
+    expect(settingsOf(settings(launch))).toEqual(onlyDeny);
+    writeUserSettings({ modelPicker: { options: [{ model: 'x'.repeat(MAX_PICKER_SETTINGS_LENGTH) }] } });
+    expect(settingsOf(settings(launch))).toEqual(onlyDeny);
+  });
+
   it('never lets a trace log that cannot be written stop the launch', () => {
     writeUserSettings('not json');
     const picker = proxyLaunchPickerArg(BRIDGE, env, () => { throw new Error('EACCES'); });

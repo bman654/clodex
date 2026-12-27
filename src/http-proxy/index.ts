@@ -290,6 +290,7 @@ export async function runHttpProxyServerCommand(
       port: handle.port,
       pid: process.pid,
       caPath: handle.caCertPath,
+      ...(webFetch ? { webFetch: true } : {}),
       startedAt: new Date().toISOString(),
     });
   }

@@ -12,7 +12,7 @@ import { buildFakeNativeClaude } from './bun-blob-fixture.js';
 import { probeClaudeVersion } from '../src/claude-binary.js';
 import { spawnSync } from 'node:child_process';
 import { bridgeFilePath } from '../src/claude-mod-bridge.js';
-import { parseArgs, runClaudeCommand } from '../src/cli.js';
+import { main, parseArgs, runClaudeCommand } from '../src/cli.js';
 import { loadHttpProxyRoutes, startConfiguredHttpProxy } from '../src/http-proxy/index.js';
 import { findClaudeBinary, launchClaude } from '../src/launch.js';
 import { runLaunchPatchCheck } from '../src/patcher.js';
@@ -198,6 +198,20 @@ describe('clodex claude --proxy', () => {
       else process.env.CLAUDE_CONFIG_DIR = previous;
       rmSync(config, { recursive: true, force: true });
     }
+  });
+
+  it('disables only the web-fetch agent alongside proxy picker rows when rules are active', async () => {
+    await withFreshHome(async home => {
+      const model = { providerId: 'custom-reader', modelId: 'reader' };
+      writeFileSync(join(home, 'web-tools.json'), JSON.stringify({ rules: [{ source: model, webFetch: model }] }));
+      stubProxyMode();
+      expect(await main(['claude', '--proxy', '--', '-p', 'hi'])).toBe(0);
+      const settings = launched().options?.settings;
+      expect(JSON.parse(settings!({ userSettings: true })!)).toEqual({
+        modelPicker: { options: [{ model: 'sol', label: 'Sol', description: 'sol · via clodex · 500K context' }] },
+        permissions: { deny: ['Agent(web-fetch)'] },
+      });
+    });
   });
 
   it('passes no /model picker rows when the binary gave no Claude Code version', async () => {

@@ -84,6 +84,7 @@ function readSourceKey(value: unknown, field: string): string {
 
 export interface WebFetchRules {
   targetFor(source: WebFetchSource): FavoriteModel | undefined;
+  targets(): Iterable<FavoriteModel>;
   fallback?: FavoriteModel;
 }
 
@@ -104,7 +105,16 @@ function validateRules(config: Record<string, unknown>): WebFetchRules | undefin
     fallback = modelPair(webFetch, 'unknownSource.webFetch');
     if (!targets.size) invalid('unknownSource.webFetch', 'Add a model rule first or remove unknownSource.');
   }
-  if (targets.size) return { targetFor: source => targets.get(sourceKey(source)), fallback };
+  if (!targets.size) return;
+  return {
+    targetFor: source => targets.get(sourceKey(source)),
+    *targets() {
+      // Keep the fallback visible even when startup warnings are capped.
+      if (fallback) yield fallback;
+      yield* targets.values();
+    },
+    fallback,
+  };
 }
 
 export function readWebFetchRules(): WebFetchRules | undefined {
