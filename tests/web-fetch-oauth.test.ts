@@ -17,7 +17,10 @@ import { withRegistryWriteLockSync } from '../src/registry/lock.js';
 import * as router from '../src/server/router.js';
 import { postThroughMitm } from './helpers/translated-gateways.js';
 
-vi.mock('@clack/prompts', async original => ({ ...await original<typeof import('@clack/prompts')>(), select: vi.fn() }));
+vi.mock('@clack/prompts', async original => ({
+  ...await original<typeof import('@clack/prompts')>(), select: vi.fn(),
+  spinner: () => ({ start: vi.fn(), stop: vi.fn() }),
+}));
 vi.mock('../src/launch.js', async original => ({
   ...await original<typeof import('../src/launch.js')>(), findClaudeBinary: () => '/fake/claude', launchClaude: vi.fn(),
 }));

@@ -192,9 +192,7 @@ observing the session and agent. These client-supplied IDs separate turns, not u
 server resolves the incoming name as usual, then selects a reader by exact provider and model
 from the filtered catalog. Only translated models outside `api.anthropic.com` can be selected.
 Assigned requests echo the incoming name even under masking and do not follow redirects;
-the server caches their SDK clients separately. The wizard defers its settings until the
-listen mode is known. Settings writes, password migration and password saves recheck
-preferences under the config lock.
+the server caches their SDK clients separately.
 
 Every inference and count_tokens request builds a client-disconnect controller (`watchClientDisconnect`
 in `src/http-utils.ts`, shared with `src/proxy.ts`) and passes its signal to the upstream call — the

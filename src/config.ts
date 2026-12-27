@@ -1,5 +1,4 @@
 import type { UserPreferences } from './types.js';
-import type { ServerRunConfig } from './server/index.js';
 import { randomUUID } from 'node:crypto';
 import { readFileSync, renameSync, unlinkSync } from 'node:fs';
 import { getConfigPath } from './paths.js';
@@ -42,10 +41,10 @@ function writeConfig(config: UserPreferences): void {
   }
 }
 
-function updateConfig<T>(mutate: (config: UserPreferences) => T, read = readJsonFile): T {
+function updateConfig<T>(mutate: (config: UserPreferences) => T): T {
   const configPath = getConfigPath();
   return withRegistryWriteLockSync(() => {
-    const config = read(configPath) ?? {};
+    const config = readJsonFile(configPath) ?? {};
     const result = mutate(config);
     writeConfig(config);
     return result;
@@ -61,11 +60,10 @@ async function updateConfigAsync<T>(
   mutate: (
     config: UserPreferences,
   ) => Promise<AsyncConfigUpdate<T>> | AsyncConfigUpdate<T>,
-  read = readJsonFile,
 ): Promise<T> {
   const configPath = getConfigPath();
   return withRegistryWriteLock(async () => {
-    const config = read(configPath) ?? {};
+    const config = readJsonFile(configPath) ?? {};
     const update = await mutate(config);
     if (update.write) writeConfig(config);
     return update.result;
@@ -135,11 +133,11 @@ export function setAppPathOverride(appId: string, path: string | null): Record<s
 export function resolveBridgeMode(
   command: 'claude' | 'server',
   explicit: import('./types.js').BridgeMode | undefined,
-  opts: { persist?: boolean; read?: (path: string) => UserPreferences } = {},
+  opts: { persist?: boolean } = {},
 ): import('./types.js').BridgeMode {
   const key = command === 'claude' ? 'claudeBridgeMode' : 'serverBridgeMode';
   if (explicit) {
-    if (opts.persist === true) updateConfig(config => { config[key] = explicit; }, opts.read);
+    if (opts.persist === true) savePreferences({ [key]: explicit });
     return explicit;
   }
   return loadPreferences()[key] ?? 'proxy';
@@ -164,17 +162,14 @@ export function recordLaunchSelection(
   providerId: string,
   modelId: string,
   prefs: UserPreferences,
-  checked?: { read: (path: string) => UserPreferences; mode?: UserPreferences['claudeBridgeMode'] },
 ): void {
-  updateConfig(config => {
-    const recent = (checked ? config : prefs).recentModelsByProvider;
-    const previous = recent?.[providerId] ?? [];
-    const updated = [modelId, ...previous.filter(id => id !== modelId)].slice(0, MAX_RECENT_MODELS);
-    config.lastProvider = providerId;
-    config.lastModel = modelId;
-    config.recentModelsByProvider = { ...recent, [providerId]: updated };
-    if (checked?.mode) config.claudeBridgeMode = checked.mode;
-  }, checked?.read);
+  const prevRecent = prefs.recentModelsByProvider?.[providerId] ?? [];
+  const updatedRecent = [modelId, ...prevRecent.filter(id => id !== modelId)].slice(0, MAX_RECENT_MODELS);
+  savePreferences({
+    lastProvider: providerId,
+    lastModel: modelId,
+    recentModelsByProvider: { ...prefs.recentModelsByProvider, [providerId]: updatedRecent },
+  });
 }
 
 const SERVER_PASSWORD_SERVICE = 'clodex-server-password';
@@ -189,9 +184,9 @@ async function getServerPasswordKeyring(): Promise<any | null> {
   }
 }
 
-export async function getSavedServerPassword(read = readJsonFile): Promise<string | null> {
+export async function getSavedServerPassword(): Promise<string | null> {
   const keyring = await getServerPasswordKeyring();
-  if (!keyring) return read(getConfigPath())?.server?.savedPassword ?? null;
+  if (!keyring) return readConfig().server?.savedPassword ?? null;
 
   const savedPassword = await updateConfigAsync(async config => {
     const server = config.server;
@@ -206,7 +201,7 @@ export async function getSavedServerPassword(read = readJsonFile): Promise<strin
       // Fallback: keep in config.json if keyring fails
       return { result: password, write: false };
     }
-  }, read);
+  });
   if (savedPassword) return savedPassword;
 
   try {
@@ -216,27 +211,23 @@ export async function getSavedServerPassword(read = readJsonFile): Promise<strin
   }
 }
 
-export async function setSavedServerPassword(password: string, read?: (path: string) => UserPreferences): Promise<void> {
+export async function setSavedServerPassword(password: string): Promise<void> {
   const keyring = await getServerPasswordKeyring();
-  const saveToKeyring = async () => {
-    if (!keyring) return false;
+  if (keyring) {
     try {
       await keyring.setPassword(password);
-      return true;
+      return;
     } catch {
-      return false;
+      // Fallback
     }
-  };
-  // Only a checked launch needs the config lock before touching the keyring.
-  if (!read && await saveToKeyring()) return;
-  await updateConfigAsync(async config => {
-    if (read && await saveToKeyring()) return { result: undefined, write: false };
+  }
+  await updateConfigAsync(config => {
     config.server = {
       ...(config.server ?? {}),
       savedPassword: password,
     };
     return { result: undefined, write: true };
-  }, read);
+  });
 }
 
 export async function clearSavedServerPassword(): Promise<void> {
@@ -256,23 +247,8 @@ export async function clearSavedServerPassword(): Promise<void> {
   });
 }
 
-export function saveEndpointServerLaunch(
-  setup: ServerRunConfig | undefined,
-  saveMode: boolean,
-  read: (path: string) => UserPreferences,
-): UserPreferences {
-  return updateConfig(config => {
-    if (setup) {
-      const { exposedProviders, ...settings } = setup;
-      config.server = { ...config.server, ...settings, ...(exposedProviders ? { exposedProviders } : {}) };
-    }
-    if (saveMode) config.serverBridgeMode = 'endpoint';
-    return config;
-  }, read);
-}
-
-export function getServerExposedProviders(prefs = readConfig()): string[] | null {
-  const list = prefs.server?.exposedProviders;
+export function getServerExposedProviders(): string[] | null {
+  const list = readConfig().server?.exposedProviders;
   return list && list.length > 0 ? list : null;
 }
 
@@ -285,8 +261,8 @@ export function setServerExposedProviders(providerIds: string[]): void {
   });
 }
 
-export function getServerMaskGatewayIds(prefs = readConfig()): boolean {
-  return prefs.server?.maskGatewayIds ?? true;
+export function getServerMaskGatewayIds(): boolean {
+  return readConfig().server?.maskGatewayIds ?? true;
 }
 
 export function setServerMaskGatewayIds(mask: boolean): void {
@@ -298,8 +274,8 @@ export function setServerMaskGatewayIds(mask: boolean): void {
   });
 }
 
-export function getServerFavoritesOnly(prefs = readConfig()): boolean {
-  return prefs.server?.favoritesOnly ?? false;
+export function getServerFavoritesOnly(): boolean {
+  return readConfig().server?.favoritesOnly ?? false;
 }
 
 export function setServerFavoritesOnly(favoritesOnly: boolean): void {
@@ -311,8 +287,8 @@ export function setServerFavoritesOnly(favoritesOnly: boolean): void {
   });
 }
 
-export function getServerListenMode(prefs = readConfig()): 'local' | 'network' {
-  return prefs.server?.listenMode === 'network' ? 'network' : 'local';
+export function getServerListenMode(): 'local' | 'network' {
+  return readConfig().server?.listenMode === 'network' ? 'network' : 'local';
 }
 
 export function setServerListenMode(listenMode: 'local' | 'network'): void {

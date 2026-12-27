@@ -1,9 +1,9 @@
 import { lstatSync, readFileSync, statSync } from 'node:fs';
 import { isStockClaudeId, stripContextDecorations } from '../claude-mod/hooks/tag.js';
 import { normalizeRouteLookupId } from './context-model-id.js';
-import { getConfigPath, getWebToolsPath } from './paths.js';
+import { getWebToolsPath } from './paths.js';
 import { isValidProviderId } from './registry/validate.js';
-import type { FavoriteModel, UserPreferences } from './types.js';
+import type { FavoriteModel } from './types.js';
 
 export class WebToolsConfigError extends Error {}
 
@@ -107,21 +107,6 @@ function validateRules(config: Record<string, unknown>): WebFetchRules | undefin
   if (targets.size) return { targetFor: source => targets.get(sourceKey(source)), fallback };
 }
 
-export function checkedLaunchPreferences(prefs: UserPreferences, providerId: string): UserPreferences {
-  const recent = prefs.recentModelsByProvider;
-  if (recent === undefined) return prefs;
-  const ids = Object.hasOwn(recent ?? {}, providerId) ? recent[providerId] : [];
-  if (!isObject(recent) || !Array.isArray(ids) || ids.some(id => typeof id !== 'string')) {
-    throw new WebToolsConfigError(`${getConfigPath()}: recentModelsByProvider: check the saved model list.`);
-  }
-  return { ...prefs, recentModelsByProvider: { ...recent, [providerId]: ids } };
-}
-
-export function readWebFetchPreferences(path: string, providerId?: string): UserPreferences {
-  const prefs = readOptionalObject(path)?.value ?? {};
-  return providerId === undefined ? prefs : checkedLaunchPreferences(prefs, providerId);
-}
-
 export function readWebFetchRules(): WebFetchRules | undefined {
   const config = readOptionalObject(getWebToolsPath());
   if (!config) return;
@@ -129,7 +114,6 @@ export function readWebFetchRules(): WebFetchRules | undefined {
   if (memberCount(config.text) !== memberCount(JSON.stringify(config.value))) {
     invalid('root', 'Duplicate JSON fields. Keep each field only once.');
   }
-  if (rules) readOptionalObject(getConfigPath());
   return rules;
 }
 
@@ -137,9 +121,8 @@ function ruleLocation(rules: WebFetchRules): string {
   return `${getWebToolsPath()}: ${rules.fallback ? 'unknownSource.webFetch' : 'rules'}`;
 }
 
-export function directWebFetchError(rules: WebFetchRules, args: readonly string[], source?: FavoriteModel): string | undefined {
+export function directWebFetchError(rules: WebFetchRules, args: readonly string[], source: FavoriteModel): string | undefined {
   if (!rules.fallback) {
-    if (!source) return;
     const matches = (modelId: string) => rules.targetFor({ providerId: source.providerId, modelId }) !== undefined;
     let applies = matches(source.modelId);
     // The client can receive additional --model options after clodex's own launch flags.

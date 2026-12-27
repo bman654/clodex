@@ -4,7 +4,6 @@ import { relayIntro, relayOutro, providerSelectOption, fmtModel, fmtEnabledStar,
 import * as p from '@clack/prompts';
 import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { isDeepStrictEqual } from 'node:util';
 import { findClaudeBinary, launchClaude } from './launch.js';
 import { detectConflicts, buildChildEnv, buildHttpProxyChildEnv } from './env.js';
 import { claudeCodeClientModelId } from './context-model-id.js';
@@ -24,10 +23,8 @@ import {
   type ContextStopAssignment,
 } from './context-stop-args.js';
 import { buildModelMetadata, formatModelMetadata } from './model-metadata.js';
-import { loadRegistry, loadRegistryStrict } from './registry/io.js';
-import { loadRegistryProviders, previewDirectProviders } from './registry/load.js';
-import type { ProviderRegistry } from './registry/types.js';
-import { applySelectedOAuthAccounts, availableProviderModels, hasLegacyCustomAuth, projectProviderCachedModels } from './registry/materialize.js';
+import { loadRegistry } from './registry/io.js';
+import { projectProviderCachedModels } from './registry/materialize.js';
 import { needsFirstRunSetup, runFirstRunWizard } from './first-run.js';
 import { MAX_MODEL_CATALOG } from './constants.js';
 import { singleModelProxyRoute, startProxyCatalog } from './proxy.js';
@@ -43,17 +40,13 @@ import {
 } from './catalog.js';
 import { endpointServerAnswersModelId, runServerCommand } from './server/index.js';
 import { loadPreferences, savePreferences, recordLaunchSelection, resolveBridgeMode } from './config.js';
-import {
-  checkedLaunchPreferences, directWebFetchError, readWebFetchPreferences, readWebFetchRules,
-  WebToolsConfigError, type WebFetchRules,
-} from './web-tools.js';
+import { directWebFetchError, readWebFetchRules, WebToolsConfigError, type WebFetchRules } from './web-tools.js';
 import { pickLocalModel } from './prompts.js';
 import {
   fetchProviderCatalog,
   providersForPicker,
   resolveLocalProviderApiKey,
   selectionWarningAlreadyPrinted,
-  warnAccountSelectionOnce,
 } from './provider-catalog.js';
 import { VERSION } from './constants.js';
 import type { ParsedArgs, FavoriteModel, LocalProvider, LocalProviderModel, ModelAlias } from './types.js';
@@ -949,8 +942,8 @@ function applyContextStopAssignments(
   // `--save` is only consumed by the `models` branch; on the launch path it would
   // fall through to the child, which ignores it silently.
   saveHint = 'Add --save to make it the default.',
-  registry = loadRegistry(),
 ): number {
+  const registry = loadRegistry();
   const modelsByProvider = new Map(
     registry.providers.map(provider => [provider.id, projectProviderCachedModels(provider)]),
   );
@@ -1359,20 +1352,15 @@ async function runClaudeHttpProxyCommand(
 
   if (parsed.dryRun) {
     try {
-      // Resolving a favorite can migrate the registry or refresh its OAuth token.
-      const loaded = webFetch ? undefined : await loadHttpProxyRoutes();
+      const loaded = await loadHttpProxyRoutes();
       console.log('');
       console.log(pc.bold(pc.cyan('  DRY RUN — proxy bridge mode')));
       console.log('  ANTHROPIC_BASE_URL is not set by clodex.');
       console.log('  HTTPS_PROXY/HTTP_PROXY=http://127.0.0.1:<random-port>');
       console.log('  NODE_EXTRA_CA_CERTS=~/.clodex/http-proxy/clodex-ca.pem');
       console.log('');
-      if (loaded) {
-        printHttpProxyModels(loaded.routes, loaded.aliases);
-        reportSkippedHttpProxyFavorites(loaded);
-      } else {
-        console.log('  WebFetch rules loaded. Favorites and credentials were not checked.');
-      }
+      printHttpProxyModels(loaded.routes, loaded.aliases);
+      reportSkippedHttpProxyFavorites(loaded);
       console.log('');
       return 0;
     } catch (err) {
@@ -1486,99 +1474,30 @@ async function runClaudeHttpProxyCommand(
   }
 }
 
-function usesDirectEndpoint(authType: LocalProvider['authType'], model: LocalProviderModel): boolean {
-  return model.modelFormat === 'anthropic' && authType !== 'oauth' && authType !== 'none'
-    && model.compatibility?.supportsCountTokens !== false;
-}
+export async function runClaudeCommand(parsed: ParsedArgs, rules?: WebFetchRules): Promise<number> {
+  const { dryRun, trace, launchProvider, launchModel } = parsed;
+  // --fast: Codex fast mode for this launch. The proxy runs in this process
+  // and the env inherits into every request; an explicit flag outranks any
+  // ambient CLODEX_SERVICE_TIER. Compose it before prerequisite/dry-run handling
+  // so launch previews and real launches resolve the same environment. Tier
+  // semantics (OAuth-only, post-resolution) live in sdk-adapter's resolver.
+  if (parsed.fast) process.env.CLODEX_SERVICE_TIER = 'fast';
+  const claudeArgs = normalizeClaudeAgentArgs(parsed.claudeArgs);
+  const agentStdout = wantsCleanAgentStdout('claude', claudeArgs);
+  setAgentStdoutMode(agentStdout);
 
-function endpointLaunchPlan(parsed: ParsedArgs, prefs: ReturnType<typeof loadPreferences>) {
-  const plan = planLaunchWizard({
-    explicit: { providerId: parsed.launchProvider, modelId: parsed.launchModel },
-    childArgs: parsed.claudeArgs, agent: 'claude', prefs,
-  });
-  if (!plan.error && !plan.skip && process.stdin.isTTY !== true) {
-    const saved = parsed.dryRun ? loadPreferences() : prefs;
-    if (!saved.lastProvider || !saved.lastModel) {
-      plan.error = 'interactive wizard requires a TTY. Pass --provider and --model, or run once interactively.';
-    } else {
-      plan.skip = true;
-      plan.target = { providerId: saved.lastProvider, modelId: saved.lastModel };
-    }
-  }
-  return plan;
-}
-
-interface CheckedEndpointLaunch {
-  rules: WebFetchRules;
-  registry: ProviderRegistry;
-  previewRegistry: ProviderRegistry;
-}
-
-// Keep rejected launches out of registry migrations, unrelated OAuth refreshes and client probes.
-function webFetchPreflight(parsed: ParsedArgs, rules: WebFetchRules): CheckedEndpointLaunch | string {
-  const prefs = loadPreferences();
-  const { target, error } = endpointLaunchPlan(parsed, prefs);
-  if (error) return error;
-  try {
-    const registry = loadRegistryStrict();
-    // Account selection applies to the entire registry before narrowing it to this launch.
-    let selection;
-    try {
-      selection = applySelectedOAuthAccounts(registry.providers, undefined, warnAccountSelectionOnce);
-    } catch (error) {
-      if (!(error instanceof Error)) throw error;
-      return error.message;
-    }
-    const providers = selection.providers.filter(provider =>
-      provider.enabled && (!target || provider.id === target.providerId) && !hasLegacyCustomAuth(provider)
-      && availableProviderModels(provider, 'claude').some(model => !target || model.id === target.modelId),
-    );
-    if (!providers.length) {
-      return target
-        ? 'Provider/model not found or unavailable. Check --provider and --model against clodex providers.'
-        : 'No providers available. Run clodex providers to configure or refresh your models.';
-    }
-    if ((target || !prefs.favoriteModels?.length) && providers.every(provider => availableProviderModels(provider, 'claude')
-      .every(model => (target && model.id !== target.modelId) || usesDirectEndpoint(provider.authType, model)))) {
-      const source = target?.providerId && target.modelId
-        ? { providerId: target.providerId, modelId: target.modelId } : undefined;
-      const error = directWebFetchError(rules, parsed.claudeArgs, source);
-      if (error) return error;
-    }
-    return { rules, registry, previewRegistry: { ...registry, providers } };
-  } catch {
-    return 'Cannot verify the WebFetch route in providers.json. Check the file and its permissions.';
-  }
-}
-
-function launchBridgeMode(command: 'claude' | 'server', parsed: ParsedArgs, proxyRules?: WebFetchRules) {
-  try {
-    return resolveBridgeMode(command, parsed.bridgeMode, {
-      persist: Boolean(parsed.saveBridgeMode) && !parsed.dryRun,
-      ...(proxyRules ? { read: readWebFetchPreferences } : {}),
-    });
-  } catch (error) {
-    if (!(error instanceof WebToolsConfigError)) throw error;
-    console.error(pc.red(`\nError: ${error.message}\n`));
-    return;
-  }
-}
-
-async function prepareClaudeClient(parsed: ParsedArgs, claudeArgs: string[], agentStdout: boolean, proxyRules?: WebFetchRules) {
-  const { dryRun } = parsed;
   // Prerequisite: claude binary
   const claudePath = findClaudeBinary();
   if (!claudePath) {
     console.error(pc.red('\nError: claude binary not found on PATH.\n'));
     console.error('Install Claude Code:');
     console.error('  npm install -g @anthropic-ai/claude-code\n');
-    return;
+    return 1;
   }
 
-  const bridgeMode = launchBridgeMode('claude', parsed, proxyRules);
-  if (bridgeMode === undefined) return;
-  // Checking a patch can migrate the registry even when no patch is applied.
-  if (proxyRules && dryRun) return { bridgeMode, mod: null, claudeVersion: null };
+  const bridgeMode = resolveBridgeMode('claude', parsed.bridgeMode, {
+    persist: Boolean(parsed.saveBridgeMode) && !dryRun,
+  });
 
   // clodex's Claude Code mod, from this package, on Claude Code 2.1.324 and later. It replaces the
   // patch, so the launch-time patch check never offers the patch from the mod's floor: it is put in
@@ -1596,54 +1515,47 @@ async function prepareClaudeClient(parsed: ParsedArgs, claudeArgs: string[], age
     versionFile,
   });
 
-  return { bridgeMode, mod, claudeVersion };
-}
-
-export async function runClaudeCommand(parsed: ParsedArgs, checked?: CheckedEndpointLaunch, proxyRules?: WebFetchRules): Promise<number> {
-  const { dryRun, trace } = parsed;
-  const rules = checked?.rules;
-  // --fast: Codex fast mode for this launch. The proxy runs in this process
-  // and the env inherits into every request; an explicit flag outranks any
-  // ambient CLODEX_SERVICE_TIER. Compose it before prerequisite/dry-run handling
-  // so launch previews and real launches resolve the same environment. Tier
-  // semantics (OAuth-only, post-resolution) live in sdk-adapter's resolver.
-  if (parsed.fast) process.env.CLODEX_SERVICE_TIER = 'fast';
-  const claudeArgs = normalizeClaudeAgentArgs(parsed.claudeArgs);
-  const agentStdout = wantsCleanAgentStdout('claude', claudeArgs);
-  setAgentStdoutMode(agentStdout);
-
-  // With endpoint rules, even --save-mode and the client's version probe must wait for the actual selection.
-  let client;
-  if (!rules) {
-    client = await prepareClaudeClient(parsed, claudeArgs, agentStdout, proxyRules);
-    if (!client) return 1;
-    if (client.bridgeMode === 'proxy') {
-      return runClaudeHttpProxyCommand(parsed, claudeArgs, agentStdout, client.mod, client.claudeVersion !== null, proxyRules);
-    }
+  if (bridgeMode === 'proxy') {
+    return runClaudeHttpProxyCommand(parsed, claudeArgs, agentStdout, mod, claudeVersion !== null, rules);
   }
 
-  const prefs = dryRun && !rules ? {} as ReturnType<typeof loadPreferences> : loadPreferences();
+  const prefs = dryRun ? {} as ReturnType<typeof loadPreferences> : loadPreferences();
   const conflicts = detectConflicts().map(item => rules ? { ...item, value: '[redacted]' } : item);
 
-  const favorites = prefs.favoriteModels ?? [];
-  const launchPlan = endpointLaunchPlan(parsed, prefs);
+  const favorites = dryRun ? [] : (prefs.favoriteModels ?? []);
+  const launchPlan = planLaunchWizard({
+    explicit: { providerId: launchProvider, modelId: launchModel },
+    childArgs: claudeArgs,
+    agent: 'claude',
+    prefs,
+  });
   if (launchPlan.error) {
     console.error(pc.red(`\nError: ${launchPlan.error}\n`));
     return 1;
+  }
+  // Without a TTY the interactive wizard cannot run — fall back to the last-used
+  // provider/model (like print mode) instead of crashing on a clack prompt.
+  if (!launchPlan.skip && process.stdin.isTTY !== true) {
+    const savedPrefs = dryRun ? loadPreferences() : prefs;
+    if (savedPrefs.lastProvider && savedPrefs.lastModel) {
+      launchPlan.skip = true;
+      launchPlan.target = { providerId: savedPrefs.lastProvider, modelId: savedPrefs.lastModel };
+    } else {
+      console.error(pc.red('\nError: interactive wizard requires a TTY. Pass --provider and --model, or run once interactively.\n'));
+      return 1;
+    }
   }
   const switchMenuActive = favorites.length > 0 && !launchPlan.skip;
 
   if (!agentStdout) relayIntro('Claude Code');
 
-  if (!checked && !dryRun && await needsFirstRunSetup()) {
+  if (!dryRun && await needsFirstRunSetup()) {
     const firstRun = await runFirstRunWizard(trace);
     if (firstRun === 'cancel') return 0;
   }
 
   let catalog: Awaited<ReturnType<typeof fetchProviderCatalog>>;
-  if (checked) {
-    catalog = previewDirectProviders(checked.previewRegistry);
-  } else if (agentStdout) {
+  if (agentStdout) {
     try {
       catalog = await fetchProviderCatalog();
     } catch (err) {
@@ -1675,10 +1587,6 @@ export async function runClaudeCommand(parsed: ParsedArgs, checked?: CheckedEndp
   if (allProviders.length === 0) {
     if (blockedLaunchReason) {
       p.log.error(blockedLaunchReason);
-      return 1;
-    }
-    if (checked && catalog.blockedProviders.size) {
-      for (const reason of catalog.blockedProviders.values()) p.log.error(reason);
       return 1;
     }
     p.log.warn('No providers available.');
@@ -1718,6 +1626,7 @@ export async function runClaudeCommand(parsed: ParsedArgs, checked?: CheckedEndp
     if (!agentStdout) {
       p.log.step(`Using ${selectedModel.name || selectedModel.id} (${activeProvider.name})`);
     }
+    if (!dryRun) recordLaunchSelection('claude', activeProvider.id, selectedModel.id, prefs);
   } else {
     let currentInitialProvider = initialProvider;
     while (true) {
@@ -1759,20 +1668,11 @@ export async function runClaudeCommand(parsed: ParsedArgs, checked?: CheckedEndp
         const sel = available[Number(pickedIdx)]!;
         activeProvider = sel.provider;
         selectedModel = sel.model;
+        if (!dryRun) recordLaunchSelection('claude', activeProvider.id, selectedModel.id, prefs);
         break;
       } else {
         activeProvider = allProviders.find(lp => lp.id === providerChoice)!;
-        let pickerPrefs = prefs;
-        if (checked) {
-          try {
-            pickerPrefs = checkedLaunchPreferences(prefs, activeProvider.id);
-          } catch (error) {
-            if (!(error instanceof WebToolsConfigError)) throw error;
-            console.error(pc.red(`\nError: ${error.message}\n`));
-            return 1;
-          }
-        }
-        const pickedModelResult = await pickLocalModel(activeProvider, conflicts, pickerPrefs);
+        const pickedModelResult = await pickLocalModel(activeProvider, conflicts, prefs);
         if (pickedModelResult === 'back') {
           currentInitialProvider = activeProvider.id;
           continue;
@@ -1780,61 +1680,12 @@ export async function runClaudeCommand(parsed: ParsedArgs, checked?: CheckedEndp
         if (!pickedModelResult) return 0;
         selectedModel = pickedModelResult;
 
+        if (!dryRun) recordLaunchSelection('claude', activeProvider.id, selectedModel.id, prefs);
         break;
       }
     }
   }
 
-  const direct = !switchMenuActive && usesDirectEndpoint(activeProvider.authType, selectedModel);
-  if (checked) {
-    const source = { providerId: activeProvider.id, modelId: selectedModel.id };
-    const error = direct
-      ? directWebFetchError(checked.rules, claudeArgs, source)
-      : undefined;
-    if (error) {
-      console.error(pc.red(`\nError: ${error}\n`));
-      return 1;
-    }
-    if (!dryRun) {
-      // Persist OAuth selections only after admission, and never use a stale preflight after a concurrent edit.
-      try {
-        if (!isDeepStrictEqual(loadRegistry().providers, checked.registry.providers)) {
-          console.error(pc.red('\nError: providers.json changed during model selection. Check your providers and retry.\n'));
-          return 1;
-        }
-      } catch {
-        // A parse error from the locked reread can quote part of the registry.
-        console.error(pc.red('\nError: Could not safely persist the selected OAuth account before launch. '
-          + 'Check permissions and repair or restore providers.json, then retry.\n'));
-        return 1;
-      }
-      const providers = checked.previewRegistry.providers.filter(provider => provider.id === source.providerId
-        || (switchMenuActive && favorites.some(fav => fav.providerId === provider.id)));
-      catalog = await loadRegistryProviders(undefined, { registry: { ...checked.registry, providers }, agent: 'claude' });
-      const resolved = findProviderAndModel(catalog, source);
-      if (!resolved || (!switchMenuActive && direct !== usesDirectEndpoint(resolved.provider.authType, resolved.model))) {
-        console.error(pc.red(`\nError: No ${direct ? 'direct connection' : 'gateway route'} available. Check your provider credentials.\n`));
-        return 1;
-      }
-      activeProvider = resolved.provider;
-      selectedModel = resolved.model;
-      client = await prepareClaudeClient({ ...parsed, bridgeMode: 'endpoint', saveBridgeMode: false }, claudeArgs, agentStdout);
-      if (!client) return 1;
-      refreshModelsDevCacheAsync();
-    }
-  }
-  const mod = client?.mod ?? null;
-  if (!dryRun) {
-    // Save both choices from the same checked read under the preferences lock.
-    try {
-      recordLaunchSelection('claude', activeProvider.id, selectedModel.id, prefs, checked ? {
-        read: path => readWebFetchPreferences(path, activeProvider.id), mode: parsed.saveBridgeMode ? parsed.bridgeMode : undefined,
-      } : undefined);
-    } catch (error) {
-      if (!(error instanceof WebToolsConfigError)) throw error;
-      console.warn(`Launch choices not saved. ${error.message}`);
-    }
-  }
   const localProviders = catalog.length > 0 ? catalog : null;
   if (switchMenuActive) {
     const resolveRoute = makeRouteResolver(
@@ -1888,7 +1739,19 @@ export async function runClaudeCommand(parsed: ParsedArgs, checked?: CheckedEndp
   // ── Single-model path ──
 
   const anonymousProvider = activeProvider.authType === 'none';
-  const usesAnthropicProxy = selectedModel.modelFormat === 'anthropic' && !direct;
+  const isOAuthAnthropic = selectedModel.modelFormat === 'anthropic' && activeProvider.authType === 'oauth';
+  const requiresLocalCountEstimate = selectedModel.modelFormat === 'anthropic'
+    && selectedModel.compatibility?.supportsCountTokens === false;
+  const usesAnthropicProxy = selectedModel.modelFormat === 'anthropic' &&
+    (isOAuthAnthropic || anonymousProvider || requiresLocalCountEstimate);
+
+  if (rules && selectedModel.modelFormat === 'anthropic' && !usesAnthropicProxy) {
+    const error = directWebFetchError(rules, claudeArgs, { providerId: activeProvider.id, modelId: selectedModel.id });
+    if (error) {
+      console.error(pc.red(`\nError: ${error}\n`));
+      return 1;
+    }
+  }
 
   if (dryRun) {
     const formatDesc = usesAnthropicProxy
@@ -2023,17 +1886,6 @@ export async function runClaudeCommand(parsed: ParsedArgs, checked?: CheckedEndp
   return exitCode;
 }
 
-function serverRunOptions(parsed: ParsedArgs) {
-  return {
-    quick: parsed.serverQuick,
-    listenMode: parsed.serverListenMode,
-    providersMode: parsed.serverProvidersMode,
-    providerIds: parsed.serverProviderIds,
-    maskGatewayIds: parsed.serverMaskGatewayIds,
-    password: parsed.serverPassword,
-  };
-}
-
 export async function main(args: string[] = process.argv.slice(2)): Promise<number> {
   // Pin clodex's fetch calls to HTTP/1.1 so Node 26 cannot retain a destroyed
   // HTTP/2 session, while still honoring HTTP_PROXY/HTTPS_PROXY/NO_PROXY.
@@ -2048,24 +1900,10 @@ export async function main(args: string[] = process.argv.slice(2)): Promise<numb
     return 1;
   }
 
-  // Both launch paths can save preferences before they start a gateway.
-  let checked: CheckedEndpointLaunch | undefined;
-  let gatewayRules: WebFetchRules | undefined;
+  let webFetch: WebFetchRules | undefined;
   if ((parsed.command === 'claude' || parsed.command === 'server') && !parsed.showHelp && !parsed.showVersion) {
     try {
-      const rules = readWebFetchRules();
-      const mode = rules && resolveBridgeMode(parsed.command, parsed.bridgeMode);
-      if (rules && (mode === 'proxy' || parsed.command === 'server')) {
-        parsed.bridgeMode = mode;
-        gatewayRules = rules;
-      } else if (rules) {
-        const result = webFetchPreflight(parsed, rules);
-        if (typeof result === 'string') {
-          console.error(pc.red(`\nError: ${result}\n`));
-          return 1;
-        }
-        checked = result;
-      }
+      webFetch = readWebFetchRules();
     } catch (error) {
       if (!(error instanceof WebToolsConfigError)) throw error;
       console.error(pc.red(`\nError: ${error.message}\n`));
@@ -2090,7 +1928,7 @@ export async function main(args: string[] = process.argv.slice(2)): Promise<numb
     if (!parsed.contextSave) setSessionContextStops(sessionStopsFrom(contextAssignments));
   }
 
-  if (!parsed.showVersion && !checked && !(gatewayRules && parsed.dryRun)) {
+  if (!parsed.showVersion) {
     refreshModelsDevCacheAsync();
   }
 
@@ -2112,14 +1950,18 @@ export async function main(args: string[] = process.argv.slice(2)): Promise<numb
       printHelp(serverHelpText());
       return 0;
     }
-    const checkedEndpoint = gatewayRules && parsed.bridgeMode === 'endpoint';
-    const bridgeMode = checkedEndpoint ? 'endpoint' : launchBridgeMode('server', parsed, gatewayRules);
-    if (bridgeMode === undefined) return 1;
+    const bridgeMode = resolveBridgeMode('server', parsed.bridgeMode, {
+      persist: Boolean(parsed.saveBridgeMode),
+    });
     return runServerCommand({
       httpProxy: bridgeMode === 'proxy',
-      ...(gatewayRules ? { webFetch: gatewayRules } : {}),
-      ...(checkedEndpoint && parsed.saveBridgeMode ? { saveEndpointMode: true } : {}),
-      ...serverRunOptions(parsed),
+      ...(webFetch ? { webFetch } : {}),
+      quick: parsed.serverQuick,
+      listenMode: parsed.serverListenMode,
+      providersMode: parsed.serverProvidersMode,
+      providerIds: parsed.serverProviderIds,
+      maskGatewayIds: parsed.serverMaskGatewayIds,
+      password: parsed.serverPassword,
       wsDiagnostics: parsed.serverWsDiagnostics,
       port: parsed.serverPort,
       noDiscovery: parsed.serverNoDiscovery,
@@ -2204,26 +2046,16 @@ export async function main(args: string[] = process.argv.slice(2)): Promise<numb
   // accounting the `models` form gives, so reaching the higher-rate band is never
   // silent.
   if (contextAssignments.length > 0) {
-    let registry = checked?.registry;
-    if (gatewayRules && parsed.dryRun) {
-      try {
-        registry = loadRegistryStrict();
-      } catch {
-        console.error(pc.red('Cannot preview context settings. Check providers.json and its permissions.'));
-        return 1;
-      }
-    }
     const code = applyContextStopAssignments(
       contextAssignments,
       false,
       STDERR_CONTEXT_REPORTER,
       'Save it with clodex models --context <model=stop> --save.',
-      registry,
     );
     if (code !== 0) return code;
   }
 
-  return runClaudeCommand(parsed, checked, gatewayRules);
+  return runClaudeCommand(parsed, webFetch);
 }
 
 function isCliEntryPoint(): boolean {

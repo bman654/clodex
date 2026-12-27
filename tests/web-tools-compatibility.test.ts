@@ -1,4 +1,3 @@
-import { log } from '@clack/prompts';
 import { once } from 'node:events';
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import type { IncomingMessage } from 'node:http';
@@ -11,23 +10,19 @@ import { ensureHttpProxyCertificates } from '../src/http-proxy/ca.js';
 import * as proxy from '../src/http-proxy/server.js';
 import { launchClaude } from '../src/launch.js';
 import { getConfigPath, getWebToolsPath } from '../src/paths.js';
-import { refreshModelsDevCacheAsync } from '../src/registry/models-dev.js';
 import { emptyRegistry, saveRegistry } from '../src/registry/io.js';
-import { tryAcquireRegistryLock, withRegistryWriteLockSync } from '../src/registry/lock.js';
+import { withRegistryWriteLockSync } from '../src/registry/lock.js';
 import * as router from '../src/server/router.js';
 import { startScriptedOpenAiUpstream, type ScriptedOpenAiUpstream } from './helpers/scripted-openai-upstream.js';
 import { post, postThroughMitm } from './helpers/translated-gateways.js';
 
 const savePassword = vi.hoisted(() => vi.fn());
-const openKeyring = vi.hoisted(() => vi.fn());
 vi.mock('@napi-rs/keyring', () => ({ Entry: class {
-  constructor() { openKeyring(); }
   setPassword = savePassword;
   getPassword = async () => null;
 } }));
 const wizard = vi.hoisted(() => ({
   favorites: vi.fn(async () => true), mask: vi.fn(async (): Promise<boolean | null> => null), listen: vi.fn(),
-  save: vi.fn(async () => true),
 }));
 vi.mock('../src/server/provider-select.js', () => ({ selectServerProviders: async () => ['openai'] }));
 vi.mock('../src/server/prompts.js', async original => ({
@@ -38,7 +33,7 @@ vi.mock('../src/server/prompts.js', async original => ({
   askListenMode: wizard.listen,
   askUseSavedServerPassword: async () => 'use-saved',
   askServerPassword: async () => 'typed-password',
-  askSaveServerPassword: wizard.save,
+  askSaveServerPassword: async () => true,
 }));
 vi.mock('../src/launch.js', async original => ({
   ...await original<typeof import('../src/launch.js')>(),
@@ -204,18 +199,16 @@ it.each(['wizard', 'password', 'model'])('checks rules before saving the %s', as
   }
 });
 
-it('does not publish a wider catalog if the saved filters become unreadable during startup', async () => {
+it('keeps saved provider filters with active rules', async () => {
   const saved = readFileSync(getConfigPath());
   try {
     writeFileSync(getConfigPath(), JSON.stringify({ server: { exposedProviders: ['other'] } }));
     writeFileSync(getWebToolsPath(), JSON.stringify({ rules: [{ source: model, webFetch: model }] }));
-    vi.mocked(refreshModelsDevCacheAsync).mockImplementationOnce(() => { writeFileSync(getConfigPath(), '{'); });
     const exited = main(['server', '--endpoint', '--quick', '--no-discovery']);
     await Promise.race([vi.waitFor(() => expect(serverPort).toBeDefined()), exited]);
     if (serverPort) process.emit('SIGINT');
     expect(await exited).toBe(1);
     expect(serverPort).toBeUndefined();
-    expect(readFileSync(getConfigPath(), 'utf8')).toBe('{');
   } finally {
     writeFileSync(getConfigPath(), saved);
   }
@@ -230,78 +223,29 @@ function chooseNetwork() {
   });
 }
 
-it.each(['quick', 'wizard'])('does not migrate a password if preferences break while waiting for the lock (%s)', async mode => {
+it.each(['keyring', 'file'])('keeps normal password saving with WebFetch rules (%s)', async scenario => {
   const previous = Object.getOwnPropertyDescriptor(process.stdin, 'isTTY');
   const saved = readFileSync(getConfigPath());
-  const error = vi.spyOn(log, 'error');
-  const original = JSON.stringify({ server: { listenMode: 'network', savedPassword: 'fake-password' }, keep: 'marker' });
-  const damaged = Buffer.from(original);
-  damaged[damaged.indexOf('marker')] = 0xff;
-  try {
-    if (mode === 'wizard') chooseNetwork();
-    writeFileSync(getConfigPath(), original);
-    writeFileSync(getWebToolsPath(), JSON.stringify({ rules: [{ source: model, webFetch: model }] }));
-    savePassword.mockClear();
-    openKeyring.mockImplementationOnce(() => {
-      const lock = tryAcquireRegistryLock(`${getConfigPath()}.lock`)!;
-      setImmediate(() => {
-        writeFileSync(getConfigPath(), damaged);
-        lock.release();
-      });
-    });
-    const args = mode === 'quick' ? ['--quick', '--providers', 'missing'] : [];
-    expect(await main(['server', '--endpoint', ...args])).toBe(1);
-    expect(error).toHaveBeenCalledWith(expect.stringMatching(/config\.json.*invalid JSON/));
-    expect(savePassword).not.toHaveBeenCalled();
-    expect(readFileSync(getConfigPath())).toEqual(damaged);
-  } finally {
-    error.mockRestore();
-    writeFileSync(getConfigPath(), saved);
-    if (previous) Object.defineProperty(process.stdin, 'isTTY', previous);
-    else delete (process.stdin as { isTTY?: boolean }).isTTY;
-  }
-});
-
-it.each(['damaged', 'keyring', 'file'])('rechecks network settings before saving a new password (%s)', async scenario => {
-  const previous = Object.getOwnPropertyDescriptor(process.stdin, 'isTTY');
-  const saved = readFileSync(getConfigPath());
-  const damaged = '{"keep":';
-  const error = vi.spyOn(log, 'error');
   try {
     chooseNetwork();
     writeFileSync(getWebToolsPath(), JSON.stringify({ rules: [{ source: model, webFetch: model }] }));
     writeFileSync(getConfigPath(), '{"keep":true}');
     savePassword.mockClear();
     if (scenario === 'file') savePassword.mockRejectedValueOnce(new Error('Keyring unavailable'));
-    wizard.save.mockImplementationOnce(async () => {
-      expect(JSON.parse(readFileSync(getConfigPath(), 'utf8'))).toMatchObject({ server: { listenMode: 'network' } });
-      if (scenario === 'damaged') writeFileSync(getConfigPath(), damaged);
-      return true;
-    });
     expect(await main(['server', '--endpoint'])).toBe(1);
-    expect(wizard.save).toHaveBeenCalled();
-    const contents = readFileSync(getConfigPath(), 'utf8');
-    if (scenario === 'damaged') {
-      expect(error).toHaveBeenCalledWith(expect.stringMatching(/config\.json.*invalid JSON/));
-      expect(savePassword).not.toHaveBeenCalled();
-      expect(contents).toBe(damaged);
-    } else {
-      expect(savePassword).toHaveBeenCalledWith('typed-password');
-      expect(JSON.parse(contents)).toEqual({ keep: true, server: {
-        favoritesOnly: true, maskGatewayIds: false, listenMode: 'network',
-        ...(scenario === 'file' && { savedPassword: 'typed-password' }),
-      } });
-    }
+    expect(savePassword).toHaveBeenCalledWith('typed-password');
+    expect(JSON.parse(readFileSync(getConfigPath(), 'utf8'))).toEqual({ keep: true, server: {
+      favoritesOnly: true, maskGatewayIds: false, listenMode: 'network',
+      ...(scenario === 'file' && { savedPassword: 'typed-password' }),
+    } });
   } finally {
-    error.mockRestore();
-    wizard.save.mockReset();
     writeFileSync(getConfigPath(), saved);
     if (previous) Object.defineProperty(process.stdin, 'isTTY', previous);
     else delete (process.stdin as { isTTY?: boolean }).isTTY;
   }
 });
 
-it.each(['cancel', 'network', 'damaged', 'local', 'providers'])('checks the server wizard before saving settings (%s)', async scenario => {
+it.each(['cancel', 'network', 'local', 'providers'])('keeps the normal server wizard saves with WebFetch rules (%s)', async scenario => {
   const previous = Object.getOwnPropertyDescriptor(process.stdin, 'isTTY');
   const saved = readFileSync(getConfigPath());
   const original = JSON.stringify({ server: { savedPassword: 'fake-password', listenMode: scenario === 'local' ? 'network' : 'local' }, keep: true });
@@ -318,7 +262,6 @@ it.each(['cancel', 'network', 'damaged', 'local', 'providers'])('checks the serv
       wizard.mask.mockResolvedValueOnce(false);
       wizard.listen.mockImplementationOnce(async () => {
         Object.defineProperty(process.stdin, 'isTTY', { value: false, configurable: true });
-        if (scenario === 'damaged') writeFileSync(getConfigPath(), '{');
         return scenario === 'network' ? 'network' : 'local';
       });
     }
@@ -331,7 +274,12 @@ it.each(['cancel', 'network', 'damaged', 'local', 'providers'])('checks the serv
       // No favorites: the wizard saves its choices, then the empty catalog stops startup.
       expect(JSON.parse(contents)).toEqual({ serverBridgeMode: 'endpoint', keep: true,
         server: { ...(scenario === 'local' && { savedPassword: 'fake-password' }), favoritesOnly: true, maskGatewayIds: false, listenMode: scenario } });
-    } else expect(contents).toBe(scenario === 'damaged' ? '{' : original);
+    } else {
+      expect(JSON.parse(contents)).toEqual({ serverBridgeMode: 'endpoint', keep: true, server: {
+        savedPassword: 'fake-password', listenMode: 'local', favoritesOnly: scenario === 'cancel',
+        ...(scenario === 'providers' && { exposedProviders: ['openai'] }),
+      } });
+    }
   } finally {
     wizard.mask.mockReset().mockResolvedValue(null);
     wizard.listen.mockReset();

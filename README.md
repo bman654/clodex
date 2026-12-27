@@ -472,8 +472,7 @@ absent or use `{}` or `{"rules":[]}` for the usual behavior, including on OpenAI
 Clodex models can have rules. The proxy chooses an available favorite based on the model
 that requested WebFetch, even when the separate page request names Haiku. Only that request
 is redirected. Other requests for Claude still go to Anthropic with their original bytes and
-Claude Code credentials. A rule does not prevent other traffic to Anthropic. With active rules,
-`clodex claude --proxy --dry-run` previews the bridge without loading favorites or checking credentials.
+Claude Code credentials. A rule does not prevent other traffic to Anthropic.
 
 **Private gateway (`clodex claude --endpoint`).** For a different target, save both models
 as favorites and select the Favorites Catalog at launch. An explicit single-model launch
@@ -505,9 +504,7 @@ be matched to individual calls, and unrecognized page requests follow the usual 
 straight to an Anthropic-compatible provider. Clodex cannot see the page processing request
 there. A rule for the selected connection and model or a fallback target (`unknownSource.webFetch`)
 stops the launch. Rules for other models alone leave the direct address, model and credentials
-unchanged. Clodex never inserts a gateway automatically. If an older custom
-connection doesn't record whether it needs a key, clodex can't confirm a direct route without
-reading the key store. With active rules, use a connection with an explicit authentication type.
+unchanged. Clodex never inserts a gateway automatically.
 
 To set rules, create `web-tools.json` by hand next to `config.json` in `~/.clodex`
 (or `$CLODEX_HOME`). Clodex never creates it. Move both files together when moving your
@@ -535,13 +532,11 @@ only for cases where the source model cannot be identified, not for a known mode
 rule or a failed target. Clodex rejects `"deny"`, `trustNetworkClients` and `webSearch`.
 WebFetch covers only separate processing of an already downloaded page, not WebSearch.
 
-Fix an unreadable or invalid rules file before launching. With active rules, an existing
-`config.json` must also be a readable JSON object. Help, provider management and restore
-remain available. With active rules, `clodex claude --endpoint --dry-run` checks the direct route
-against the saved catalog without opening the credential store or running Claude Code.
-A successful preview does not confirm that the key or the client is available.
-If preferences become unreadable during an allowed direct launch with active rules,
-clodex warns and skips saving both the mode and model. Repair `config.json` and retry.
+Clodex reads the rules once at startup. Fix an unreadable or invalid rules file before
+launching. Help, provider management and restore remain available. To check whether an
+explicit single-model launch would bypass a rule without starting a session, use
+`clodex claude --endpoint --provider <provider> --model <model> --dry-run`.
+On a normal launch, `--save-mode` can save the mode before this check.
 
 ### `clodex providers [subcommand]`
 

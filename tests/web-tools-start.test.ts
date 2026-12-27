@@ -1,3 +1,4 @@
+import { log } from '@clack/prompts';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -5,7 +6,8 @@ import { main } from '../src/cli.js';
 import { findClaudeBinary } from '../src/launch.js';
 import { runPatchCommand } from '../src/patcher.js';
 import { getConfigPath } from '../src/paths.js';
-import * as env from '../src/env.js';
+import { emptyRegistry, saveRegistry } from '../src/registry/io.js';
+import { withRegistryWriteLockSync } from '../src/registry/lock.js';
 import { refreshModelsDevCacheAsync } from '../src/registry/models-dev.js';
 import { readWebFetchRules } from '../src/web-tools.js';
 
@@ -87,19 +89,14 @@ it.each([
   { args: ['--provider', 'openai'], reason: /both --provider and --model are required/i },
   { args: [], reason: /wizard requires a TTY.*--provider and --model/i },
   { args: ['--', '--print'], reason: /print mode requires --provider and --model/i },
-  { args: ['--model', 'openai__missing'], reason: /provider\/model not found.*clodex providers/i },
-  { args: [], tty: true, reason: /no providers available.*clodex providers/i },
-])('reports the launch error ($reason) before saving or starting with active rules', async ({ args, reason, tty }) => {
+])('keeps the usual launch error ($reason) with active rules', async ({ args, reason }) => {
   const previous = Object.getOwnPropertyDescriptor(process.stdin, 'isTTY');
   try {
-    Object.defineProperty(process.stdin, 'isTTY', { value: tty ?? false, configurable: true });
+    Object.defineProperty(process.stdin, 'isTTY', { value: false, configurable: true });
     writeFileSync(file, JSON.stringify({ rules: [rule] }));
-    const saved = '{"server":{"savedPassword":"private-marker","listenMode":"network"}}';
-    writeFileSync(getConfigPath(), saved);
-    const error = await refusal(['claude', '--endpoint', '--save-mode', ...args]);
-    expect(error).toMatch(reason);
-    expect(error).not.toMatch(/WebFetch|remove the rules/i);
-    expect(readFileSync(getConfigPath(), 'utf8')).toBe(saved);
+    vi.mocked(findClaudeBinary).mockReturnValueOnce('/fake/claude');
+    expect(await main(['claude', '--endpoint', '--dry-run', ...args])).toBe(1);
+    expect(console.error).toHaveBeenCalledWith(expect.stringMatching(reason));
   } finally {
     if (previous) Object.defineProperty(process.stdin, 'isTTY', previous);
     else delete (process.stdin as { isTTY?: boolean }).isTTY;
@@ -114,22 +111,10 @@ it('rejects network trust flags before saving a mode or migrating the saved pass
   expect(readFileSync(getConfigPath(), 'utf8')).toBe(saved);
 });
 
-it.each([
-  ['{"private-marker":', 'invalid JSON'], ['[]', 'object'], ['null', 'object'], ['"private-marker"', 'object'],
-])('keeps damaged preferences intact with a fallback target (%s)', async (saved, reason) => {
-  writeFileSync(file, JSON.stringify(withFallback));
-  writeFileSync(getConfigPath(), saved);
-  const error = await refusal(['server', '--endpoint', '--save-mode', '--quick']);
-  expect(error).toContain('config.json');
-  expect(error).toContain(reason);
-  expect(readFileSync(getConfigPath(), 'utf8')).toBe(saved);
-});
-
-it.each(['web-tools.json', 'config.json'])('does not treat unreadable %s as absent', async name => {
-  if (name === 'config.json') writeFileSync(file, JSON.stringify({ rules: [rule] }));
-  mkdirSync(join(process.env.CLODEX_HOME!, name));
+it('does not treat unreadable web-tools.json as absent', async () => {
+  mkdirSync(file);
   const error = await refusal(['claude', '--endpoint', '--dry-run']);
-  expect(error).toContain(`${name}: cannot read`);
+  expect(error).toContain('web-tools.json: cannot read');
 });
 
 it.skipIf(process.platform === 'win32')('refuses a dangling symlink instead of opting out', async () => {
@@ -164,55 +149,46 @@ it('previews proxy rules without saving a mode or requiring preferences', async 
   expect(readdirSync(process.env.CLODEX_HOME!)).toEqual(['web-tools.json']);
 });
 
-it.each([false, true])('previews proxy rules without migrating the registry or refreshing credentials (context: %s)', async context => {
-  const path = join(process.env.CLODEX_HOME!, 'providers.json');
+function setUpFavorite() {
   const now = new Date().toISOString();
-  const registry = JSON.stringify({ schemaVersion: 1, providers: [{
-    id: 'openai', name: 'OpenAI', templateId: 'openai', enabled: true, addedAt: now,
-    authType: 'oauth', authRef: 'keyring:oauth:provider:openai-oauth', api: { npm: '@ai-sdk/openai' },
-    modelsCache: { fetchedAt: now, models: [{ id: 'gpt-5.6-sol', name: 'GPT', upstreamModelId: 'gpt-5.6-sol', modelFormat: 'openai' }] },
-  }] });
-  const prefs = JSON.stringify({ favoriteModels: [{ providerId: 'openai-oauth', modelId: 'gpt-5.6-sol' }] });
+  const registry = emptyRegistry();
+  registry.providers.push({
+    id: 'custom-local', name: 'Local', templateId: 'custom-openai', enabled: true, addedAt: now,
+    authType: 'none', authRef: 'none:anonymous', api: { npm: '@ai-sdk/openai-compatible', url: 'http://127.0.0.1:9000/v1' },
+    modelsCache: { fetchedAt: now, models: [{
+      id: 'model-a', name: 'Local', upstreamModelId: 'model-a', modelFormat: 'openai', contextWindow: 200_000,
+    }] },
+  });
+  withRegistryWriteLockSync(() => saveRegistry(registry));
+  writeFileSync(getConfigPath(), JSON.stringify({ favoriteModels: [{ providerId: 'custom-local', modelId: 'model-a' }] }));
   writeFileSync(file, JSON.stringify(withFallback));
-  writeFileSync(getConfigPath(), prefs);
-  writeFileSync(path, registry);
   vi.mocked(findClaudeBinary).mockReturnValueOnce('/fake/claude');
-  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
-  const credential = vi.spyOn(env, 'resolveProviderCredentialWithSource').mockRejectedValue(new Error('Unexpected credential read'));
-  const extra = context ? ['--context', 'clodex:openai-oauth:gpt-5.6-sol=max'] : [];
+}
+
+it.each([false, true])('shows available favorites in a proxy preview with rules (context: %s)', async context => {
+  setUpFavorite();
+  const prefs = readFileSync(getConfigPath(), 'utf8');
+  const output = vi.spyOn(console, 'log').mockImplementation(() => {});
+  const extra = context ? ['--context', 'clodex:custom-local:model-a=max'] : [];
   expect(await main(['claude', '--proxy', '--dry-run', '--save-mode', ...extra])).toBe(0);
-  expect(credential).not.toHaveBeenCalled();
-  expect(readFileSync(path, 'utf8')).toBe(registry);
+  expect(output.mock.calls.flat().join(' ')).toContain('clodex:custom-local:model-a');
   expect(readFileSync(getConfigPath(), 'utf8')).toBe(prefs);
   expect(readdirSync(process.env.CLODEX_HOME!).sort()).toEqual(['config.json', 'providers.json', 'web-tools.json']);
-  expect(refreshModelsDevCacheAsync).not.toHaveBeenCalled();
-  expect(log.mock.calls.flat().join(' ')).toMatch(/credentials.*not checked/i);
 });
 
-it('does not repair or expose a broken registry during a proxy context preview', async () => {
-  writeFileSync(file, JSON.stringify(withFallback));
-  const registry = join(process.env.CLODEX_HOME!, 'providers.json');
-  writeFileSync(registry, '{"private-marker":');
-  expect(await refusal(['claude', '--proxy', '--dry-run', '--context', 'clodex:openai:model-a=max'])).toContain('providers.json');
-  expect(readFileSync(registry, 'utf8')).toBe('{"private-marker":');
+it('keeps the usual unknown model error with a fallback rule', async () => {
+  setUpFavorite();
+  const error = vi.spyOn(log, 'error').mockImplementation(() => {});
+  expect(await main(['claude', '--endpoint', '--dry-run', '--model', 'custom-local__missing'])).toBe(1);
+  expect(error).toHaveBeenCalledWith(expect.stringMatching(/provider\/model not found: custom-local \/ missing/i));
 });
 
-it.each(['claude', 'server'])('keeps damaged preferences intact before saving %s proxy mode', async command => {
+it('keeps the usual empty catalog warning with active rules', async () => {
+  vi.mocked(findClaudeBinary).mockReturnValueOnce('/fake/claude');
   writeFileSync(file, JSON.stringify(withFallback));
-  const damaged = '{"private-marker":';
-  writeFileSync(getConfigPath(), damaged);
-  expect(await refusal([command, '--proxy', '--save-mode'])).toContain('config.json');
-  expect(readFileSync(getConfigPath(), 'utf8')).toBe(damaged);
-});
-
-it.each(['claude', 'server'])('rechecks preferences when saving %s proxy mode with active rules', async command => {
-  writeFileSync(file, JSON.stringify(withFallback));
-  const damaged = '{"private-marker":';
-  vi.mocked(refreshModelsDevCacheAsync).mockImplementationOnce(() => { writeFileSync(getConfigPath(), damaged); });
-  if (command === 'claude') vi.mocked(findClaudeBinary).mockReturnValueOnce('/fake/claude');
-  expect(await main([command, '--proxy', '--save-mode'])).toBe(1);
-  expect(readFileSync(getConfigPath(), 'utf8')).toBe(damaged);
-  expect(console.error).toHaveBeenCalledWith(expect.stringMatching(/config\.json.*invalid JSON/));
+  const warn = vi.spyOn(log, 'warn').mockImplementation(() => {});
+  expect(await main(['claude', '--endpoint', '--dry-run', '--model', 'openai__missing'])).toBe(0);
+  expect(warn).toHaveBeenCalledWith(expect.stringMatching(/no providers available/i));
 });
 
 it.each([

@@ -4,20 +4,17 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { main } from '../src/cli.js';
 import * as env from '../src/env.js';
-import { findClaudeBinary, launchClaude } from '../src/launch.js';
-import { runLaunchPatchCheck } from '../src/patcher.js';
+import { launchClaude } from '../src/launch.js';
 import { getConfigPath, getLogsPath, getProvidersPath, getWebToolsPath } from '../src/paths.js';
 import { emptyRegistry, loadRegistryStrict, saveRegistry } from '../src/registry/io.js';
-import * as lock from '../src/registry/lock.js';
+import { withRegistryWriteLockSync } from '../src/registry/lock.js';
 import { startScriptedOpenAiUpstream, type ScriptedOpenAiUpstream } from './helpers/scripted-openai-upstream.js';
 import { post } from './helpers/translated-gateways.js';
 
-const { withRegistryWriteLockSync } = lock;
-const openKeyring = vi.hoisted(() => vi.fn());
 vi.mock('@napi-rs/keyring', () => ({
+  findCredentials: () => [],
   Entry: class {
-    constructor() { openKeyring(); }
-    getPassword() { return 'secret-marker'; }
+    getPassword() { return null; }
     setPassword() { throw new Error('Unexpected credential write'); }
   },
 }));
@@ -93,78 +90,8 @@ afterEach(async () => {
 
 const other = { ...source, modelId: 'model-c' };
 
-it.each(['mode', 'model'])('preserves preferences damaged after checking the rules but before saving the %s', async stage => {
-  const rules = JSON.stringify({ rules: [{ source: other, webFetch }] });
-  writeFileSync(getWebToolsPath(), rules);
-  const damage = () => writeFileSync(getConfigPath(), '{"private-marker":');
-  if (stage === 'mode') {
-    vi.mocked(findClaudeBinary).mockImplementationOnce(() => { damage(); return '/fake/claude'; });
-  } else {
-    vi.mocked(runLaunchPatchCheck).mockImplementationOnce(async () => damage());
-  }
-  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-  expect(await main(args)).toBe(0);
-  expect(readFileSync(getConfigPath(), 'utf8')).toBe('{"private-marker":');
-  expect(readFileSync(getWebToolsPath(), 'utf8')).toBe(rules);
-  expect(warn).toHaveBeenCalledWith(expect.stringMatching(/not saved.*config\.json/i));
-  expect(warn.mock.calls.flat().join(' ')).not.toContain('private-marker');
-  expect(direct.received).toEqual([{ model: source.modelId }]);
-});
-
-it('saves a checked launch alongside preferences changed during client setup', async () => {
-  writeFileSync(getWebToolsPath(), JSON.stringify({ rules: [{ source: other, webFetch }] }));
-  const edit = { future: true, recentModelsByProvider: { other: ['concurrent'] } };
-  vi.mocked(runLaunchPatchCheck).mockImplementationOnce(async () => writeFileSync(getConfigPath(), JSON.stringify(edit)));
-  expect(await main(args)).toBe(0);
-  expect(JSON.parse(readFileSync(getConfigPath(), 'utf8'))).toMatchObject({
-    future: true, claudeBridgeMode: 'endpoint', lastModel: source.modelId,
-    recentModelsByProvider: { other: ['concurrent'], [source.providerId]: [source.modelId] },
-  });
-});
-
-it('reports a damaged list before the interactive preview reads it', async () => {
-  const previous = Object.getOwnPropertyDescriptor(process.stdin, 'isTTY');
-  try {
-    Object.defineProperty(process.stdin, 'isTTY', { value: true, configurable: true });
-    writeFileSync(getWebToolsPath(), JSON.stringify({ rules: [{ source: other, webFetch }] }));
-    const damaged = '{"recentModelsByProvider":{"custom-source":"invalid"}}';
-    writeFileSync(getConfigPath(), damaged);
-    vi.mocked(select).mockResolvedValueOnce(source.providerId);
-    expect(await main(['claude', '--endpoint', '--dry-run'])).toBe(1);
-    expect(console.error).toHaveBeenCalledWith(expect.stringMatching(/config\.json.*recentModelsByProvider/));
-    expect(readFileSync(getConfigPath(), 'utf8')).toBe(damaged);
-  } finally {
-    if (previous) Object.defineProperty(process.stdin, 'isTTY', previous);
-    else delete (process.stdin as { isTTY?: boolean }).isTTY;
-  }
-});
-
-it('does not overwrite a damaged model list when a direct launch saves its choices', async () => {
-  writeFileSync(getWebToolsPath(), JSON.stringify({ rules: [{ source: other, webFetch }] }));
-  const damaged = '{"recentModelsByProvider":{"custom-source":"invalid"}}';
-  vi.mocked(runLaunchPatchCheck).mockImplementationOnce(async () => writeFileSync(getConfigPath(), damaged));
-  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-  expect(await main(args)).toBe(0);
-  expect(warn).toHaveBeenCalledWith(expect.stringMatching(/not saved.*recentModelsByProvider/));
-  expect(readFileSync(getConfigPath(), 'utf8')).toBe(damaged);
-});
-
-it('keeps unrelated model lists and treats an inherited provider name as a new history', async () => {
-  withRegistryWriteLockSync(() => {
-    const registry = loadRegistryStrict();
-    registry.providers[0]!.id = 'constructor';
-    saveRegistry(registry);
-  });
-  writeFileSync(getWebToolsPath(), JSON.stringify({ rules: [{ source: other, webFetch }] }));
-  const edit = { recentModelsByProvider: { other: 'invalid' } };
-  vi.mocked(runLaunchPatchCheck).mockImplementationOnce(async () => writeFileSync(getConfigPath(), JSON.stringify(edit)));
-  expect(await main(args.map(arg => arg === source.providerId ? 'constructor' : arg))).toBe(0);
-  expect(JSON.parse(readFileSync(getConfigPath(), 'utf8')).recentModelsByProvider).toEqual({
-    other: 'invalid', constructor: [source.modelId],
-  });
-});
-
-it('does not probe a legacy key to guess whether the launch would need a gateway', async () => {
+it.each(['secret-marker', 'local'])('keeps legacy connections with unrelated rules (%s)', async key => {
+  vi.spyOn(env, 'resolveProviderCredentialWithSource').mockResolvedValue({ credential: key });
   withRegistryWriteLockSync(() => {
     const registry = loadRegistryStrict();
     delete registry.providers[0]!.authType;
@@ -172,11 +99,19 @@ it('does not probe a legacy key to guess whether the launch would need a gateway
     saveRegistry(registry);
   });
   writeFileSync(getWebToolsPath(), JSON.stringify({ rules: [{ source: other, webFetch }] }));
-  expect(await main([...args, '--dry-run'])).toBe(1);
-  expect(await main(args)).toBe(1);
-  expect(openKeyring).not.toHaveBeenCalled();
+  expect(await main([...args, '--dry-run'])).toBe(0);
   expect(launchClaude).not.toHaveBeenCalled();
-  expect(readFileSync(getConfigPath(), 'utf8')).toBe(saved);
+  expect(await main(args)).toBe(0);
+  const [child, model] = vi.mocked(launchClaude).mock.calls[0]!;
+  expect(model).toBe(source.modelId);
+  if (key === 'local') {
+    expect(child.CLAUDE_CODE_GATEWAY_HINT_HEADERS).toBe('1');
+    expect(child.ANTHROPIC_BASE_URL).not.toBe(new URL(direct.baseURL).origin);
+  } else {
+    expect(child.ANTHROPIC_BASE_URL).toBe(new URL(direct.baseURL).origin);
+    expect(child.ANTHROPIC_API_KEY).toBe(key);
+  }
+  expect(direct.received).toEqual([{ model: source.modelId }]);
 });
 
 it('distinguishes the same model behind a private gateway from a direct connection', async () => {
@@ -185,7 +120,7 @@ it('distinguishes the same model behind a private gateway from a direct connecti
     registry.providers[0]!.modelsCache!.models[0]!.compatibility = { supportsCountTokens: false };
     saveRegistry(registry);
   });
-  writeFileSync(getWebToolsPath(), JSON.stringify({ rules: [{ source: other, webFetch }] }));
+  writeFileSync(getWebToolsPath(), JSON.stringify({ rules: [{ source, webFetch }] }));
   for (const rules of [true, false]) {
     if (!rules) writeFileSync(getWebToolsPath(), '{}');
     expect(await main(args)).toBe(0);
@@ -195,17 +130,6 @@ it('distinguishes the same model behind a private gateway from a direct connecti
     expect(direct.received).toHaveLength(rules ? 1 : 2);
     expect(target.received).toHaveLength(0);
   }
-});
-
-it('refuses an unreadable route without printing the registry or starting the client', async () => {
-  writeFileSync(getProvidersPath(), '{"secret-marker":oops}');
-  writeFileSync(getWebToolsPath(), JSON.stringify({ rules: [{ source: other, webFetch }] }));
-  expect(await main([...args, '--trace'])).toBe(1);
-  const error = vi.mocked(console.error).mock.calls.flat().join(' ');
-  expect(error).toMatch(/providers\.json.*check/i);
-  expect(error).not.toContain('secret-marker');
-  expect(launchClaude).not.toHaveBeenCalled();
-  expect(readFileSync(getConfigPath(), 'utf8')).toBe(saved);
 });
 
 it.each([['--model', other.modelId], ['--model=model-a', '--model=model-c[1m]']])(
@@ -223,12 +147,21 @@ it.each([false, true])('keeps anonymous custom models in the catalog despite a k
   try {
     Object.defineProperty(process.stdin, 'isTTY', { value: tty, configurable: true });
     vi.stubEnv('CLODEX_KEY_CUSTOM_TARGET', 'override-marker');
+    vi.stubEnv('TEST_MISSING_KEY', undefined);
+    withRegistryWriteLockSync(() => {
+      const registry = loadRegistryStrict();
+      registry.providers.push({ ...registry.providers[0]!, id: 'missing', name: 'Missing', authRef: 'env:TEST_MISSING_KEY' });
+      saveRegistry(registry);
+    });
     writeFileSync(getConfigPath(), JSON.stringify({ recentModelsByProvider: { [webFetch.providerId]: [webFetch.modelId] } }));
     for (const rules of [false, true]) {
       if (rules) writeFileSync(getWebToolsPath(), JSON.stringify({ rules: [{ source, webFetch }] }));
       if (tty) {
         vi.mocked(select).mockImplementationOnce(async options => {
-          expect(options.options).toContainEqual(expect.objectContaining({ value: webFetch.providerId }));
+          const ids = options.options.map(option => option.value);
+          expect(ids).toContain(source.providerId);
+          expect(ids).toContain(webFetch.providerId);
+          expect(ids).not.toContain('missing');
           return webFetch.providerId;
         }).mockResolvedValueOnce(webFetch.modelId);
         vi.mocked(confirm).mockResolvedValueOnce(true);
@@ -251,29 +184,13 @@ it.each([false, true])('keeps anonymous custom models in the catalog despite a k
 });
 
 it('keeps the catalog refusal for a process-scoped key without revealing it', async () => {
-  // Leave no alternative gateway in the interactive picker.
-  withRegistryWriteLockSync(() => {
-    const registry = loadRegistryStrict();
-    registry.providers[1]!.enabled = false;
-    saveRegistry(registry);
-  });
   vi.stubEnv('CLODEX_KEY_CUSTOM_SOURCE', 'override-marker');
   const error = vi.spyOn(log, 'error').mockImplementation(() => {});
   writeFileSync(getWebToolsPath(), JSON.stringify({ rules: [{ source: other, webFetch }] }));
   expect(await main(args)).toBe(1);
   expect(error).toHaveBeenCalledWith(expect.stringMatching(/CLODEX_KEY_CUSTOM_SOURCE.*unset/));
-  const previous = Object.getOwnPropertyDescriptor(process.stdin, 'isTTY');
-  try {
-    Object.defineProperty(process.stdin, 'isTTY', { value: true, configurable: true });
-    expect(await main(['claude', '--endpoint'])).toBe(1);
-    expect(error).toHaveBeenNthCalledWith(2, expect.stringMatching(/CLODEX_KEY_CUSTOM_SOURCE.*unset/));
-  } finally {
-    if (previous) Object.defineProperty(process.stdin, 'isTTY', previous);
-    else delete (process.stdin as { isTTY?: boolean }).isTTY;
-  }
   expect(error.mock.calls.flat().join(' ')).not.toContain('override-marker');
   expect(launchClaude).not.toHaveBeenCalled();
-  expect(readFileSync(getConfigPath(), 'utf8')).toBe(saved);
 });
 
 function addOAuthAccount(id: 'chatgpt' | 'openai-oauth', name: string) {
@@ -290,35 +207,14 @@ function addOAuthAccount(id: 'chatgpt' | 'openai-oauth', name: string) {
   });
 }
 
-function useStoredDirectKey() {
-  withRegistryWriteLockSync(() => {
-    const registry = loadRegistryStrict();
-    registry.providers[0]!.authRef = 'keyring:provider:custom-source';
-    saveRegistry(registry);
-  });
-}
-
-function legacySelection(schemaVersion: number) {
+it.each([3, 4])('persists the selected OAuth account from v%s with unrelated rules', async schemaVersion => {
   addOAuthAccount('chatgpt', 'work');
-  const registry = loadRegistryStrict();
-  const chat = registry.providers.find(provider => provider.id === 'chatgpt')!;
+  const { providers } = loadRegistryStrict();
+  const chat = providers.at(-1)!;
   chat.activeAuthAccount = 'work';
-  if (schemaVersion === 4) chat.authAccounts!.work!.modelsCache = registry.providers[1]!.modelsCache!;
-  return { schemaVersion, providers: registry.providers };
-}
-
-it.each([3, 4])('persists the selected OAuth account from v%s only on an allowed launch', async version => {
-  const legacy = legacySelection(version);
-  const chat = legacy.providers.at(-1)!;
-  const original = JSON.stringify(legacy);
-  writeFileSync(getProvidersPath(), original);
-  writeFileSync(getWebToolsPath(), JSON.stringify({ rules: [{ source, webFetch }] }));
-  expect(await main(args)).toBe(1);
-  expect(readFileSync(getProvidersPath(), 'utf8')).toBe(original);
+  if (schemaVersion === 4) chat.authAccounts!.work!.modelsCache = providers[1]!.modelsCache!;
+  writeFileSync(getProvidersPath(), JSON.stringify({ schemaVersion, providers }));
   writeFileSync(getWebToolsPath(), JSON.stringify({ rules: [{ source: other, webFetch }] }));
-  expect(await main([...args, '--dry-run'])).toBe(0);
-  expect(readFileSync(getProvidersPath(), 'utf8')).toBe(original);
-  expect(launchClaude).not.toHaveBeenCalled();
   expect(await main(args)).toBe(0);
   const persisted = JSON.parse(readFileSync(getProvidersPath(), 'utf8'));
   expect(persisted.schemaVersion).toBe(5);
@@ -326,72 +222,17 @@ it.each([3, 4])('persists the selected OAuth account from v%s only on an allowed
     activeAuthAccount: 'work', authRef: chat.authAccounts!.work!.authRef, defaultAuthRef: chat.authRef,
   });
   expect(persisted.providers.at(-1).modelsCache).toEqual(chat.authAccounts!.work!.modelsCache);
-  expect(openKeyring).not.toHaveBeenCalled();
   expect(direct.received).toEqual([{ model: source.modelId }]);
 });
 
-it.each(['env', 'stored'])('stops before using the %s key if the OAuth selection cannot be persisted', async key => {
-  if (key === 'stored') useStoredDirectKey();
-  const legacy = legacySelection(3);
-  // A dormant selector with a missing slot is readable in v3 but cannot be saved in v5.
-  legacy.providers.push({ ...legacy.providers.at(-1)!, id: 'disabled', enabled: false, activeAuthAccount: 'missing' });
-  const original = JSON.stringify(legacy);
-  writeFileSync(getProvidersPath(), original);
-  writeFileSync(getWebToolsPath(), JSON.stringify({ rules: [{ source: other, webFetch }] }));
-  const resolve = vi.spyOn(env, 'resolveProviderCredentialWithSource');
-  expect(await main(args)).toBe(1);
-  expect(resolve).not.toHaveBeenCalled();
-  expect(console.error).toHaveBeenCalledWith(expect.stringMatching(/safely persist the selected OAuth account.*repair/i));
-  expect(readFileSync(getProvidersPath(), 'utf8')).toBe(original);
-  expect(openKeyring).not.toHaveBeenCalled();
-  expect(launchClaude).not.toHaveBeenCalled();
-});
-
-it('does not quote registry contents if a concurrent edit breaks the OAuth migration', async () => {
-  writeFileSync(getProvidersPath(), JSON.stringify(legacySelection(3)));
-  writeFileSync(getWebToolsPath(), JSON.stringify({ rules: [{ source: other, webFetch }] }));
-  vi.spyOn(lock, 'withRegistryWriteLockSync').mockImplementationOnce((operation, options) => {
-    writeFileSync(getProvidersPath(), 'private-marker');
-    return withRegistryWriteLockSync(operation, options);
-  });
-  expect(await main(args)).toBe(1);
-  expect(console.error).toHaveBeenCalledWith(expect.stringMatching(/safely persist the selected OAuth account.*repair/i));
-  expect(vi.mocked(console.error).mock.calls.flat().join(' ')).not.toContain('private-marker');
-  expect(readFileSync(getProvidersPath(), 'utf8')).toBe('private-marker');
-  expect(launchClaude).not.toHaveBeenCalled();
-});
-
-it('does not use stale credentials if the registry changes during the picker', async () => {
-  const previous = Object.getOwnPropertyDescriptor(process.stdin, 'isTTY');
-  try {
-    Object.defineProperty(process.stdin, 'isTTY', { value: true, configurable: true });
-    writeFileSync(getConfigPath(), JSON.stringify({ recentModelsByProvider: { [source.providerId]: [source.modelId] } }));
-    writeFileSync(getWebToolsPath(), JSON.stringify({ rules: [{ source: other, webFetch }] }));
-    vi.mocked(select).mockResolvedValueOnce(source.providerId).mockResolvedValueOnce(source.modelId);
-    vi.mocked(confirm).mockImplementationOnce(async () => {
-      useStoredDirectKey();
-      return true;
-    });
-    expect(await main(['claude', '--endpoint'])).toBe(1);
-    expect(console.error).toHaveBeenCalledWith(expect.stringMatching(/providers\.json changed.*retry/i));
-    expect(openKeyring).not.toHaveBeenCalled();
-    expect(launchClaude).not.toHaveBeenCalled();
-  } finally {
-    if (previous) Object.defineProperty(process.stdin, 'isTTY', previous);
-    else delete (process.stdin as { isTTY?: boolean }).isTTY;
-  }
-});
-
-it.each(['launch', 'preview', 'stored key'])('refuses a missing OAuth account even with unrelated WebFetch rules (%s)', async mode => {
+it.each([false, true])('refuses a missing OAuth account even with unrelated WebFetch rules (dry run: %s)', async dry => {
   vi.stubEnv('CLODEX_OAUTH_ACCOUNT', 'work');
   addOAuthAccount('chatgpt', 'personal');
-  if (mode === 'stored key') useStoredDirectKey();
   writeFileSync(getWebToolsPath(), JSON.stringify({ rules: [{ source: other, webFetch }] }));
-  expect(await main(mode === 'preview' ? [...args, '--dry-run'] : args)).toBe(1);
+  expect(await main(dry ? [...args, '--dry-run'] : args)).toBe(1);
   expect(console.error).toHaveBeenCalledWith(expect.stringMatching(/CLODEX_OAUTH_ACCOUNT=work.*no account named/));
-  expect(openKeyring).not.toHaveBeenCalled();
   expect(launchClaude).not.toHaveBeenCalled();
-  expect(readFileSync(getConfigPath(), 'utf8')).toBe(saved);
+  if (dry) expect(readFileSync(getConfigPath(), 'utf8')).toBe(saved);
 });
 
 it('warns once but keeps the direct route when another provider has the selected account', async () => {
@@ -403,22 +244,11 @@ it('warns once but keeps the direct route when another provider has the selected
   expect(await main([...args, '--dry-run'])).toBe(0);
   expect(warn).toHaveBeenCalledWith(expect.stringMatching(/CLODEX_OAUTH_ACCOUNT=work.*"chatgpt".*unavailable/));
   expect(await main(args)).toBe(0);
-  expect(warn).toHaveBeenCalledOnce();
-  expect(openKeyring).not.toHaveBeenCalled();
+  expect(warn.mock.calls.filter(([message]) => message.includes('CLODEX_OAUTH_ACCOUNT'))).toHaveLength(1);
   expect(vi.mocked(launchClaude).mock.calls[0]![0]).toMatchObject({
     ANTHROPIC_BASE_URL: new URL(direct.baseURL).origin, ANTHROPIC_API_KEY: 'secret-marker',
   });
   expect(direct.received).toEqual([{ model: source.modelId }]);
-});
-
-it('previews a direct connection without opening the credential store or checking patches', async () => {
-  useStoredDirectKey();
-  writeFileSync(getWebToolsPath(), JSON.stringify({ rules: [{ source: other, webFetch }] }));
-  const code = await main([...args, '--dry-run']);
-  expect(openKeyring).not.toHaveBeenCalled();
-  expect(runLaunchPatchCheck).not.toHaveBeenCalled();
-  expect(code).toBe(0);
-  expect(launchClaude).not.toHaveBeenCalled();
 });
 
 it('checks the selected model in a dry run without saving preferences or launching', async () => {
@@ -437,46 +267,28 @@ it('checks the selected model in a dry run without saving preferences or launchi
   expect(target.received).toHaveLength(0);
 });
 
-it.each([false, true])('keeps a blocked interactive launch read-only (dry run: %s)', async dry => {
+it.each([false, true])('blocks an interactive direct connection with a context override (dry run: %s)', async dry => {
   const previous = Object.getOwnPropertyDescriptor(process.stdin, 'isTTY');
   try {
     Object.defineProperty(process.stdin, 'isTTY', { value: true, configurable: true });
-    writeFileSync(getConfigPath(), JSON.stringify({ favoriteModels: [source] }));
-    writeFileSync(getWebToolsPath(), JSON.stringify({ rules: [{ source: other, webFetch }], invalid: true }));
-    const launch = ['claude', '--endpoint', ...(dry ? ['--dry-run'] : [])];
+    const prefs = JSON.stringify({ recentModelsByProvider: { [source.providerId]: [source.modelId] } });
+    writeFileSync(getConfigPath(), prefs);
+    const launch = ['claude', '--endpoint', '--context', 'custom-source:model-a=max', ...(dry ? ['--dry-run'] : [])];
+    writeFileSync(getWebToolsPath(), JSON.stringify({ rules: [{ source, webFetch }], invalid: true }));
     expect(await main(launch)).toBe(1);
     expect(console.error).toHaveBeenCalledWith(expect.stringMatching(/Unexpected field/i));
     expect(select).not.toHaveBeenCalled();
-    vi.mocked(select).mockReset();
-    writeFileSync(getConfigPath(), saved);
-    const registry = loadRegistryStrict();
-    registry.providers[1]!.enabled = false;
-    registry.providers.push({
-      id: 'openai', templateId: 'openai', name: 'OpenAI', authType: 'oauth', authRef: 'env:TEST_UNUSED_KEY',
-      enabled: true, api: { npm: '@ai-sdk/openai' }, addedAt: new Date().toISOString(),
-    });
-    const original = JSON.stringify(registry);
-    writeFileSync(getProvidersPath(), original);
-    writeFileSync(getWebToolsPath(), JSON.stringify({ rules: [{ source: other, webFetch }], unknownSource: { webFetch } }));
-    const code = await main(launch);
-    expect(readFileSync(getProvidersPath(), 'utf8')).toBe(original);
-    expect(code).toBe(1);
-    expect(console.error).toHaveBeenCalledWith(expect.stringMatching(/direct.*WebFetch.*gateway/i));
-    expect(select).not.toHaveBeenCalled();
-    expect(launchClaude).not.toHaveBeenCalled();
-
-    const prefs = JSON.stringify({ recentModelsByProvider: { [source.providerId]: [source.modelId] } });
-    writeFileSync(getConfigPath(), prefs);
-    writeFileSync(getWebToolsPath(), JSON.stringify({ rules: [{ source, webFetch }] }));
-    vi.mocked(console.error).mockClear();
-    vi.mocked(select).mockResolvedValueOnce(source.providerId).mockResolvedValueOnce(source.modelId);
-    vi.mocked(confirm).mockResolvedValueOnce(true);
-    expect(await main([...launch, '--context', 'custom-source:model-a=max'])).toBe(1);
-    expect(confirm).toHaveBeenCalledOnce();
-    expect(console.error).toHaveBeenCalledWith(expect.stringMatching(/direct.*WebFetch.*gateway/i));
-    expect(readFileSync(getProvidersPath(), 'utf8')).toBe(original);
-    expect(readFileSync(getConfigPath(), 'utf8')).toBe(prefs);
-    expect(launchClaude).not.toHaveBeenCalled();
+    for (const policy of [{ rules: [{ source, webFetch }] }, { rules: [{ source: other, webFetch }], unknownSource: { webFetch } }]) {
+      writeFileSync(getWebToolsPath(), JSON.stringify(policy));
+      vi.mocked(console.error).mockClear();
+      vi.mocked(select).mockResolvedValueOnce(source.providerId).mockResolvedValueOnce(source.modelId);
+      vi.mocked(confirm).mockResolvedValueOnce(true);
+      expect(await main(launch)).toBe(1);
+      expect(console.error).toHaveBeenCalledWith(expect.stringMatching(/direct.*WebFetch.*gateway/i));
+      expect(launchClaude).not.toHaveBeenCalled();
+      if (dry) expect(readFileSync(getConfigPath(), 'utf8')).toBe(prefs);
+    }
+    expect(confirm).toHaveBeenCalledTimes(2);
   } finally {
     if (previous) Object.defineProperty(process.stdin, 'isTTY', previous);
     else delete (process.stdin as { isTTY?: boolean }).isTTY;
@@ -507,7 +319,6 @@ it.each([false, true])('checks the saved or interactively selected direct model 
         expect(code).toBe(1);
         expect(console.error).toHaveBeenCalledWith(expect.stringMatching(/direct.*WebFetch.*gateway/i));
         expect(launchClaude).not.toHaveBeenCalled();
-        expect(readFileSync(getConfigPath(), 'utf8')).toBe(prefs);
       } else {
         expect(code).toBe(0);
         expect(direct.received).toEqual([{ model: source.modelId }]);
@@ -543,14 +354,13 @@ it.each([
   { rules: [{ source: { ...source, modelId: 'model-a[1m]' }, webFetch }] },
   { rules: [{ source: { anthropicModelId: 'claude-haiku-5-5' }, webFetch }], unknownSource: { webFetch } },
   { rules: [{ source: other, webFetch }], unknownSource: { webFetch } },
-])('refuses a direct launch before saving or starting with %j', async policy => {
+])('refuses a direct launch before starting the client with %j', async policy => {
   const rules = JSON.stringify(policy);
   writeFileSync(getWebToolsPath(), rules);
   expect(await main([...args, '--trace', '--', 'question-marker'])).toBe(1);
   expect(launchClaude).not.toHaveBeenCalled();
   expect(direct.received).toHaveLength(0);
   expect(target.received).toHaveLength(0);
-  expect(readFileSync(getConfigPath(), 'utf8')).toBe(saved);
   expect(readFileSync(getWebToolsPath(), 'utf8')).toBe(rules);
   expect(existsSync(getLogsPath())).toBe(false);
   const error = vi.mocked(console.error).mock.calls.flat().join(' ');
