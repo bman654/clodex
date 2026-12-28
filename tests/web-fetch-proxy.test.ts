@@ -255,13 +255,27 @@ for (const command of ['claude', 'server']) {
     });
   }
 
+  it.each(['main', 'subagent', 'workflow'])(`${command} binds %s turns even without WebFetch and clears a previous rule`, async kind => {
+    await launch(command, async () => {
+      const participant = kind === 'main' ? {} : agent;
+      const headers = { ...participant, 'x-claude-code-request-class': kind };
+      for (const tools of [turn(claude).tools, undefined, [], [{ name: 'Read', input_schema: { type: 'object' } }]]) {
+        expect((await send({ ...turn(claude), tools }, headers)).status).toBe(200);
+        await expectPage(x.providerId, participant);
+        expect((await send({ ...turn(canonical), tools }, headers)).status).toBe(200);
+        await expectPage(standard, participant);
+      }
+    }, { rules: rules.slice(0, 1), ...fallback });
+  });
+
   it.each([true, false])(`${command} separates concurrent identical pages in either order (agent first: %s)`, async first => {
     await launch(command, async () => {
-      for (const [headers, system] of [
+      for (const [headers, system, pageHeaders = headers] of [
         [agent, undefined], [{ ...agent, 'x-claude-code-request-class': 'subagent' }, undefined], [agent, subagentBilling],
+        [{ ...agent, 'x-claude-code-request-class': 'workflow' }, undefined, agent],
       ] as const) {
         const turns = [() => send(turn(claude)), () => send({ ...turn(canonical), system }, headers)];
-        const pages = [() => send(page), () => send({ ...page, system }, headers)];
+        const pages = [() => send(page), () => send({ ...page, system }, pageHeaders)];
         if (first) { turns.reverse(); pages.reverse(); }
         for (const call of turns) expect((await call()).status).toBe(200);
         const offset = deliveries.length;
@@ -273,7 +287,7 @@ for (const command of ['claude', 'server']) {
           expect(delivery.messages).toContainEqual({ role: 'user', content: text });
         }
         expect((await send(turn(haiku), headers)).status).toBe(200);
-        await expectPage(standard, headers);
+        await expectPage(standard, pageHeaders);
         await expectPage(x.providerId);
       }
     });
@@ -308,17 +322,20 @@ for (const command of ['claude', 'server']) {
     }, { rules, ...(configured ? fallback : {}) });
   });
 
-  it(`${command} routes a page with at most one leading LF and preserves the entire text`, async () => {
+  it.each([true, false])(`${command} preserves the first page and offset parts with at most one leading LF (hints: %s)`, async hints => {
     await launch(command, async () => {
-      expect((await send(turn(claude), { 'x-claude-code-request-class': 'main' })).status).toBe(200);
-      for (const [prefix, recipient] of [
-        ['', x.providerId], ['\n', x.providerId], ['\n\n', standard], [' ', standard], ['other text\n', standard], ['> ', standard],
+      const part = 'The content below is one part of a longer page: offset 5000\n';
+      expect((await send(turn(claude), hints ? { 'x-claude-code-request-class': 'main' } : {})).status).toBe(200);
+      for (const [content, recipient] of [
+        [text, x.providerId], [part + '\n' + text, x.providerId], ['\n' + text, x.providerId], [part + text, x.providerId],
+        ['\n\n' + text, standard], [' ' + text, standard], ['other text\n' + text, standard], ['> ' + text, standard],
+        [part + 'quote\n' + text, standard], [part + 'Web page content:\n---\nonly', standard],
       ] as const) {
-        const content = prefix + text;
         const offset = deliveries.length;
-        const reply = await send({ ...page, messages: [user(content)] }, { 'x-claude-code-request-class': 'auxiliary' });
+        const reply = await send({ ...page, messages: [user(content)] }, hints ? { 'x-claude-code-request-class': 'auxiliary' } : {});
         expect(reply.status, reply.text).toBe(200);
-        expect(deliveries.slice(offset), JSON.stringify(prefix)).toMatchObject([recipient === standard
+        expect(JSON.parse(reply.text)).toMatchObject({ model: haiku, content: [{ text: recipient }] });
+        expect(deliveries.slice(offset), content).toMatchObject([recipient === standard
           ? { provider: standard, model: haiku, messages: [user(content)] }
           : { provider: recipient, model: 'wire-reader', messages: [{ role: 'user', content }] }]);
       }

@@ -29,7 +29,7 @@ function isPageRequest(body: AnthropicRequest): boolean {
   if (message?.role !== 'user' || !Array.isArray(message.content) || message.content.length !== 1) return false;
   const block = message.content[0];
   return block?.type === 'text' && typeof block.text === 'string'
-    && /^\n?Web page content:\r?\n---\r?\n[\s\S]+\n---\r?\n[\s\S]*\S/.test(block.text);
+    && /^(?:The content below is one part of a longer page: [^\n]*\n)?\n?Web page content:\r?\n---\r?\n[\s\S]+\n---\r?\n[\s\S]*\S/.test(block.text);
 }
 
 interface Session {
@@ -85,7 +85,7 @@ export class WebFetchRouting {
       && /[;\s]cc_is_subagent=true(?:[;\s]|$)/.test(billing.split('\n', 1)[0]!));
     const now = Date.now();
     for (const [key, session] of this.sessions) {
-      if (now - session.touched < 60 * 60_000) break;
+      if (now - session.touched < 24 * 60 * 60_000) break;
       this.sessions.delete(key);
     }
     const invalid = !claudeAgentId && headers['x-claude-code-agent-id'] !== undefined;
@@ -106,8 +106,9 @@ export class WebFetchRouting {
       if (known === null) return { page: true };
       return { page: true, target: known ? this.rules.targetFor(known) : this.rules.fallback };
     }
-    if (!id || agents === null || kind === 'auxiliary' || kind === 'workflow'
-      || !Array.isArray(body.tools) || !body.tools.some(tool => tool?.name === 'WebFetch')) return {};
+    const turn = kind === 'main' || kind === 'subagent' || kind === 'workflow'
+      || (kind === undefined && Array.isArray(body.tools) && body.tools.some(tool => tool?.name === 'WebFetch'));
+    if (!id || agents === null || !turn) return {};
     if (!agents) {
       agents = new Map();
       remember(this.sessions, id, { touched: now, agents }, 512);

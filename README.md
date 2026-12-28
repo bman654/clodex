@@ -500,12 +500,15 @@ against its catalog without probing them or blocking launch. It warns about unav
 (fallback first) and groups any beyond the first three on one line. Long lists are truncated.
 A missing, denied or failing target returns an error instead of sending the page elsewhere.
 
-Clodex uses the last recognized conversation turn for each session and agent, not the model
-named by a background probe. Ordinary aliases use the same rule; Daybreak aliases do not.
+Clodex uses the last recognized conversation turn for each session and agent, including
+agents started by Workflow, not the model named by a background probe. The same rule applies
+to recognized parts of a long page requested with `offset`. Ordinary aliases use the same
+rule; Daybreak aliases do not.
 A known model without a rule keeps its usual route. Missing session or agent history, or a
 subagent detected without its own ID, uses `unknownSource.webFetch` if set, otherwise the
-usual route. History is bounded and expires. Overlapping turns from the same agent cannot
-be matched to individual calls, and unrecognized page requests follow the usual route.
+usual route. History is bounded and expires after 24 hours of session inactivity. Overlapping
+turns from the same agent cannot be matched to individual calls, and unrecognized page
+requests follow the usual route.
 
 **Direct connections.** Some single-model `clodex claude --endpoint` launches send requests
 straight to an Anthropic-compatible provider. Clodex cannot see the page processing request

@@ -333,15 +333,31 @@ async function bothEndpoints(check: Parameters<typeof launch>[0], config?: Param
   await serve(check, config, [...network, '--no-mask-gateway-ids']);
 }
 
+it.each(['main', 'subagent', 'workflow'])('binds %s turns even without WebFetch and clears a previous rule', async kind => {
+  await bothEndpoints(async send => {
+    const participant = kind === 'main' ? {} : agent;
+    const headers = { ...participant, 'x-claude-code-request-class': kind };
+    for (const tools of [turn(page.model).tools, undefined, [], [{ name: 'Read', input_schema: { type: 'object' } }]]) {
+      expect((await send({ ...turn(page.model), tools }, headers)).status).toBe(200);
+      await expectPage(send, x, participant);
+      expect((await send({ ...turn(modelB), tools }, headers)).status).toBe(200);
+      await expectPage(send, a, participant);
+    }
+  }, { rules: rules.slice(0, 1), ...fallback });
+});
+
 it.each([true, false])('separates identical concurrent pages in either order (agent first: %s)', async first => {
   await bothEndpoints(async send => {
     const billing = [{ type: 'text', text: 'x-anthropic-billing-header: cc_version=2; cc_is_subagent=true;' }];
-    for (const [headers, system] of [[agent], [{ ...agent, 'x-claude-code-request-class': 'subagent' }], [agent, billing]] as const) {
+    for (const [headers, system, pageHeaders = headers] of [
+      [agent], [{ ...agent, 'x-claude-code-request-class': 'subagent' }], [agent, billing],
+      [{ ...agent, 'x-claude-code-request-class': 'workflow' }, undefined, agent],
+    ] as const) {
       const calls = [() => send(turn(page.model)), () => send({ ...turn(modelB), system }, headers)];
       if (first) calls.reverse();
       for (const call of calls) expect((await call()).status).toBe(200);
       const count = deliveries.length;
-      const pages = [() => send(page), () => send({ ...page, system }, headers)];
+      const pages = [() => send(page), () => send({ ...page, system }, pageHeaders)];
       if (first) pages.reverse();
       const replies = await Promise.all(pages.map(call => call()));
       expect(replies.map(reply => JSON.parse(reply.text).content[0].text)).toEqual(first ? [y.providerId, x.providerId] : [x.providerId, y.providerId]);
@@ -396,17 +412,20 @@ for (const hints of [true, false]) {
   });
 }
 
-it('routes a page with at most one leading LF and preserves the entire text', async () => {
+it.each([true, false])('preserves the first page and offset parts with at most one leading LF (hints: %s)', async hints => {
   await bothEndpoints(async send => {
-    expect((await send(turn(page.model), { 'x-claude-code-request-class': 'main' })).status).toBe(200);
-    for (const [prefix, recipient] of [
-      ['', x], ['\n', x], ['\n\n', a], [' ', a], ['other text\n', a], ['> ', a],
+    const part = 'The content below is one part of a longer page: offset 5000\n';
+    expect((await send(turn(page.model), hints ? { 'x-claude-code-request-class': 'main' } : {})).status).toBe(200);
+    for (const [content, recipient] of [
+      [text, x], [part + '\n' + text, x], ['\n' + text, x], [part + text, x],
+      ['\n\n' + text, a], [' ' + text, a], ['other text\n' + text, a], ['> ' + text, a],
+      [part + 'quote\n' + text, a], [part + 'Web page content:\n---\nonly', a],
     ] as const) {
-      const content = prefix + text;
       const offset = deliveries.length;
-      const reply = await send({ ...page, messages: [user(content)] }, { 'x-claude-code-request-class': 'auxiliary' });
+      const reply = await send({ ...page, messages: [user(content)] }, hints ? { 'x-claude-code-request-class': 'auxiliary' } : {});
       expect(reply.status, reply.text).toBe(200);
-      expect(deliveries.slice(offset), JSON.stringify(prefix)).toMatchObject([{
+      expect(JSON.parse(reply.text)).toMatchObject({ model: page.model, content: [{ text: recipient.providerId }] });
+      expect(deliveries.slice(offset), content).toMatchObject([{
         provider: recipient.providerId, model: `wire-${recipient.modelId}`, messages: [{ role: 'user', content }],
       }]);
     }
@@ -430,8 +449,10 @@ it('keeps quotes, other tools, probes and compaction off the page route and out 
       await send(turn(modelB), headers);
       await expectPage(send, x);
     }
-    await send(page, { 'x-claude-code-request-class': 'main' });
-    expect(deliveries.at(-1)?.provider).toBe(a.providerId);
+    for (const kind of ['main', 'workflow']) {
+      await send(page, { 'x-claude-code-request-class': kind });
+      expect(deliveries.at(-1)?.provider).toBe(a.providerId);
+    }
   });
 });
 
@@ -828,6 +849,46 @@ it.each(endpoints)('$name retries only the chosen OAuth route after a 401 even i
       vi.unstubAllGlobals();
     }
   });
+});
+
+it('keeps the chosen reader when approval takes 61 minutes', async () => {
+  await bothEndpoints(async send => {
+    expect((await send(turn(page.model))).status).toBe(200);
+    const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 61 * 60_000);
+    try {
+      await expectPage(send, x);
+    } finally {
+      now.mockRestore();
+    }
+  });
+});
+
+it('expires each session after a day of inactivity, including a lost agent ID', () => {
+  writeFileSync(getWebToolsPath(), JSON.stringify({ rules, ...fallback }));
+  const routing = new WebFetchRouting(readWebFetchRules()!);
+  const active = { 'x-claude-code-session-id': session };
+  const idle = { 'x-claude-code-session-id': '22222222-2222-4222-8222-222222222222' };
+  const lost = { 'x-claude-code-session-id': '33333333-3333-4333-8333-333333333333' };
+  const source = turn(page.model);
+  const now = vi.spyOn(Date, 'now').mockReturnValue(0);
+  try {
+    routing.observe(source, active).bind!(a);
+    routing.observe(source, idle).bind!(b);
+    routing.observe(source, { ...lost, 'x-claude-code-request-class': 'subagent' });
+    now.mockReturnValue(86_400_000 - 1);
+    expect(routing.observe(page, active).target).toEqual(x);
+    expect(routing.observe(source, lost).bind).toBeUndefined();
+    now.mockReturnValue(86_400_000);
+    expect(routing.observe(page, idle).target).toEqual(z);
+    expect(routing.observe(page, active).target).toEqual(x);
+    expect(routing.observe(page, lost).target).toEqual(z);
+    expect(routing.observe(source, lost).bind).toBeUndefined();
+    now.mockReturnValue(2 * 86_400_000);
+    routing.observe(source, lost).bind!(b);
+    expect(routing.observe(page, lost).target).toEqual(y);
+  } finally {
+    now.mockRestore();
+  }
 });
 
 it('bounds agents and sessions, forgets inactive entries and clears state on close', () => {
