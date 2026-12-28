@@ -2,7 +2,7 @@ import type { IncomingHttpHeaders } from 'node:http';
 import { APICallError, RetryError } from 'ai';
 import { claudeCodeCompactionKind, claudeCodeRequestClass } from './claude-code-compact-prompt.js';
 import { CLAUDE_CODE_BILLING_HEADER_PREFIX } from './oauth/claude-identity.js';
-import { classifyClaudeCodeCompaction, extractClaudeAgentIds, extractClaudeSessionId, type AnthropicRequest } from './sdk-adapter.js';
+import { classifyClaudeCodeCompaction, extractClaudeSessionId, type AnthropicRequest } from './sdk-adapter.js';
 import { OAuthSignInRequiredError } from './oauth/refresh.js';
 import { oauthRefreshFailureMessage } from './oauth/refresh-http.js';
 import { emitParentNotice } from './parent-notice.js';
@@ -126,7 +126,9 @@ export class WebFetchRouting {
   } {
     const header = headers['x-claude-code-session-id'];
     const id = extractClaudeSessionId(body, typeof header === 'string' ? header : undefined);
-    const { claudeAgentId } = extractClaudeAgentIds(headers);
+    const agentHeader = headers['x-claude-code-agent-id'];
+    const agent = typeof agentHeader === 'string' ? agentHeader.trim() : '';
+    const claudeAgentId = /^[A-Za-z0-9._@-]+$/.test(agent) ? agent.slice(0, 256) : undefined;
     const first = Array.isArray(body.system) ? body.system[0] : undefined;
     const billing = typeof first === 'object' ? first?.text : undefined;
     const kind = claudeCodeRequestClass(headers);
@@ -138,7 +140,7 @@ export class WebFetchRouting {
       if (now - session.touched < 24 * 60 * 60_000) break;
       this.sessions.delete(key);
     }
-    const invalid = !claudeAgentId && headers['x-claude-code-agent-id'] !== undefined;
+    const invalid = !claudeAgentId && agentHeader !== undefined;
     let agents = id ? this.sessions.get(id)?.agents : null;
     if (id) {
       if (!claudeAgentId && subagent) agents = null;

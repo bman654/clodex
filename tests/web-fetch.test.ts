@@ -407,12 +407,32 @@ it.each([true, false])('separates identical concurrent pages in either order (ag
   });
 });
 
+it.each([true, false])('keeps Agent Teams readers separate from the main conversation (fallback: %s)', async configured => {
+  await bothEndpoints(async send => {
+    const scout = { 'x-claude-code-agent-id': 'scout@session-ae0ecf2d' };
+    const writer = { 'x-claude-code-agent-id': 'writer@session-ae0ecf2d' };
+    const subagent = { 'x-claude-code-request-class': 'subagent', 'x-claude-code-parent-agent-id': 'parent' };
+    expect((await send(turn(page.model))).status).toBe(200);
+    expect((await send(turn(modelB), { ...scout, ...subagent })).status).toBe(200);
+    await expectPage(send, x);
+    expect((await send(turn('anthropic-custom-y__reader'), { ...writer, ...subagent })).status).toBe(200);
+    await expectPage(send, y, scout);
+    await expectPage(send, a, writer);
+    await expectPage(send, configured ? z : a, { ...scout, 'x-claude-code-session-id': '22222222-2222-4222-8222-222222222222' });
+  }, { rules, ...(configured ? fallback : {}) });
+});
+
 it.each([true, false])('uses the fallback only for unknown sources (configured: %s)', async configured => {
   await bothEndpoints(async send => {
     const unknown = configured ? z : a;
     expect((await send(turn(page.model))).status).toBe(200);
     await expectPage(send, unknown, agent);
-    await expectPage(send, unknown, { 'x-claude-code-agent-id': 'bad id' });
+    for (const id of ['', 'bad id']) {
+      const headers = { 'x-claude-code-agent-id': id };
+      await expectPage(send, unknown, headers);
+      expect((await send(turn(page.model), headers)).status).toBe(200);
+      await expectPage(send, unknown, headers);
+    }
     await expectPage(send, unknown, { 'x-claude-code-session-id': '' });
     expect((await send(turn(modelB), agent)).status).toBe(200);
     await expectPage(send, a, agent);

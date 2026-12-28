@@ -525,6 +525,9 @@ usual route. History is bounded and expires after 24 hours of session inactivity
 turns from the same agent cannot be matched to individual calls, and unrecognized page
 requests follow the usual route.
 
+If an `agent` hook runs inside a subagent before WebFetch, it can replace the model clodex
+remembers for that subagent. The page may then follow the hook model's rule instead.
+
 **Direct connections.** Some single-model `clodex claude --endpoint` launches send requests
 straight to an Anthropic-compatible provider. Clodex cannot see the page processing request
 there. A rule for the selected connection and model or a fallback target (`unknownSource.webFetch`)

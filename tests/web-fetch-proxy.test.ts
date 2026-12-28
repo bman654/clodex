@@ -278,13 +278,33 @@ for (const command of ['claude', 'server']) {
     });
   });
 
+  it.each([true, false])(`${command} keeps Agent Teams readers separate from the main conversation (fallback: %s)`, async configured => {
+    await launch(command, async () => {
+      const scout = { 'x-claude-code-agent-id': 'scout@session-ae0ecf2d' };
+      const writer = { 'x-claude-code-agent-id': 'writer@session-ae0ecf2d' };
+      const subagent = { 'x-claude-code-request-class': 'subagent', 'x-claude-code-parent-agent-id': 'parent' };
+      expect((await send(turn(claude))).status).toBe(200);
+      expect((await send(turn(canonical), { ...scout, ...subagent })).status).toBe(200);
+      await expectPage(x.providerId);
+      expect((await send(turn(haiku), { ...writer, ...subagent })).status).toBe(200);
+      await expectPage(y.providerId, scout);
+      await expectPage(standard, writer);
+      await expectPage(configured ? z.providerId : standard, { ...scout, 'x-claude-code-session-id': '22222222-2222-4222-8222-222222222222' });
+    }, { rules, ...(configured ? fallback : {}) });
+  });
+
   it.each([true, false])(`${command} isolates missing agent IDs and unknown sessions (fallback: %s)`, async configured => {
     await launch(command, async () => {
       const unknown = configured ? z.providerId : standard;
       await expectPage(unknown, { 'x-claude-code-session-id': '' });
       expect((await send(turn(claude))).status).toBe(200);
       await expectPage(unknown, agent);
-      await expectPage(unknown, { 'x-claude-code-agent-id': 'bad id' });
+      for (const id of ['', 'bad id']) {
+        const headers = { 'x-claude-code-agent-id': id };
+        await expectPage(unknown, headers);
+        expect((await send(turn(canonical), headers)).status).toBe(200);
+        await expectPage(unknown, headers);
+      }
       await expectPage(x.providerId);
       expect((await send(turn(canonical), agent)).status).toBe(200);
       let i = 0;
