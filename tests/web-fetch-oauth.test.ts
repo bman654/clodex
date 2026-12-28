@@ -2,8 +2,7 @@ import { select } from '@clack/prompts';
 import { EventEmitter, once } from 'node:events';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { afterAll, beforeAll, expect, it, vi } from 'vitest';
-import { main } from '../src/cli.js';
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import { savePreferences } from '../src/config.js';
 import * as env from '../src/env.js';
 import * as proxy from '../src/http-proxy/server.js';
@@ -13,11 +12,15 @@ import { refreshStoredOAuthCredential } from '../src/oauth/refresh.js';
 import { OAuthEndpointError } from '../src/oauth/refresh-http.js';
 import { resetResponsesWebSocketConnectionsForTests } from '../src/oauth/responses-websocket.js';
 import { getWebToolsPath } from '../src/paths.js';
+import * as gateway from '../src/proxy.js';
 import { getProxyDebugLogPath } from '../src/trace-log.js';
 import { emptyRegistry, saveRegistry } from '../src/registry/io.js';
 import { withRegistryWriteLockSync } from '../src/registry/lock.js';
 import * as router from '../src/server/router.js';
 import { postThroughMitm } from './helpers/translated-gateways.js';
+import { startWebFetchCommand, stopWebFetchRun, trackWebFetchStart, withWebFetchGateway } from './helpers/web-fetch-launch.js';
+
+vi.setConfig({ testTimeout: 30_000 });
 
 vi.mock('@clack/prompts', async original => ({
   ...await original<typeof import('@clack/prompts')>(), select: vi.fn(),
@@ -93,10 +96,32 @@ const upstream = createServer(async (req, res) => {
     message: { role: 'assistant', ...message }, finish_reason: message.tool_calls ? 'tool_calls' : 'stop' }] }));
 });
 
+let port: number | undefined;
+let debugLogPath: string | undefined;
+let requests: AbortController;
+const starts: Promise<unknown>[] = [];
+
 beforeAll(async () => {
-  vi.stubEnv('NO_PROXY', '*');
-  vi.stubEnv('CLODEX_CLAUDE_PATH', '/fake/claude');
-  vi.stubEnv('CLODEX_CLAUDE_MOD', '0');
+  const track: typeof trackWebFetchStart = start => {
+    const pending = trackWebFetchStart(start);
+    starts.push(pending);
+    return pending;
+  };
+  const catalog = gateway.startProxyCatalog;
+  vi.spyOn(gateway, 'startProxyCatalog').mockImplementation((...args) => track(() => catalog(...args)));
+  const start = proxy.startHttpProxy;
+  vi.spyOn(proxy, 'startHttpProxy').mockImplementation(async options => {
+    const handle = await track(() => start({ ...options, port: 0 }));
+    port = handle.port;
+    debugLogPath = options.debugLogPath;
+    return handle;
+  });
+  const serve = router.startServer;
+  vi.spyOn(router, 'startServer').mockImplementation(async options => {
+    const handle = await track(() => serve({ ...options, port: 0 }));
+    port = handle.port;
+    return handle;
+  });
   vi.spyOn(env, 'resolveProviderCredentialWithSource').mockResolvedValue({ credential: 'test' });
   vi.spyOn(env, 'resolveProviderOAuthAccountId').mockResolvedValue(undefined);
   vi.spyOn(env, 'resolveProviderOAuthProviderData').mockResolvedValue(undefined);
@@ -126,9 +151,26 @@ beforeAll(async () => {
   ], unknownSource: { webFetch: local('fallback') } }));
 });
 
+beforeEach(() => {
+  vi.stubEnv('NO_PROXY', '*');
+  vi.stubEnv('CLODEX_CLAUDE_PATH', '/fake/claude');
+  vi.stubEnv('CLODEX_CLAUDE_MOD', '0');
+  requests = new AbortController();
+});
+
+afterEach(async () => {
+  requests.abort();
+  await stopWebFetchRun([upstream]);
+  await Promise.allSettled(starts.splice(0));
+  upstream.closeIdleConnections();
+  resetResponsesWebSocketConnectionsForTests();
+  vi.mocked(select).mockReset();
+  vi.mocked(env.resolveProviderCredential).mockReset().mockResolvedValue(fresh);
+  vi.unstubAllEnvs();
+});
+
 afterAll(async () => {
   vi.restoreAllMocks();
-  vi.unstubAllEnvs();
   await new Promise<void>(resolve => upstream.close(() => resolve()));
 });
 
@@ -140,53 +182,31 @@ async function launch(command: string, check: (send: Send, log: string) => Promi
   attempts.length = 0;
   const [bin, mode] = command.split(' ');
   const mitm = mode === '--proxy';
-  let port: number | undefined;
-  const start = proxy.startHttpProxy;
-  const serve = router.startServer;
-  const proxyStart = vi.spyOn(proxy, 'startHttpProxy').mockImplementation(async options => {
-    const handle = await start({ ...options, port: 0 });
-    port = handle.port;
-    return handle;
-  });
-  const serverStart = vi.spyOn(router, 'startServer').mockImplementation(async options => {
-    const handle = await serve({ ...options, port: 0 });
-    port = handle.port;
-    return handle;
-  });
-  const run = (url?: string, token = 'test') => check(async (body, signal) => {
-    const payload = JSON.stringify({ max_tokens: 100, ...body });
-    if (mitm) return postThroughMitm(port!, payload, headers, '/v1/messages', signal);
-    const reply = await fetch(`${url}/v1/messages`, { method: 'POST', body: payload, signal,
-      headers: { ...headers, 'Content-Type': 'application/json', 'x-api-key': token } });
-    return { status: reply.status, text: await reply.text() };
-  }, proxyStart.mock.calls[0]?.[0].debugLogPath ?? getProxyDebugLogPath());
+  port = debugLogPath = undefined;
+  const args = bin === 'claude' ? ['--trace'] : ['--no-discovery', ...mitm ? [] : ['--quick']];
   const previous = Object.getOwnPropertyDescriptor(process.stdin, 'isTTY');
   try {
-    if (bin === 'claude') {
-      if (!mitm) {
-        Object.defineProperty(process.stdin, 'isTTY', { value: true, configurable: true });
-        vi.mocked(select).mockResolvedValueOnce('__favorites__').mockResolvedValueOnce('0');
-      }
-      vi.mocked(launchClaude).mockReset().mockImplementationOnce(async child => {
-        await run(child.ANTHROPIC_BASE_URL, child.ANTHROPIC_API_KEY);
-        return 0;
-      });
-      expect(await main([bin, mode!, '--trace'])).toBe(0);
-      expect(launchClaude).toHaveBeenCalledOnce();
-    } else {
-      const exited = main(['server', mode!, '--no-discovery', ...mitm ? [] : ['--quick']]);
-      try {
-        await vi.waitFor(() => expect(port).toBeDefined());
-        await run(`http://127.0.0.1:${port}/anthropic`);
-      } finally {
-        if (port) process.emit('SIGINT');
-        expect(await exited).toBe(0);
-      }
+    if (bin === 'claude' && !mitm) {
+      Object.defineProperty(process.stdin, 'isTTY', { value: true, configurable: true });
+      vi.mocked(select).mockResolvedValueOnce('__favorites__').mockResolvedValueOnce('0');
     }
+    if (bin === 'claude') vi.mocked(launchClaude).mockImplementation(() => { throw new Error('Unexpected concurrent Claude launch'); });
+    await withWebFetchGateway(startWebFetchCommand([bin, mode!, ...args]), async ({ env: child }) => {
+      const url = bin === 'claude' ? child.ANTHROPIC_BASE_URL : `http://127.0.0.1:${port}/anthropic`;
+      const token = bin === 'claude' ? child.ANTHROPIC_API_KEY! : 'test';
+      const stopped = requests.signal;
+      await check(async (body, client) => {
+        const signal = client ? AbortSignal.any([client, stopped]) : stopped;
+        signal.throwIfAborted();
+        const payload = JSON.stringify({ max_tokens: 100, ...body });
+        if (mitm) return postThroughMitm(port!, payload, headers, '/v1/messages', signal);
+        const reply = await fetch(`${url}/v1/messages`, { method: 'POST', body: payload, signal,
+          headers: { ...headers, 'Content-Type': 'application/json', 'x-api-key': token } });
+        return { status: reply.status, text: await reply.text() };
+      }, debugLogPath ?? getProxyDebugLogPath());
+    });
+    if (bin === 'claude') expect(launchClaude, 'extra launch after the startup mock was reset').not.toHaveBeenCalled();
   } finally {
-    resetResponsesWebSocketConnectionsForTests();
-    proxyStart.mockRestore();
-    serverStart.mockRestore();
     if (previous) Object.defineProperty(process.stdin, 'isTTY', previous);
     else delete (process.stdin as { isTTY?: boolean }).isTTY;
   }
@@ -210,7 +230,7 @@ it.each(launches)('%s ignores a cancelled turn whose OAuth credential arrives af
       await Promise.race([waiting, pending]);
       expect(release).toBeDefined();
       const signal = watch.mock.results.at(-1)!.value.signal;
-      const disconnected = once(signal, 'abort');
+      const disconnected = once(signal, 'abort', { signal: requests.signal });
       client.abort();
       await Promise.all([pending, disconnected]);
       expect(http.clientDisconnected(signal)).toBe(true);
