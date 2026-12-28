@@ -750,17 +750,22 @@ it.each([401, 403])('distinguishes a reader %s from the usual route and gateway 
 });
 
 it.each(endpoints)('$name identifies an offline page reader without inventing an HTTP response', async ({ start }) => {
-  const offline = createServer();
-  offline.listen(0, '127.0.0.1');
-  await once(offline, 'listening');
-  const address = offline.address();
-  await new Promise<void>(resolve => offline.close(() => resolve()));
-  if (!address || typeof address === 'string') throw new Error('No upstream port');
+  const baseURL = 'http://127.0.0.1/offline/v1';
+  const original = globalThis.fetch;
+  const offline = vi.fn(async () => {
+    const cause = Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' });
+    throw new TypeError('fetch failed', { cause });
+  });
   const previous = process.env.CLODEX_UPSTREAM_MAX_RETRIES;
   vi.stubEnv('CLODEX_UPSTREAM_MAX_RETRIES', '0');
   try {
-    await start({ ...route(2), baseURL: `http://127.0.0.1:${address.port}/v1` }, async send => {
+    vi.stubGlobal('fetch', (input: string | URL | Request, init?: RequestInit) => {
+      const url = input instanceof Request ? input.url : String(input);
+      return url === `${baseURL}/chat/completions` ? offline() : original(input, init);
+    });
+    await start({ ...route(2), baseURL }, async send => {
       const reply = await send(processing);
+      expect(offline).toHaveBeenCalledTimes(1);
       expect(reply.status).toBe(502);
       expect(reply.text).not.toMatch(/HTTP 500|\/login/);
       expect(reply.text).toMatch(/custom-x:reader.*connection refused/i);
@@ -768,6 +773,7 @@ it.each(endpoints)('$name identifies an offline page reader without inventing an
       expect((await send(turn(a.providerId))).status).toBe(200);
     });
   } finally {
+    vi.unstubAllGlobals();
     vi.stubEnv('CLODEX_UPSTREAM_MAX_RETRIES', previous);
   }
 });
