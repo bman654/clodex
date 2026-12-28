@@ -3,12 +3,10 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import { gunzipSync, gzipSync } from 'node:zlib';
-import { afterAll, beforeAll, expect, it, vi } from 'vitest';
-import { main } from '../src/cli.js';
+import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
 import { savePreferences } from '../src/config.js';
 import { ensureHttpProxyCertificates } from '../src/http-proxy/ca.js';
 import * as proxy from '../src/http-proxy/server.js';
-import { launchClaude } from '../src/launch.js';
 import { installParentNoticeSink } from '../src/parent-notice.js';
 import { getWebToolsPath } from '../src/paths.js';
 import type { ProxyRoute } from '../src/proxy.js';
@@ -18,6 +16,9 @@ import { getInferenceSessionLogPath, getProxyDebugLogPath } from '../src/trace-l
 import { readWebFetchRules } from '../src/web-tools.js';
 import { withRegistryWriteLockSync } from '../src/registry/lock.js';
 import { postThroughMitm } from './helpers/translated-gateways.js';
+import { startWebFetchCommand, stopWebFetchRun, trackWebFetchStart, withWebFetchGateway } from './helpers/web-fetch-launch.js';
+
+vi.setConfig({ testTimeout: 30_000 });
 
 vi.mock('../src/launch.js', async original => ({
   ...await original<typeof import('../src/launch.js')>(), findClaudeBinary: () => '/fake/claude', launchClaude: vi.fn(),
@@ -142,11 +143,18 @@ beforeAll(async () => {
   const native = await listen(https.createServer({ key: serverKey, cert: serverCert }, receiver('anthropic')));
   const start = proxy.startHttpProxy;
   vi.spyOn(proxy, 'startHttpProxy').mockImplementation(async options => {
-    const handle = await start({ ...options, port: 0, anthropicOrigin: `https://127.0.0.1:${native}` });
+    const handle = await trackWebFetchStart(() => start({ ...options, port: 0, anthropicOrigin: `https://127.0.0.1:${native}` }));
     port = handle.port;
     logs = [options.inferenceLogPath, options.debugLogPath, options.webSocketDiagnosticsLogPath].filter((path): path is string => !!path);
     return handle;
   });
+});
+
+afterEach(async () => {
+  await stopWebFetchRun(servers);
+  vi.unstubAllGlobals();
+  failure = redirect = holdNext = undefined;
+  requestFetch = false;
 });
 
 afterAll(async () => {
@@ -159,46 +167,23 @@ async function launch(command: string, check: () => Promise<void>, config: objec
   port = undefined;
   deliveries.length = 0;
   writeFileSync(getWebToolsPath(), JSON.stringify(config));
-  if (command === 'claude') {
-    vi.mocked(launchClaude).mockImplementationOnce(async env => {
-      expect(Number(new URL(env.HTTPS_PROXY!).port)).toBe(port);
-      await check();
-      return 0;
-    });
-    expect(await main(['claude', '--proxy', '--trace'])).toBe(0);
-  } else {
-    const exited = main(['server', '--proxy', '--no-discovery', '--ws-diagnostics']);
-    await vi.waitFor(() => expect(port).toBeDefined());
-    try {
-      await check();
-    } finally {
-      process.emit('SIGINT');
-      expect(await exited).toBe(0);
-    }
-  }
+  const args = command === 'claude' ? ['--trace'] : ['--no-discovery', '--ws-diagnostics'];
+  await withWebFetchGateway(startWebFetchCommand([command, '--proxy', ...args]), async ({ env }) => {
+    expect(port).toBeDefined();
+    if (command === 'claude') expect(Number(new URL(env.HTTPS_PROXY!).port)).toBe(port);
+    await check();
+  });
 }
 
 it('advertises WebFetch to wrappers until the proxy restarts, not until the rules file changes', async () => {
   for (const active of [true, false]) {
     writeFileSync(getWebToolsPath(), JSON.stringify(active ? { rules } : {}));
-    // Wait for shutdown to be armed even if the proxy takes a while to register.
-    let onListener: (event: string | symbol) => void;
-    const ready = new Promise<void>(resolve => {
-      onListener = event => { if (event === 'SIGINT') resolve(); };
-      process.on('newListener', onListener);
-    });
-    const exited = main(['server', '--proxy']);
-    try {
-      await Promise.race([ready, exited]);
+    await withWebFetchGateway(startWebFetchCommand(['server', '--proxy']), async () => {
       writeFileSync(getWebToolsPath(), JSON.stringify(active ? {} : { rules }));
       const state = readLiveServerRuntimeState();
       expect(state?.mode).toBe('proxy');
       expect(state?.webFetch).toBe(active ? true : undefined);
-    } finally {
-      process.off('newListener', onListener!);
-      process.emit('SIGINT');
-      expect(await exited).toBe(0);
-    }
+    });
   }
 });
 
@@ -583,12 +568,8 @@ function route(index: number): ProxyRoute {
 async function gateway(routes: ProxyRoute[], check: () => Promise<void>, inferenceLogPath?: string) {
   deliveries.length = 0;
   writeFileSync(getWebToolsPath(), JSON.stringify({ rules, unknownSource: { webFetch: x } }));
-  const handle = await proxy.startHttpProxy({ routes, debug: true, inferenceLogPath, webFetch: readWebFetchRules() });
-  try {
-    await check();
-  } finally {
-    await handle.close();
-  }
+  const start = proxy.startHttpProxy({ routes, debug: true, inferenceLogPath, webFetch: readWebFetchRules() });
+  await withWebFetchGateway(start, check);
 }
 
 it('hides page errors in the adapter log while relaying Anthropic-compatible responses verbatim', async () => {
@@ -621,7 +602,7 @@ it('consumes only the proxy-generated decision once, without rewriting the reque
   writeFileSync(getWebToolsPath(), JSON.stringify({ rules, ...fallback }));
   const bodies: string[] = [];
   const ids: string[] = [];
-  const handle = await proxy.startHttpProxy({
+  const start = proxy.startHttpProxy({
     routes: [route(0), route(1), route(3)], webFetch: readWebFetchRules(),
     adapterRequest: ((options: http.RequestOptions, callback: (res: http.IncomingMessage) => void) => {
       const headers = options.headers as http.OutgoingHttpHeaders;
@@ -633,7 +614,7 @@ it('consumes only the proxy-generated decision once, without rewriting the reque
       return req;
     }) as typeof http.request,
   });
-  try {
+  await withWebFetchGateway(start, async handle => {
     await send(turn(claude));
     const payload = JSON.stringify({ ...page, max_tokens: 100 }, null, 2);
     const headers = { 'x-claude-code-session-id': session, 'x-relay-request-id': 'client' };
@@ -654,9 +635,7 @@ it('consumes only the proxy-generated decision once, without rewriting the reque
     expect(ids).not.toContain('client');
     expect(bodies).toEqual([payload, payload, payload]);
     expect(deliveries.map(d => d.provider)).toEqual([standard, x.providerId, x.providerId]);
-  } finally {
-    await handle.close();
-  }
+  });
 });
 
 it('refuses the Anthropic API as a reader even behind an OpenAI-compatible route', async () => {

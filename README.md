@@ -467,6 +467,8 @@ Refusals are noted in the `--trace` debug log only.
 
 Choose which model processes a page without switching the conversation. Leave `web-tools.json`
 absent or use `{}` or `{"rules":[]}` for the usual behavior, including on OpenAI models.
+Clodex reads the file only when `clodex claude` or `clodex server` starts. After editing it,
+restart that command. Reconnecting `clodex-claude` to a running server does not reload rules.
 
 **Proxy (`clodex claude --proxy` and `clodex server --proxy`).** Both native Claude and
 Clodex models can have rules. The proxy chooses an available favorite based on the model
@@ -476,8 +478,17 @@ Claude Code credentials. A rule does not prevent other traffic to Anthropic.
 
 With active rules, `clodex claude --proxy` and `clodex-claude` using `clodex server --proxy`
 include `Agent(web-fetch)` in `permissions.deny` when passing their own `--settings`. This
-turns off the built-in agent for the whole launch, not the WebFetch tool. If you supply your
-own settings, add that entry yourself. Restart the server after changing the rules.
+turns off the built-in agent for the whole launch, even for models without a rule. It does
+not disable WebFetch. Without this entry the agent may handle the page itself, leaving no
+separate request for clodex to route.
+
+If you pass your own `--settings`, clodex does not add a second one. Append `Agent(web-fetch)`
+to your existing `permissions.deny` list, keeping your other settings and denials. For example,
+if you already deny `Read(./.env)`, the `permissions` section would look like this:
+
+```json
+{ "permissions": { "deny": ["Read(./.env)", "Agent(web-fetch)"] } }
+```
 
 **Private gateway (`clodex claude --endpoint`).** For a different target, save both models
 as favorites and select the Favorites Catalog at launch. An explicit single-model launch
@@ -543,12 +554,12 @@ Use connection and model IDs, never URLs or credentials.
 
 `unknownSource.webFetch` is optional and requires at least one model rule. It names a target
 only for cases where the source model cannot be identified, not for a known model without a
-rule or a failed target. Clodex rejects `"deny"`, `trustNetworkClients` and `webSearch`.
-WebFetch covers only separate processing of an already downloaded page, not WebSearch.
+rule or a failed target. WebFetch covers only separate processing of an already downloaded
+page, not WebSearch.
 
-Clodex reads the rules once at startup. Fix an unreadable or invalid rules file before
-launching. Help, provider management and restore remain available. To check whether an
-explicit single-model launch would bypass a rule without starting a session, use
+Fix an unreadable or invalid rules file before launching. Help, provider management and
+restore remain available. To check whether an explicit single-model launch would bypass
+a rule without starting a session, use
 `clodex claude --endpoint --provider <provider> --model <model> --dry-run`.
 On a normal launch, `--save-mode` can save the mode before this check.
 

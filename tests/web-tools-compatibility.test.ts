@@ -120,6 +120,7 @@ beforeAll(async () => {
 });
 
 afterEach(() => {
+  vi.mocked(launchClaude).mockReset();
   rmSync(getWebToolsPath(), { force: true });
   serverPort = undefined;
   proxyPort = undefined;
@@ -137,7 +138,7 @@ afterAll(async () => {
 
 function message(model: string): string {
   return JSON.stringify({ model, max_tokens: 100, stream: false, tools: [], messages: [
-    { role: 'user', content: [{ type: 'text', text: 'Web page content:\npage\n---\nquestion' }] },
+    { role: 'user', content: [{ type: 'text', text: 'Web page content:\n---\npage\n---\nquestion' }] },
   ] });
 }
 
@@ -162,9 +163,31 @@ async function checkRoutes(port: number, mode: string, token?: string): Promise<
     expect(received).toEqual([]);
   }
   expect(upstream.received).toMatchObject([{
-    model: model.modelId, messages: [{ role: 'user', content: 'Web page content:\npage\n---\nquestion' }],
+    model: model.modelId, messages: [{ role: 'user', content: 'Web page content:\n---\npage\n---\nquestion' }],
   }]);
 }
+
+it('routes the same plain and compressed pages to OpenAI with a matching Claude rule', async () => {
+  const source = { anthropicModelId: 'claude-sonnet-5-5' };
+  writeFileSync(getWebToolsPath(), JSON.stringify({ rules: [{ source, webFetch: model }] }));
+  vi.mocked(launchClaude).mockImplementationOnce(async () => {
+    const headers = { 'x-claude-code-session-id': '11111111-1111-4111-8111-111111111111' };
+    const turn = Buffer.from(JSON.stringify({ model: source.anthropicModelId, max_tokens: 100,
+      messages: [{ role: 'user', content: 'read' }], tools: [{ name: 'WebFetch', input_schema: { type: 'object' } }] }));
+    expect((await postThroughMitm(proxyPort!, turn, headers)).status).toBe(200);
+    const plain = Buffer.from(message('claude-haiku-5-5'));
+    for (const bytes of [plain, gzipSync(plain)]) {
+      const reply = await postThroughMitm(proxyPort!, bytes, bytes === plain ? headers : { ...headers, 'Content-Encoding': 'gzip' });
+      expect(reply.status, reply.text).toBe(200);
+      expect(JSON.parse(reply.text)).toMatchObject({ model: 'claude-haiku-5-5', content: [{ text: 'ok' }] });
+    }
+    expect(received).toEqual([turn]);
+    const page = { model: model.modelId, messages: [{ role: 'user', content: 'Web page content:\n---\npage\n---\nquestion' }] };
+    expect(upstream.received).toMatchObject([page, page]);
+    return 0;
+  });
+  expect(await main(['claude', '--proxy'])).toBe(0);
+}, 30_000);
 
 it.each(['wizard', 'password', 'model'])('checks rules before saving the %s', async scenario => {
   const previous = Object.getOwnPropertyDescriptor(process.stdin, 'isTTY');

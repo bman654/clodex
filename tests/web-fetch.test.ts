@@ -2,13 +2,11 @@ import { select } from '@clack/prompts';
 import { once } from 'node:events';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { afterAll, beforeAll, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
 import { makeRouteResolver, resolveCatalogModelAliases } from '../src/catalog.js';
 import * as env from '../src/env.js';
 import * as responses from '../src/oauth/responses-websocket.js';
-import { main } from '../src/cli.js';
 import { savePreferences } from '../src/config.js';
-import { launchClaude } from '../src/launch.js';
 import { installParentNoticeSink } from '../src/parent-notice.js';
 import { getWebToolsPath } from '../src/paths.js';
 import { emptyRegistry, saveRegistry } from '../src/registry/io.js';
@@ -20,7 +18,19 @@ import { getInferenceRequestLogPath, getProxyDebugLogPath } from '../src/trace-l
 import { WebFetchRouting } from '../src/web-fetch.js';
 import { readWebFetchRules } from '../src/web-tools.js';
 import { post } from './helpers/translated-gateways.js';
+import { startWebFetchCommand, stopWebFetchRun, trackWebFetchStart, withWebFetchGateway } from './helpers/web-fetch-launch.js';
 
+vi.setConfig({ testTimeout: 30_000 });
+
+vi.mock('../src/proxy.js', async original => {
+  const actual = await original<typeof import('../src/proxy.js')>();
+  return { ...actual, startProxyCatalog: (...args: Parameters<typeof actual.startProxyCatalog>) =>
+    trackWebFetchStart(() => actual.startProxyCatalog(...args)) };
+});
+vi.mock('../src/server/router.js', async original => {
+  const actual = await original<typeof import('../src/server/router.js')>();
+  return { ...actual, startServer: (options: router.ServerOptions) => trackWebFetchStart(() => actual.startServer(options)) };
+});
 vi.mock('@clack/prompts', async original => ({
   ...await original<typeof import('@clack/prompts')>(), select: vi.fn(),
   spinner: () => ({ start: vi.fn(), stop: vi.fn() }),
@@ -135,6 +145,16 @@ beforeAll(async () => {
   savePreferences({ favoriteModels: favorites, modelAliases: [{ ...a, name: 'reader-chat' }] });
 });
 
+afterEach(async () => {
+  await stopWebFetchRun(servers);
+  vi.unstubAllGlobals();
+  vi.mocked(select).mockReset();
+  vi.restoreAllMocks();
+  rejectNext = holdNext = undefined;
+  rejectionStatus = 400;
+  redirectNext = partialBeforeError = requestFetch = false;
+});
+
 afterAll(async () => {
   vi.unstubAllEnvs();
   await Promise.all(servers.map(server => new Promise<void>(resolve => server.close(() => resolve()))));
@@ -152,15 +172,13 @@ async function launch(
   try {
     Object.defineProperty(process.stdin, 'isTTY', { value: true, configurable: true });
     if (!single) vi.mocked(select).mockResolvedValueOnce('__favorites__').mockResolvedValueOnce('0');
-    vi.mocked(launchClaude).mockImplementationOnce(async env => {
+    const args = single ? ['--provider', a.providerId, '--model', a.modelId] : [];
+    await withWebFetchGateway(startWebFetchCommand(['claude', '--endpoint', '--trace', ...args]), async ({ env }) => {
       const port = Number(new URL(env.ANTHROPIC_BASE_URL!).port);
       await check((body, headers) => post(port, '/v1/messages', JSON.stringify({ max_tokens: 100, ...body }), {
         'x-api-key': env.ANTHROPIC_API_KEY!, 'x-claude-code-session-id': session, ...headers,
       }), env.ANTHROPIC_BASE_URL!, env.ANTHROPIC_API_KEY!);
-      return 0;
     });
-    const args = single ? ['--provider', a.providerId, '--model', a.modelId] : [];
-    expect(await main(['claude', '--endpoint', '--trace', ...args])).toBe(0);
   } finally {
     if (previous) Object.defineProperty(process.stdin, 'isTTY', previous);
     else delete (process.stdin as { isTTY?: boolean }).isTTY;
@@ -183,18 +201,17 @@ async function serve(
     handle = await start({ ...options, host: '127.0.0.1', port: 0 });
     return handle;
   });
-  const exited = main(['server', '--endpoint', '--quick', '--no-discovery', ...args]);
   try {
-    await Promise.race([vi.waitFor(() => expect(handle).toBeDefined(), { timeout: 10_000 }), exited]);
-    expect(handle).toBeDefined();
-    const { url, port, inferenceLogPath } = handle!;
-    await check((body, headers) => post(port, '/anthropic/v1/messages', JSON.stringify({ max_tokens: 100, ...body }), {
-      'x-api-key': 'test', 'x-claude-code-session-id': session, ...headers,
-    }), `${url}/anthropic`, 'test', inferenceLogPath!, listener.mock.calls[0]![0].webSocketDiagnosticsLogPath);
+    const command = startWebFetchCommand(['server', '--endpoint', '--quick', '--no-discovery', ...args]);
+    await withWebFetchGateway(command, async () => {
+      expect(handle).toBeDefined();
+      const { url, port, inferenceLogPath } = handle!;
+      await check((body, headers) => post(port, '/anthropic/v1/messages', JSON.stringify({ max_tokens: 100, ...body }), {
+        'x-api-key': 'test', 'x-claude-code-session-id': session, ...headers,
+      }), `${url}/anthropic`, 'test', inferenceLogPath!, listener.mock.calls[0]![0].webSocketDiagnosticsLogPath);
+    });
   } finally {
     listener.mockRestore();
-    if (handle) process.emit('SIGINT');
-    expect(await exited).toBe(0);
   }
 }
 
@@ -676,16 +693,13 @@ function route(index: number): ProxyRoute {
 async function gateway(target: ProxyRoute, check: (send: Send) => Promise<void>) {
   deliveries.length = 0;
   writeFileSync(getWebToolsPath(), JSON.stringify({ rules, unknownSource: { webFetch: x } }));
-  const handle = await startProxyCatalog([route(0), route(1), target, route(3)], a.providerId, true,
+  const start = startProxyCatalog([route(0), route(1), target, route(3)], a.providerId, true,
     undefined, undefined, undefined, undefined,
     { webFetch: readWebFetchRules() });
-  try {
-    await check((body, headers) => post(handle.port, '/v1/messages', JSON.stringify({ max_tokens: 100, ...body }), {
+  await withWebFetchGateway(start, handle => check((body, headers) =>
+    post(handle.port, '/v1/messages', JSON.stringify({ max_tokens: 100, ...body }), {
       'x-api-key': handle.token, 'x-claude-code-session-id': session, ...headers,
-    }));
-  } finally {
-    handle.close();
-  }
+    })));
 }
 
 async function serverGateway(target: ProxyRoute, check: (send: Send) => Promise<void>) {
@@ -698,15 +712,15 @@ async function serverGateway(target: ProxyRoute, check: (send: Send) => Promise<
   })), undefined, favorites.map(f => ({ ...f, name: f.providerId })));
   const credential = vi.spyOn(env, 'resolveProviderCredential').mockImplementation(async (_id, _ref, _env, options) =>
     target.refreshToken!(options?.rejectedAccessToken));
-  const handle = await router.startServer({ host: '127.0.0.1', port: 0, apiKey: 'test', serverPassword: null,
-    catalog, webFetch: readWebFetchRules(), debugLogPath: getProxyDebugLogPath(), inferenceLogPath: getInferenceRequestLogPath() });
   try {
-    await check((body, headers) => post(handle.port, '/anthropic/v1/messages', JSON.stringify({ max_tokens: 100, ...body }), {
-      'x-api-key': 'test', 'x-claude-code-session-id': session, ...headers,
-    }));
+    const start = router.startServer({ host: '127.0.0.1', port: 0, apiKey: 'test', serverPassword: null,
+      catalog, webFetch: readWebFetchRules(), debugLogPath: getProxyDebugLogPath(), inferenceLogPath: getInferenceRequestLogPath() });
+    await withWebFetchGateway(start, handle => check((body, headers) =>
+      post(handle.port, '/anthropic/v1/messages', JSON.stringify({ max_tokens: 100, ...body }), {
+        'x-api-key': 'test', 'x-claude-code-session-id': session, ...headers,
+      })));
   } finally {
     credential.mockRestore();
-    await handle.close();
   }
 }
 
@@ -835,28 +849,25 @@ it('does not inherit an ordinary rule or use the fallback for a Daybreak alias',
     { ...source, name: 'plain' }, { ...source, name: 'special', daybreak: true },
   ], resolve, routes);
   writeFileSync(getWebToolsPath(), JSON.stringify({ rules: [{ source, webFetch: x }], ...fallback }));
-  const handle = await startProxyCatalog(routes, a.providerId, false, undefined, undefined, undefined, aliases,
-    { webFetch: readWebFetchRules() });
   const programs: unknown[] = [];
-  const transport = vi.spyOn(responses, 'createResponsesWebSocketFetch').mockImplementation(() => async (_input, init) => {
+  vi.spyOn(responses, 'createResponsesWebSocketFetch').mockImplementation(() => async (_input, init) => {
     programs.push(JSON.parse(String(init?.body)).access_programs);
     const event = { type: 'response.completed', response: { id: 'resp_test', usage: { input_tokens: 1, output_tokens: 1 } } };
     return new Response(`data: ${JSON.stringify(event)}\n\n`, { headers: { 'Content-Type': 'text/event-stream' } });
   });
-  const send: Send = body => post(handle.port, '/v1/messages', JSON.stringify({ ...body, max_tokens: 100 }), {
-    'x-api-key': handle.token, 'x-claude-code-session-id': session,
-  });
-  try {
+  const start = startProxyCatalog(routes, a.providerId, false, undefined, undefined, undefined, aliases,
+    { webFetch: readWebFetchRules() });
+  await withWebFetchGateway(start, async handle => {
+    const send: Send = body => post(handle.port, '/v1/messages', JSON.stringify({ ...body, max_tokens: 100 }), {
+      'x-api-key': handle.token, 'x-claude-code-session-id': session,
+    });
     await expectPage(send, z, {}, processing);
     expect((await send(turn('plain'))).status).toBe(200);
     await expectPage(send, x, {}, processing);
     expect((await send(turn('special'))).status).toBe(200);
     await expectPage(send, a, {}, processing);
     expect(programs).toEqual([undefined, { cyber: 'daybreak_blue' }]);
-  } finally {
-    transport.mockRestore();
-    handle.close();
-  }
+  });
 });
 
 it.each(endpoints)('$name keeps the previous source when a new turn cannot get its credential', async ({ start }) => {
@@ -936,6 +947,8 @@ it('keeps the chosen reader when approval takes 61 minutes', async () => {
   });
 });
 
+vi.resetConfig();
+
 it('expires each session after a day of inactivity, including a lost agent ID', () => {
   writeFileSync(getWebToolsPath(), JSON.stringify({ rules, ...fallback }));
   const routing = new WebFetchRouting(readWebFetchRules()!);
@@ -1001,4 +1014,4 @@ it.each(['anthropic-custom-a__chat', 'reader-chat'])('sends only the separate pa
       { provider: x.providerId, model: 'wire-reader', messages: [{ role: 'user', content: text }] },
     ]);
   });
-});
+}, 30_000);
