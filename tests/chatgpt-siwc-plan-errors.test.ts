@@ -286,7 +286,7 @@ describe('a usage-limit failure before any output (live frame sequence)', () => 
 
 it.each([
   [false, false], [false, true], [true, false], [true, true],
-])('keeps the plan hint but not the WebFetch error echo (fallback: %s, after output: %s)', async (fallback, partial) => {
+])('keeps the plan hint and only replaces assigned page errors (fallback: %s, after output: %s)', async (fallback, partial) => {
   const dest = { providerId: siwcProvider.id, modelId: model.id };
   const route = { ...singleModelSdkRoute(siwcProvider, model, SIWC_TOKEN), catalogModelId: model.id };
   writeFileSync(getWebToolsPath(), JSON.stringify({
@@ -304,7 +304,12 @@ it.each([
     expect(reply.status).toBe(partial ? 200 : 429);
     if (partial) expect(reply.body).toContain('event: error');
     else expect(reply.headers['x-should-retry']).toBe('false');
-    expect(reply.body + readFileSync(getProxyDebugLogPath(), 'utf8')).not.toMatch(/Page-marker|Question-marker|secret-marker/);
+    expect(readFileSync(getProxyDebugLogPath(), 'utf8')).not.toMatch(/Page-marker|Question-marker|secret-marker/);
+    if (fallback) {
+      expect(reply.body).not.toMatch(/Page-marker|Question-marker|secret-marker/);
+      expect(reply.body).toContain(`${dest.providerId}:${dest.modelId}`);
+      expect(reply.body).toMatch(/usage limit/i);
+    } else expect(reply.body).toContain('Page-marker Question-marker secret-marker');
     expect(reply.body).toContain(CHATGPT_PLAN_ERROR_HINT);
   } finally {
     handle.close();

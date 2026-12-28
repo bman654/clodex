@@ -3,6 +3,8 @@ import { APICallError, RetryError } from 'ai';
 import { claudeCodeCompactionKind, claudeCodeRequestClass } from './claude-code-compact-prompt.js';
 import { CLAUDE_CODE_BILLING_HEADER_PREFIX } from './oauth/claude-identity.js';
 import { classifyClaudeCodeCompaction, extractClaudeAgentIds, extractClaudeSessionId, type AnthropicRequest } from './sdk-adapter.js';
+import { OAuthSignInRequiredError } from './oauth/refresh.js';
+import { oauthRefreshFailureMessage } from './oauth/refresh-http.js';
 import { emitParentNotice } from './parent-notice.js';
 import type { FavoriteModel } from './types.js';
 import type { WebFetchRules, WebFetchSource } from './web-tools.js';
@@ -16,11 +18,59 @@ export function webFetchAddressAllowed(baseURL?: string): boolean {
   }
 }
 
-export function webFetchFailure(err: unknown, status: number, assigned: boolean) {
+export function capWebFetchOutput(params: { maxOutputTokens?: number }): void {
+  if (params.maxOutputTokens !== undefined && params.maxOutputTokens > 32_000) params.maxOutputTokens = 32_000;
+}
+
+export function webFetchUnavailable(target: FavoriteModel, catalog: 'active' | 'published'): string {
+  return `WebFetch target ${target.providerId}:${target.modelId} unavailable. Choose a translated model in the ${catalog} catalog.`;
+}
+
+export function webFetchRefreshReason(error: unknown): string | undefined {
+  if (error instanceof OAuthSignInRequiredError) return error.signInHint;
+  if (error instanceof Error && error.cause instanceof OAuthSignInRequiredError) return error.cause.signInHint;
+  return oauthRefreshFailureMessage(error);
+}
+
+export function webFetchCredentialError(target: FavoriteModel, reason?: string): string {
+  return `WebFetch target ${target.providerId}:${target.modelId}: OAuth credential is unavailable. `
+    + (reason ?? 'Sign in again with the provider in clodex.');
+}
+
+export function webFetchFailure(
+  err: unknown, status: number, target: FavoriteModel | undefined,
+  { oauth, refreshFailure, planErrorCode, transportCode }: {
+    oauth: boolean; refreshFailure?: string; planErrorCode?: string; transportCode?: 'websocket_transport_error';
+  },
+) {
   const failure = RetryError.isInstance(err) ? err.lastError : err;
-  const blockedRedirect = assigned && [301, 302, 303, 307, 308].includes(status)
+  const blockedRedirect = !!target && [301, 302, 303, 307, 308].includes(status)
     && APICallError.isInstance(failure) && failure.responseHeaders?.location !== undefined;
-  return { blockedRedirect, safeError: `WebFetch ${assigned ? 'target ' : ''}request failed (HTTP ${status}).` };
+  const safeError = `WebFetch request failed (status ${status}).`;
+  if (!target) return { blockedRedirect, safeError };
+  const reader = `WebFetch target ${target.providerId}:${target.modelId}`;
+  const clientStatus = status === 401 || status === 403 ? 400 : status;
+  const cause = failure instanceof Error ? failure.cause : undefined;
+  let reason = 'The provider could not complete the request.';
+  if (refreshFailure) {
+    return { blockedRedirect, safeError, clientStatus, clientMessage: webFetchCredentialError(target, refreshFailure) };
+  } else if (planErrorCode) {
+    reason = planErrorCode === 'subscription_sharing_usage_limit_exceeded'
+      ? 'ChatGPT usage limit reached.' : `ChatGPT plan refused the request (${planErrorCode}).`;
+  } else if (status === 401) {
+    reason = oauth ? 'Sign in again with the provider in clodex.' : 'Check the provider API key.';
+  } else if (status === 403) {
+    reason = 'Access denied. Check model permissions.';
+  } else if (cause instanceof Error && 'code' in cause && cause.code === 'ECONNREFUSED') {
+    reason = 'Connection refused. Check that the provider is running.';
+  } else if (transportCode) {
+    reason = 'WebSocket connection failed.';
+  } else if (blockedRedirect) {
+    reason = `Redirect blocked (HTTP ${status}). Check the provider URL.`;
+  } else if (APICallError.isInstance(failure) && failure.statusCode !== undefined) {
+    reason = `The provider rejected the request (HTTP ${status}).`;
+  }
+  return { blockedRedirect, safeError, clientStatus, clientMessage: `${reader}: ${reason}` };
 }
 
 function isPageRequest(body: AnthropicRequest): boolean {

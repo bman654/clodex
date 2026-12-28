@@ -443,6 +443,7 @@ for (const command of ['claude', 'server']) {
           const reply = await send({ ...page, stream: status === 308 });
           expect(deliveries.slice(offset)).toMatchObject([{ provider: x.providerId, model: 'wire-reader', messages }]);
           expect(reply.status).toBe(502);
+          expect(reply.text).toContain(`custom-x:reader: Redirect blocked (HTTP ${status})`);
           expect(reply.text).not.toMatch(/Page-marker|Question-marker/);
         }
         const log = readFileSync(logs[0]!, 'utf8').slice(start);
@@ -479,9 +480,9 @@ for (const command of ['claude', 'server']) {
   it(`${command} refuses unavailable readers without using the first favorite or Anthropic`, async () => {
     const unavailable = { providerId: x.providerId, modelId: 'missing' };
     await launch(command, async () => {
-      expect((await send(page)).status).toBe(400);
+      expect(await send(page)).toMatchObject({ status: 400, text: expect.stringContaining('custom-x:missing') });
       expect((await send(turn(claude))).status).toBe(200);
-      expect((await send(page)).status).toBe(400);
+      expect(await send(page)).toMatchObject({ status: 400, text: expect.stringContaining('custom-x:missing') });
       expect((await send(turn('my-chat'))).status).toBe(200);
       await expectPage(y.providerId);
       expect(deliveries.map(d => d.provider)).toEqual([standard, chat.providerId, y.providerId]);
@@ -519,6 +520,15 @@ for (const command of ['claude', 'server']) {
     });
   });
 
+  it(`${command} caps oversized page requests for both readers without changing the conversation`, async () => {
+    await launch(command, async () => {
+      await expectPage(z.providerId, {}, { ...page, max_tokens: 128_000 });
+      expect((await send({ ...turn(claude), max_tokens: 128_000 })).status).toBe(200);
+      for (const max_tokens of [128_000, 32_000, 100]) await expectPage(x.providerId, {}, { ...page, max_tokens });
+      expect(deliveries.map(d => JSON.parse(d.bytes.toString()).max_tokens)).toEqual([32_000, 128_000, 32_000, 32_000, 100]);
+    });
+  });
+
   it(`${command} logs the actual reader without previewing pages or echoed errors`, async () => {
     await launch(command, async () => {
       const offset = readFileSync(logs[0]!, 'utf8').length;
@@ -527,7 +537,7 @@ for (const command of ['claude', 'server']) {
       failure = echo;
       const response = await send(page);
       expect(response.status).toBe(400);
-      expect(response.text).toContain('WebFetch target request failed');
+      expect(response.text).toMatch(/custom-x:reader.*rejected.*400/i);
       expect(response.text).not.toMatch(/Page-marker|Question-marker|secret-marker/);
       failure = echo;
       expect((await send(page, { 'x-claude-code-session-id': '' })).status).toBe(400);
@@ -694,7 +704,7 @@ it('checks the selected client and window, and never binds a refused source', as
     failure = 'maximum context length exceeded';
     const reply = await send(page, { 'user-agent': 'claude-cli/2' });
     expect(reply.status).toBe(400);
-    expect(reply.text).toMatch(/prompt is too long/i);
+    expect(reply.text).toMatch(/prompt is too long: \d+ tokens > \d+ maximum.*custom-x:reader/i);
     expect(deliveries.map(d => d.provider)).toEqual([standard, x.providerId, x.providerId]);
     expect((await send(turn(canonical))).status).toBe(200);
     await expectPage(y.providerId);
@@ -716,7 +726,9 @@ it('keeps OAuth attempts on the same reader across a concurrent change of initia
       return new Response('{"error":{"message":"expired"}}', { status: 401, headers: { 'Content-Type': 'application/json' } });
     });
     try {
-      expect((await send(page)).status).toBe(401);
+      const reply = await send(page);
+      expect(reply.status).toBe(400);
+      expect(reply.text).toMatch(/custom-x:reader.*sign in/i);
       expect(attempts).toEqual(['Bearer expired', 'Bearer fresh'].map(authorization => ({
         url: 'https://chatgpt.com/backend-api/codex/chat/completions', model: target.realModelId, authorization,
       })));

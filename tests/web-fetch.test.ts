@@ -43,9 +43,10 @@ const rules = [{ source: a, webFetch: x }, { source: b, webFetch: y }];
 const fallback = { unknownSource: { webFetch: z } };
 const agent = { 'x-claude-code-agent-id': 'main', 'x-claude-code-parent-agent-id': 'parent' };
 const modelB = 'anthropic-custom-b__chat';
-const deliveries: { provider: string; model: string; messages: unknown[] }[] = [];
+const deliveries: { provider: string; model: string; messages: unknown[]; max_tokens?: number }[] = [];
 const servers: ReturnType<typeof createServer>[] = [];
 let rejectNext: string | undefined;
+let rejectionStatus = 400;
 let redirectNext = false;
 let partialBeforeError = false;
 let holdNext: (() => void) | undefined;
@@ -67,8 +68,8 @@ beforeAll(async () => {
     const server = createServer(async (req, res) => {
       let raw = '';
       for await (const chunk of req) raw += chunk;
-      const { model, messages, stream } = JSON.parse(raw);
-      deliveries.push({ provider: providerId, model, messages });
+      const { model, messages, stream, max_tokens } = JSON.parse(raw);
+      deliveries.push({ provider: providerId, model, messages, max_tokens });
       if (redirectNext && providerId === x.providerId) {
         redirectNext = false;
         res.writeHead(307, { Location: `${route(3).baseURL}/chat/completions` });
@@ -94,7 +95,8 @@ beforeAll(async () => {
           res.end(`data: ${JSON.stringify({ error: { message, type: 'invalid_request_error', code: 'invalid' } })}\n\n`);
           return;
         }
-        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.writeHead(rejectionStatus, { 'Content-Type': 'application/json' });
+        rejectionStatus = 400;
         res.end(JSON.stringify({ error: { message } }));
         return;
       }
@@ -207,6 +209,23 @@ async function expectPage(send: Send, recipient: typeof a, headers: Record<strin
   return String(JSON.parse(response.text).content[0].text);
 }
 
+for (const mode of ['private', 'local', 'network']) {
+  it(`${mode} caps only the selected and fallback readers' output`, async () => {
+    const check = async (send: Send) => {
+      for (const reader of [z, x]) {
+        if (reader === x) expect((await send({ ...turn(page.model), max_tokens: 128_000 })).status).toBe(200);
+        for (const max_tokens of [128_000, 32_000, 100]) await expectPage(send, reader, {}, { ...page, max_tokens });
+      }
+      expect((await send({ ...page, max_tokens: 128_000 }, { 'x-claude-code-request-class': 'compaction' })).status).toBe(200);
+      await send(turn('anthropic-custom-y__reader'));
+      await expectPage(send, a, {}, { ...page, max_tokens: 128_000 });
+      expect(deliveries.map(d => d.max_tokens)).toEqual([32_000, 32_000, 100, 128_000, 32_000, 32_000, 100, 20_000, 100, 128_000]);
+    };
+    if (mode === 'private') await launch(check);
+    else await serve(check, undefined, mode === 'network' ? network : []);
+  });
+}
+
 it('requires the network password before routing a page or changing either session', async () => {
   await serve(async (send, url) => {
     const other = { ...agent, 'x-claude-code-session-id': '22222222-2222-4222-8222-222222222222' };
@@ -265,7 +284,7 @@ it.each([true, false])('blocks redirects only for assigned local server pages (r
   }, { rules: rules.slice(0, 1) });
 });
 
-it.each(['selected', 'fallback', 'ordinary'])('keeps page echoes out of local server responses and logs (%s)', async scenario => {
+it.each(['selected', 'fallback', 'ordinary'])('redacts page logs but only replaces errors for assigned readers (%s)', async scenario => {
   vi.stubEnv('CLODEX_LOG_REQUEST_PREVIEW', '1');
   try {
     await serve(async (send, _url, _token, log, diagnostics) => {
@@ -279,7 +298,11 @@ it.each(['selected', 'fallback', 'ordinary'])('keeps page echoes out of local se
         const response = await send({ ...page, stream: stage !== 'http' });
         expect(response.status).toBe(stage === 'late' ? 200 : stage === 'early' ? 502 : 400);
         expect(response.text).toContain(stage === 'late' ? 'event: error' : 'error');
-        expect(response.text).not.toMatch(/Page-marker|Question-marker|secret-marker/);
+        if (scenario === 'ordinary') expect(response.text).toContain('Page-marker Question-marker secret-marker');
+        else {
+          expect(response.text).toContain(`${recipient.providerId}:reader`);
+          expect(response.text).not.toMatch(/Page-marker|Question-marker|secret-marker|HTTP 500/);
+        }
       }
       expect(deliveries.slice(count).map(d => d.provider)).toEqual(Array(3).fill(recipient.providerId));
       const entries = readFileSync(log, 'utf8').slice(start);
@@ -311,9 +334,9 @@ it.each(['custom-a,custom-b,custom-y', 'favorites'])('never replaces an excluded
     await serve(async (send, url) => {
       const ids = [masked, 'anthropic-b-motsuc__tahc', 'anthropic-y-motsuc__redaer'];
       expect(await menu(url)).toEqual(ids);
-      expect((await send(page)).status).toBe(400);
+      expect(await send(page)).toMatchObject({ status: 400, text: expect.stringContaining('custom-z:reader') });
       expect((await send(turn('clodex:custom-a:chat'))).status).toBe(200);
-      expect((await send(page)).status).toBe(400);
+      expect(await send(page)).toMatchObject({ status: 400, text: expect.stringContaining('custom-x:reader') });
       expect((await send(turn('missing-model'))).status).toBe(400);
       expect((await send(turn('clodex:custom-x:reader'))).status).toBe(400);
       expect((await post(Number(new URL(url).port), '/anthropic/v1/messages/count_tokens', JSON.stringify(page), {})).status).toBe(200);
@@ -535,9 +558,9 @@ it('does not add favorites to a single-model launch or use its default for a mis
     expect(await menu.json()).toMatchObject({ data: [{ id: a.modelId }] });
     const count = await post(Number(new URL(url).port), '/v1/messages/count_tokens', JSON.stringify(page), headers);
     expect(count.status).toBe(200);
-    expect((await send(page)).status).toBe(400);
+    expect(await send(page)).toMatchObject({ status: 400, text: expect.stringContaining('custom-z:reader') });
     expect((await send(turn(page.model))).status).toBe(200);
-    expect((await send(page)).status).toBe(400);
+    expect(await send(page)).toMatchObject({ status: 400, text: expect.stringContaining('custom-x:reader') });
     expect((await send(turn(page.model))).status).toBe(200);
     expect(deliveries.map(entry => entry.provider)).toEqual([a.providerId, a.providerId]);
   }, { rules, ...fallback }, true);
@@ -572,7 +595,8 @@ it.each([true, false])('does not expose upstream echoes or change recipients on 
     const error = await send(page);
     expect(error.status).toBe(400);
     expect(deliveries.slice(count).map(entry => entry.provider)).toEqual([known ? x.providerId : z.providerId]);
-    expect(error.text).toContain('WebFetch target request failed');
+    expect(error.text).toContain(`${known ? x.providerId : z.providerId}:reader`);
+    expect(error.text).toMatch(/rejected.*400/i);
     expect(error.text).not.toMatch(/Page-marker|Question-marker|secret-marker/);
     expect(readFileSync(getProxyDebugLogPath(), 'utf8')).not.toMatch(/Page-marker|Question-marker|secret-marker/);
     expect((await send(turn(page.model))).status).toBe(200);
@@ -581,7 +605,7 @@ it.each([true, false])('does not expose upstream echoes or change recipients on 
 });
 
 for (const known of [true, false]) {
-  it.each(['http', 'early', 'late'])(`hides page echoes on the unchanged route (known: ${known}, %s)`, async stage => {
+  it.each(['http', 'early', 'late'])(`keeps the usual page error out of logs but not the reply (known: ${known}, %s)`, async stage => {
     await launch(async send => {
       if (known) await send(turn(modelB));
       partialBeforeError = stage === 'late';
@@ -590,7 +614,9 @@ for (const known of [true, false]) {
       expect(response.status).toBe(stage === 'late' ? 200 : stage === 'early' ? 502 : 400);
       expect(response.text).toContain(stage === 'late' ? 'event: error' : 'error');
       expect(deliveries.at(-1)?.provider).toBe(a.providerId);
-      expect(response.text + readFileSync(getProxyDebugLogPath(), 'utf8')).not.toMatch(/Page-marker|Question-marker|secret-marker/);
+      const error = stage === 'late' ? response.text.split('event: error\ndata: ')[1]! : response.text;
+      expect(JSON.parse(error).error.message).toBe('Page-marker Question-marker secret-marker' + (stage === 'http' ? ' (HTTP 400)' : ''));
+      expect(readFileSync(getProxyDebugLogPath(), 'utf8')).not.toMatch(/Page-marker|Question-marker|secret-marker/);
     }, { rules: rules.slice(0, 1) });
   });
 }
@@ -633,7 +659,7 @@ it('returns a provider window refusal without retrying the page elsewhere', asyn
     rejectNext = 'maximum context length exceeded';
     const response = await send(page);
     expect(response.status).toBe(400);
-    expect(response.text).toMatch(/prompt is too long/i);
+    expect(response.text).toMatch(/prompt is too long: \d+ tokens > \d+ maximum.*custom-x:reader/i);
     expect(deliveries.map(entry => entry.provider)).toEqual([a.providerId, x.providerId]);
   });
 });
@@ -686,6 +712,51 @@ async function serverGateway(target: ProxyRoute, check: (send: Send) => Promise<
 
 const endpoints = [{ name: 'private', start: gateway }, { name: 'server', start: serverGateway }];
 const processing = { ...page, model: a.providerId };
+
+it.each([401, 403])('distinguishes a reader %s from the usual route and gateway authentication', async status => {
+  await bothEndpoints(async send => {
+    for (const reader of [z, x, a]) {
+      if (reader !== z) expect((await send(turn(reader === x ? page.model : modelB))).status).toBe(200);
+      const count = deliveries.length;
+      rejectNext = 'Page-marker Question-marker secret-marker';
+      rejectionStatus = status;
+      const reply = await send(page);
+      expect(deliveries.slice(count).map(d => d.provider)).toEqual([reader.providerId]);
+      if (reader === a) {
+        expect(reply.status).toBe(status);
+        expect(reply.text).toContain('secret-marker');
+      } else {
+        expect(reply.status).toBe(400);
+        expect(reply.text).toContain(`${reader.providerId}:reader`);
+        expect(reply.text).toMatch(status === 401 ? /API key/i : /access denied/i);
+        expect(reply.text).not.toMatch(/-marker|\/login/);
+      }
+    }
+  }, { rules: rules.slice(0, 1), ...fallback });
+});
+
+it.each(endpoints)('$name identifies an offline page reader without inventing an HTTP response', async ({ start }) => {
+  const offline = createServer();
+  offline.listen(0, '127.0.0.1');
+  await once(offline, 'listening');
+  const address = offline.address();
+  await new Promise<void>(resolve => offline.close(() => resolve()));
+  if (!address || typeof address === 'string') throw new Error('No upstream port');
+  const previous = process.env.CLODEX_UPSTREAM_MAX_RETRIES;
+  vi.stubEnv('CLODEX_UPSTREAM_MAX_RETRIES', '0');
+  try {
+    await start({ ...route(2), baseURL: `http://127.0.0.1:${address.port}/v1` }, async send => {
+      const reply = await send(processing);
+      expect(reply.status).toBe(502);
+      expect(reply.text).not.toMatch(/HTTP 500|\/login/);
+      expect(reply.text).toMatch(/custom-x:reader.*connection refused/i);
+      expect(deliveries).toEqual([]);
+      expect((await send(turn(a.providerId))).status).toBe(200);
+    });
+  } finally {
+    vi.stubEnv('CLODEX_UPSTREAM_MAX_RETRIES', previous);
+  }
+});
 
 it.each(['@ai-sdk/openai-compatible', '@ai-sdk/openai'])('keeps the selected page on the private gateway reader after a redirect (%s)', async npm => {
   const reader = { ...route(2), npm, realModelId: 'gpt-3.5-turbo-instruct' };
@@ -839,7 +910,9 @@ it.each(endpoints)('$name retries only the chosen OAuth route after a 401 even i
       return new Response('{"error":{"message":"expired"}}', { status: 401, headers: { 'Content-Type': 'application/json' } });
     });
     try {
-      expect((await send(processing)).status).toBe(401);
+      const reply = await send(processing);
+      expect(reply.status).toBe(400);
+      expect(reply.text).toMatch(/custom-x:reader.*sign in/i);
       expect(attempts).toEqual(['Bearer expired', 'Bearer fresh'].map(authorization => ({
         url: 'https://chatgpt.com/backend-api/codex/chat/completions', model: 'gpt-3.5-turbo-instruct', authorization,
       })));

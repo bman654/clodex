@@ -5,6 +5,12 @@ import { refreshSiwcAccessToken, siwcClientIdFromCredential, siwcReauthHint } fr
 import type { StoredOAuthCredential } from './types.js';
 import { accessTokenIsExpiring, NATIVE_OAUTH_PROVIDER_IDS, oauthCredentialNeedsRefresh, tokensToStoredCredential } from './types.js';
 
+export class OAuthSignInRequiredError extends Error {
+  constructor(message: string, readonly signInHint = message) {
+    super(message);
+  }
+}
+
 export function oauthCredentialShouldRefresh(
   cred: Pick<StoredOAuthCredential, 'access' | 'expires'>,
   providerId: string,
@@ -22,7 +28,8 @@ export async function refreshStoredOAuthCredential(
   account?: string,
 ): Promise<StoredOAuthCredential> {
   if (!cred.refresh) {
-    throw new Error(`${providerId}: OAuth refresh token missing — run clodex providers auth ${providerId}`);
+    const message = `${providerId}: OAuth refresh token missing — run clodex providers auth ${providerId}`;
+    throw new OAuthSignInRequiredError(message, account ? `${message} --account ${account}` : message);
   }
 
   let tokens;
@@ -32,7 +39,7 @@ export async function refreshStoredOAuthCredential(
     // Sign in with ChatGPT refreshes as the client its sign-in registered, never Codex's.
     const clientId = siwcClientIdFromCredential(cred);
     if (!clientId) {
-      throw new Error(`chatgpt: the saved sign-in has no issued client id — ${siwcReauthHint(account)}`);
+      throw new OAuthSignInRequiredError(`chatgpt: the saved sign-in has no issued client id — ${siwcReauthHint(account)}`);
     }
     tokens = await refreshSiwcAccessToken(cred.refresh, clientId, account);
   } else {

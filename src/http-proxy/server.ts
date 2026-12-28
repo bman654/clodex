@@ -8,7 +8,7 @@ import { URL } from 'node:url';
 import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib';
 import type { ProxyHandle, ProxyModelAlias, ProxyRoute } from '../proxy.js';
 import { startProxyCatalog, webFetchRoute, type WebFetchRelay } from '../proxy.js';
-import { WebFetchRouting } from '../web-fetch.js';
+import { WebFetchRouting, webFetchUnavailable } from '../web-fetch.js';
 import type { WebFetchRules } from '../web-tools.js';
 import { decodeRequestBody } from '../http-utils.js';
 import { ensureHttpProxyCertificates } from './ca.js';
@@ -1406,7 +1406,7 @@ export async function startHttpProxy(options: HttpProxyOptions): Promise<HttpPro
       if (observation?.target) {
         route = webFetchRoute(options.routes, routesById, observation.target);
         if (!route || !adapter) {
-          sendInvalidRequest(res, 'WebFetch target unavailable. Choose a translated model in the active catalog.');
+          sendInvalidRequest(res, webFetchUnavailable(observation.target, 'active'));
           return;
         }
       }

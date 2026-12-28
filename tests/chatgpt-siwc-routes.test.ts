@@ -230,15 +230,16 @@ describe('a refused token refresh tells the client why', () => {
         const reply = await postMessage(handle.port, '/v1/messages', JSON.stringify({
           model: model.id, max_tokens: 8, tools: [], messages: [{ role: 'user', content: [{ type: 'text', text }] }],
         }), { 'x-api-key': handle.token, 'user-agent': 'claude-cli/2.1.325' });
-        expect(reply.status).toBe(401);
+        expect(reply.status).toBe(assigned ? 400 : 401);
         expect(generateAnthropicResponse).toHaveBeenCalledOnce();
         expect(resolveProviderCredential).toHaveBeenCalledTimes(2);
         const message = JSON.parse(reply.text).error.message;
-        if (page && active) {
-          expect(reply.text + readFileSync(getProxyDebugLogPath(), 'utf8')).not.toMatch(/-marker/);
+        if (page && active) expect(readFileSync(getProxyDebugLogPath(), 'utf8')).not.toMatch(/-marker/);
+        if (assigned) {
+          expect(message).toContain(`chatgpt:${model.id}`);
+          expect(message).not.toMatch(/-marker/);
         } else expect(message).toContain(echo);
-        if (assigned) expect(message).toBe('WebFetch target request failed (HTTP 401).');
-        else if (scenario === 'unknown failure') expect(message).toBe('WebFetch request failed (HTTP 401).');
+        if (scenario === 'unknown failure') expect(message).not.toContain('internal-marker');
         else expect(message).toContain(REASON);
       } finally {
         handle.close();

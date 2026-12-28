@@ -499,6 +499,10 @@ to `api.anthropic.com`. At startup the gateway checks each target, including the
 against its catalog without probing them or blocking launch. It warns about unavailable targets
 (fallback first) and groups any beyond the first three on one line. Long lists are truncated.
 A missing, denied or failing target returns an error instead of sending the page elsewhere.
+For assigned pages, clodex caps the requested reply at 32,000 tokens where the provider
+accepts an output limit. It leaves smaller limits and the conversation unchanged. If the
+reader rejects its credentials, the error names the connection and model. Check that
+connection in clodex rather than signing back into Claude Code.
 
 Clodex uses the last recognized conversation turn for each session and agent, including
 agents started by Workflow, not the model named by a background probe. The same rule applies

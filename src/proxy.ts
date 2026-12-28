@@ -59,7 +59,10 @@ import {
   sdkTranslationErrorSignature,
   silenceSdkWarnings,
 } from './sdk-adapter.js';
-import { webFetchAddressAllowed, webFetchFailure, WebFetchRouting } from './web-fetch.js';
+import {
+  capWebFetchOutput, webFetchAddressAllowed, webFetchCredentialError, webFetchFailure,
+  webFetchRefreshReason, WebFetchRouting, webFetchUnavailable,
+} from './web-fetch.js';
 import type { WebFetchRules } from './web-tools.js';
 import type { FavoriteModel } from './types.js';
 import { claudeCodeCompactionKind, claudeCodeRequestClass } from './claude-code-compact-prompt.js';
@@ -560,7 +563,7 @@ export async function startProxyCatalog(
       const page = observation?.page;
       const route = !target ? requested : options.webFetchRelay ? observation?.selected : webFetchRoute(routes, byAlias, target);
       if (!route) {
-        anthropicError(res, 400, 'WebFetch target unavailable. Choose a translated model in the active catalog.');
+        anthropicError(res, 400, webFetchUnavailable(target!, 'active'));
         return;
       }
       // Sign in with ChatGPT models serve Claude Code only (see chatgpt-terms.ts). Checked
@@ -654,8 +657,9 @@ export async function startProxyCatalog(
           plog(() => page ? 'WebFetch OAuth credential unavailable'
             : `oauth credential unavailable: ${err instanceof Error ? err.message : String(err)}`);
           // A token-endpoint refusal carries a bounded reason and the command that fixes it.
-          const reason = target ? undefined : oauthRefreshFailureMessage(err);
-          anthropicError(res, 401, reason ? `OAuth credential is unavailable: ${reason}` : 'OAuth credential is unavailable');
+          const reason = target ? webFetchRefreshReason(err) : oauthRefreshFailureMessage(err);
+          if (target) anthropicError(res, 400, webFetchCredentialError(target, reason));
+          else anthropicError(res, 401, reason ? `OAuth credential is unavailable: ${reason}` : 'OAuth credential is unavailable');
           return;
         }
       }
@@ -840,6 +844,7 @@ export async function startProxyCatalog(
               upstreamModelId: route.realModelId,
             },
           });
+          if (target) capWebFetchOutput(params);
           const goSdkSessionHeaders = openCodeGoSessionHeaders(
             { providerId: route.providerId, baseUrl: route.baseURL },
             claudeSessionId,
@@ -978,7 +983,7 @@ export async function startProxyCatalog(
             res.headersSent,
             apiKey,
             route.refreshToken,
-            error => { refreshFailure = oauthRefreshFailureMessage(error); },
+            error => { refreshFailure = target ? webFetchRefreshReason(error) : oauthRefreshFailureMessage(error); },
           );
           if (replacement) {
             apiKey = replacement;
@@ -994,17 +999,22 @@ export async function startProxyCatalog(
           );
           const contextLengthExceeded = upstreamStatus === 400
             && isContextLengthExceededError(err, message);
-          const { safeError, blockedRedirect } = page ? webFetchFailure(err, upstreamStatus, Boolean(target)) : {};
+          const failure = page ? webFetchFailure(err, upstreamStatus, target, {
+            oauth: route.authType === 'oauth', refreshFailure, planErrorCode, transportCode: details?.transportCode,
+          }) : undefined;
+          const { safeError, blockedRedirect } = failure ?? {};
+          const status = failure?.clientStatus ?? upstreamStatus;
+          const reason = failure?.clientMessage ?? message;
           const clientMessage = planErrorCode !== undefined
-            ? withChatGptPlanErrorHint(safeError ?? message)
+            ? withChatGptPlanErrorHint(reason)
             : refreshFailure && !target
-              ? `${safeError ?? message} — OAuth credential is unavailable: ${refreshFailure}`
+              ? `${message} — OAuth credential is unavailable: ${refreshFailure}`
               : contextLengthExceeded
                 ? anthropicPromptTooLongMessage(
                     anthropicBody,
                     resolveContextWindow(route.realModelId, route.contextWindow),
-                  )
-                : safeError ?? message;
+                  ) + (target ? ` (WebFetch target ${target.providerId}:${target.modelId})` : '')
+                : reason;
           plog(() => safeError ?? `sdk error: ${message}${details?.errorContent ? ` — body: ${details.errorContent}` : ''}`);
           if (inferenceLogPath && (upstreamStatus >= 400 || blockedRedirect)) {
             writeInferenceResponseErrorLog(inferenceLogPath, {
@@ -1026,12 +1036,12 @@ export async function startProxyCatalog(
             }
             anthropicError(
               res,
-              upstreamStatus === 500 || blockedRedirect ? 502 : upstreamStatus,
+              status === 500 || blockedRedirect ? 502 : status,
               clientMessage,
               contextLengthExceeded ? (relayRequestId ?? randomUUID()) : undefined,
             );
           } else {
-            const errorType = anthropicErrorType(upstreamStatus, details?.transportCode);
+            const errorType = anthropicErrorType(status, details?.transportCode);
             res.write(`event: error\ndata: ${JSON.stringify({
               type: 'error',
               error: { type: errorType, message: clientMessage },

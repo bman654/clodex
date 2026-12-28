@@ -9,6 +9,8 @@ import * as env from '../src/env.js';
 import * as proxy from '../src/http-proxy/server.js';
 import * as http from '../src/http-utils.js';
 import { launchClaude } from '../src/launch.js';
+import { refreshStoredOAuthCredential } from '../src/oauth/refresh.js';
+import { OAuthEndpointError } from '../src/oauth/refresh-http.js';
 import { resetResponsesWebSocketConnectionsForTests } from '../src/oauth/responses-websocket.js';
 import { getWebToolsPath } from '../src/paths.js';
 import { getProxyDebugLogPath } from '../src/trace-log.js';
@@ -32,6 +34,8 @@ vi.mock('../src/registry/models-dev.js', async original => ({
 const token = `e30.${Buffer.from(JSON.stringify({ client_id: 'oaiapp_test', sub: 'user-1' })).toString('base64url')}`;
 const fresh = `${token}.fresh`;
 const expired = `${token}.expired`;
+const offline = `${token}.offline`;
+const denied = `${token}.denied`;
 const attempts: { url: string; authorization: string | null; model: string; input: unknown[] }[] = [];
 class FakeWebSocket extends EventEmitter {
   close = vi.fn();
@@ -41,12 +45,15 @@ class FakeWebSocket extends EventEmitter {
     setImmediate(() => this.emit('open'));
   }
   send(data: string) {
-    const { model, input } = JSON.parse(data);
     const authorization = new Headers(this.options.headers).get('authorization');
-    attempts.push({ url: this.url, authorization, model, input });
+    attempts.push({ ...JSON.parse(data), url: this.url, authorization });
     const id = `resp_${attempts.length}`;
     const emit = (event: object) => this.emit('message', Buffer.from(JSON.stringify(event)));
     setImmediate(() => {
+      if (authorization === `Bearer ${offline}`) {
+        this.emit('error', Object.assign(new Error('connection refused'), { code: 'ECONNREFUSED' }));
+        return;
+      }
       if (authorization === `Bearer ${expired}`) {
         emit({ type: 'response.failed', response: { id, status: 'failed', error: { type: 'authentication_error', message: 'expired' } } });
         return;
@@ -54,6 +61,10 @@ class FakeWebSocket extends EventEmitter {
       const item = { type: 'message', id: `msg_${id}`, role: 'assistant', content: [] };
       emit({ type: 'response.output_item.added', output_index: 0, item });
       emit({ type: 'response.output_text.delta', item_id: item.id, output_index: 0, content_index: 0, delta: 'read-ok' });
+      if (authorization === `Bearer ${denied}`) {
+        emit({ type: 'error', sequence_number: 3, error: { type: 'permission_error', code: '403', message: 'secret-marker', param: null } });
+        return;
+      }
       emit({ type: 'response.output_item.done', output_index: 0, item: { ...item, content: [{ type: 'output_text', text: 'read-ok' }] } });
       emit({ type: 'response.completed', response: { id, usage: { input_tokens: 1, output_tokens: 1 } } });
     });
@@ -219,6 +230,76 @@ it.each(launches)('%s ignores a cancelled turn whose OAuth credential arrives af
   });
 });
 
+it.each(launches)('%s distinguishes a failed WebSocket from a reader denial after output', async command => {
+  const retries = process.env.CLODEX_UPSTREAM_MAX_RETRIES;
+  vi.stubEnv('CLODEX_UPSTREAM_MAX_RETRIES', '0');
+  try {
+    await launch(command, async send => {
+      expect((await send(turn('reader-y'))).status).toBe(200);
+      vi.mocked(env.resolveProviderCredential).mockResolvedValueOnce(offline);
+      const failure = await send(page);
+      expect(failure.status).toBe(502);
+      expect(failure.text).not.toContain('HTTP 500');
+      expect(failure.text).toMatch(/chatgpt:gpt-6-sol.*connection/i);
+      for (const assigned of [true, false]) {
+        if (!assigned) await send(turn('ordinary'));
+        vi.mocked(env.resolveProviderCredential).mockResolvedValueOnce(denied);
+        const reply = await send({ ...page, model: `wf-${chat.modelId}`, stream: true });
+        expect(reply.status).toBe(200);
+        expect(reply.text).toContain('read-ok');
+        expect(reply.text, String(assigned)).toContain('event: error');
+        const { error } = JSON.parse(reply.text.split('event: error\ndata: ')[1]!);
+        expect(error.type).toBe(assigned ? 'invalid_request_error' : 'permission_error');
+        if (assigned) expect(error.message).toMatch(/chatgpt:gpt-6-sol.*access denied/i);
+      }
+      expect(attempts.map(a => a.authorization)).toEqual([offline, offline, denied, denied].map(key => `Bearer ${key}`));
+    });
+  } finally {
+    vi.stubEnv('CLODEX_UPSTREAM_MAX_RETRIES', retries);
+  }
+});
+
+it.each(launches)('%s keeps the named sign-in hint for a missing client ID or refresh token', async command => {
+  await launch(command, async send => {
+    expect((await send(turn('reader-y'))).status).toBe(200);
+    for (const refresh of ['secret-marker', '']) {
+      for (const afterDispatch of [false, true]) {
+        const before = attempts.length;
+        const credential = vi.mocked(env.resolveProviderCredential);
+        if (afterDispatch) credential.mockResolvedValueOnce(expired);
+        credential.mockImplementationOnce(async () => (await refreshStoredOAuthCredential('chatgpt', {
+          type: 'oauth', access: 'old-access', refresh, expires: 0,
+        }, 'work')).access);
+        const reply = await send(page);
+        expect(reply.status).toBe(400);
+        expect(reply.text).toContain('clodex providers auth chatgpt --account work');
+        expect(reply.text).not.toContain('secret-marker');
+        expect(attempts).toHaveLength(before + Number(afterDispatch));
+      }
+    }
+  });
+});
+
+it.each(launches)('%s preserves the reader sign-in command before dispatch and after a rejected token', async command => {
+  await launch(command, async send => {
+    expect((await send(turn('reader-y'))).status).toBe(200);
+    const reason = 'ChatGPT sign-in has expired or was revoked (invalid_grant) — run clodex providers auth chatgpt --account work';
+    for (const afterDispatch of [false, true]) {
+      const credential = vi.mocked(env.resolveProviderCredential);
+      if (afterDispatch) credential.mockResolvedValueOnce(expired);
+      credential.mockRejectedValueOnce(new OAuthEndpointError(reason, 400, 'invalid_grant'));
+      const reply = await send(page);
+      expect(reply.status, reply.text).toBe(400);
+      expect(reply.text).toContain('chatgpt:gpt-6-sol');
+      expect(reply.text).toContain(reason);
+      expect(reply.text).not.toContain('/login');
+      expect(attempts).toHaveLength(afterDispatch ? 1 : 0);
+    }
+    expect(deliveries.map(d => d.model)).toEqual(['reader-y']);
+    expect((await send(turn('initiator'))).status).toBe(200);
+  });
+});
+
 it.each(launches)('%s keeps the ChatGPT reader when the initiator changes during a 401 refresh', async command => {
   await launch(command, async send => {
     expect((await send(turn('reader-y'))).status).toBe(200);
@@ -227,9 +308,13 @@ it.each(launches)('%s keeps the ChatGPT reader when the initiator changes during
       expect((await send(turn('initiator'))).status).toBe(200);
       return fresh;
     });
-    const reply = await send(page);
+    const reply = await send({ ...page, max_tokens: 128_000 });
     expect(reply.status, reply.text).toBe(200);
     expect(JSON.parse(reply.text).content).toMatchObject([{ text: 'read-ok' }]);
+    for (const attempt of attempts) {
+      expect(attempt).not.toHaveProperty('max_output_tokens');
+      expect(attempt).not.toHaveProperty('max_tokens');
+    }
     expect(attempts).toMatchObject([expired, fresh].map(key => ({ url: 'wss://api.openai.com/v1/responses',
       authorization: `Bearer ${key}`, model: chat.modelId, input: [{ role: 'user', content: [{ text }] }] })));
     expect((await send(page)).status).toBe(200);

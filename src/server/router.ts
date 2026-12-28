@@ -1,7 +1,10 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { isAuthorized } from './auth.js';
-import { webFetchAddressAllowed, webFetchFailure, WebFetchRouting } from '../web-fetch.js';
+import {
+  capWebFetchOutput, webFetchAddressAllowed, webFetchCredentialError, webFetchFailure,
+  webFetchRefreshReason, WebFetchRouting, webFetchUnavailable,
+} from '../web-fetch.js';
 import type { FavoriteModel } from '../types.js';
 import type { WebFetchRules } from '../web-tools.js';
 import {
@@ -357,7 +360,7 @@ async function handleAnthropicMessages(
   }
   const model = target ? webFetchModel(options.catalog, target) : requested;
   if (!model) {
-    sendJson(res, 400, { error: { message: 'WebFetch target unavailable. Choose a translated model in the published catalog.' } });
+    sendJson(res, 400, { error: { message: webFetchUnavailable(target!, 'published') } });
     return;
   }
   if (refuseNonClaudeCodeSiwc(req, res, model, plog)) return;
@@ -517,9 +520,9 @@ async function handleAnthropicMessages(
     try {
       apiKey = await resolveModelApiKey(model, options.apiKey);
     } catch (err) {
-      sendJson(res, 401, {
-        error: { message: err instanceof Error ? err.message : String(err) },
-      });
+      const message = target ? webFetchCredentialError(target, webFetchRefreshReason(err))
+        : err instanceof Error ? err.message : String(err);
+      sendJson(res, target ? 400 : 401, { error: { message } });
       return;
     }
     if (observation && clientDisconnected(clientAbort.signal)) return;
@@ -560,6 +563,7 @@ async function handleAnthropicMessages(
       maxTools: npmMaxTools,
       log: page ? undefined : plog,
     });
+    if (target) capWebFetchOutput(params);
     const goSdkSessionHeaders = openCodeGoSessionHeaders(model, claudeSessionId);
     if (goSdkSessionHeaders) params.headers = { ...params.headers, ...goSdkSessionHeaders };
     const clientWantsStream = Boolean(body.stream);
@@ -635,7 +639,7 @@ async function handleAnthropicMessages(
           res.headersSent,
           apiKey,
           rejectedAccessToken => resolveModelApiKey(model, options.apiKey, rejectedAccessToken),
-          error => { refreshFailure = oauthRefreshFailureMessage(error); },
+          error => { refreshFailure = target ? webFetchRefreshReason(error) : oauthRefreshFailureMessage(error); },
         );
         if (replacement) {
           apiKey = replacement;
@@ -643,21 +647,25 @@ async function handleAnthropicMessages(
           plog('sdk oauth credential replaced after 401; retrying once');
           continue;
         }
-        const failure = page ? webFetchFailure(err, candidateStatus, Boolean(target)) : undefined;
+        const failure = page ? webFetchFailure(err, candidateStatus, target, {
+          oauth: model.authType === 'oauth', refreshFailure, planErrorCode, transportCode: details?.transportCode,
+        }) : undefined;
         const safeError = failure?.safeError;
-        const { statusCode: status, retryAfterSeconds } = auditSdkError(options, body.model, model, err, message, failure);
-        const contextLengthExceeded = status === 400
+        const { retryAfterSeconds } = auditSdkError(options, body.model, model, err, message, failure);
+        const status = failure?.clientStatus ?? candidateStatus;
+        const contextLengthExceeded = candidateStatus === 400
           && isContextLengthExceededError(err, message);
+        const reason = failure?.clientMessage ?? message;
         const clientMessage = planErrorCode !== undefined
-          ? withChatGptPlanErrorHint(safeError ?? message)
+          ? withChatGptPlanErrorHint(reason)
           : refreshFailure && !target
-            ? `${safeError ?? message} — OAuth credential is unavailable: ${refreshFailure}`
+            ? `${message} — OAuth credential is unavailable: ${refreshFailure}`
             : contextLengthExceeded
               ? anthropicPromptTooLongMessage(
                   body,
                   resolveContextWindow(upstreamModelId(model), model.contextWindow),
-                )
-              : safeError ?? message;
+                ) + (target ? ` (WebFetch target ${target.providerId}:${target.modelId})` : '')
+              : reason;
         plog(safeError ?? `sdk error npm=${model.npm} upstream=${upstreamModelId(model)}: ${message}`);
         if (!res.headersSent) {
           if (contextLengthExceeded) {
