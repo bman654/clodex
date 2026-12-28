@@ -39,6 +39,9 @@ const fresh = `${token}.fresh`;
 const expired = `${token}.expired`;
 const offline = `${token}.offline`;
 const denied = `${token}.denied`;
+const streamErrors = new Map([
+  [`Bearer ${denied}`, '403'], [`Bearer ${token}.payment`, '402'], [`Bearer ${token}.missing`, '404'],
+]);
 const attempts: { url: string; authorization: string | null; model: string; input: unknown[] }[] = [];
 class FakeWebSocket extends EventEmitter {
   close = vi.fn();
@@ -64,8 +67,10 @@ class FakeWebSocket extends EventEmitter {
       const item = { type: 'message', id: `msg_${id}`, role: 'assistant', content: [] };
       emit({ type: 'response.output_item.added', output_index: 0, item });
       emit({ type: 'response.output_text.delta', item_id: item.id, output_index: 0, content_index: 0, delta: 'read-ok' });
-      if (authorization === `Bearer ${denied}`) {
-        emit({ type: 'error', sequence_number: 3, error: { type: 'permission_error', code: '403', message: 'secret-marker', param: null } });
+      const code = streamErrors.get(authorization ?? '');
+      if (code) {
+        emit({ type: 'error', sequence_number: 3, error: { type: code === '403' ? 'permission_error' : 'api_error',
+          code, message: 'secret-marker', param: null } });
         return;
       }
       emit({ type: 'response.output_item.done', output_index: 0, item: { ...item, content: [{ type: 'output_text', text: 'read-ok' }] } });
@@ -277,6 +282,52 @@ it.each(launches)('%s distinguishes a failed WebSocket from a reader denial afte
   } finally {
     vi.stubEnv('CLODEX_UPSTREAM_MAX_RETRIES', retries);
   }
+});
+
+it.each(launches)('%s explains a reader refusal after the stream has started', async command => {
+  await launch(command, async send => {
+    expect((await send(turn('reader-y'))).status).toBe(200);
+    for (const [key, reason] of [['payment', /payment required.*402/i], ['missing', /not found.*404/i]] as const) {
+      vi.mocked(env.resolveProviderCredential).mockResolvedValueOnce(`${token}.${key}`);
+      const reply = await send({ ...page, stream: true });
+      expect(reply.status).toBe(200);
+      expect(reply.text).toMatch(/read-ok[\s\S]*event: error/);
+      expect(reply.text).not.toContain('secret-marker');
+      const { error } = JSON.parse(reply.text.split('event: error\ndata: ')[1]!);
+      expect(error.message).toContain('chatgpt:gpt-6-sol');
+      expect(error.message).toMatch(reason);
+    }
+    expect(attempts).toHaveLength(2);
+    expect(deliveries.map(d => d.model)).toEqual(['reader-y']);
+  });
+});
+
+it.each(launches)('%s suggests checking the connection when reader token refresh cannot reach the provider', async command => {
+  await launch(command, async (send, path) => {
+    expect((await send(turn('reader-y'))).status).toBe(200);
+    const detail = 'https://secret-marker.invalid Page-marker Question-marker';
+    const network = Object.assign(new Error(detail), { code: 'ECONNRESET' });
+    const timeout = new DOMException(detail, 'TimeoutError');
+    for (const error of [network, new TypeError('fetch failed'), new TypeError('fetch failed', { cause: network }),
+      new TypeError('terminated', { cause: Object.assign(new Error(detail), { code: 'UND_ERR_SOCKET' }) }),
+      timeout, new Error(detail, { cause: timeout })]) {
+      for (const afterDispatch of [false, true]) {
+        const before = attempts.length;
+        const credential = vi.mocked(env.resolveProviderCredential);
+        if (afterDispatch) credential.mockResolvedValueOnce(expired);
+        credential.mockRejectedValueOnce(error);
+        const reply = await send(page);
+        expect(reply.status).toBe(400);
+        expect(reply.text).toMatch(/chatgpt:gpt-6-sol.*check your connection/i);
+        expect(reply.text).not.toMatch(/-marker|\/login|sign in|providers auth/i);
+        expect(attempts).toHaveLength(before + Number(afterDispatch));
+        if (afterDispatch) expect(attempts.at(-1)).toMatchObject({ model: chat.modelId, authorization: `Bearer ${expired}` });
+      }
+    }
+    if (command.startsWith('claude')) expect(readFileSync(path, 'utf8')).not.toMatch(/-marker/);
+    expect((await send(turn('ordinary'))).status).toBe(200);
+    expect(deliveries.map(d => d.model)).toEqual(['reader-y', 'ordinary']);
+  });
 });
 
 it.each(launches)('%s keeps the named sign-in hint for a missing client ID or refresh token', async command => {

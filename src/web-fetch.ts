@@ -26,10 +26,29 @@ export function webFetchUnavailable(target: FavoriteModel, catalog: 'active' | '
   return `WebFetch target ${target.providerId}:${target.modelId} unavailable. Choose a translated model in the ${catalog} catalog.`;
 }
 
+function connectionFailure(error: unknown) {
+  let fetchFailed = false;
+  for (let depth = 0; depth < 3 && error instanceof Error; depth++) {
+    if (error.name === 'TimeoutError') return 'timeout';
+    if (error instanceof TypeError && error.message === 'fetch failed') fetchFailed = true;
+    switch ('code' in error && error.code) {
+      case 'ENOTFOUND': case 'EAI_AGAIN': return 'dns';
+      case 'ETIMEDOUT': case 'UND_ERR_CONNECT_TIMEOUT':
+      case 'UND_ERR_HEADERS_TIMEOUT': case 'UND_ERR_BODY_TIMEOUT': return 'timeout';
+      case 'ECONNREFUSED': return 'refused';
+      case 'ECONNRESET': case 'ENETUNREACH': case 'EHOSTUNREACH': case 'UND_ERR_SOCKET': return 'network';
+    }
+    error = error.cause;
+  }
+  return fetchFailed ? 'network' : undefined;
+}
+
 export function webFetchRefreshReason(error: unknown): string | undefined {
   if (error instanceof OAuthSignInRequiredError) return error.signInHint;
   if (error instanceof Error && error.cause instanceof OAuthSignInRequiredError) return error.cause.signInHint;
-  return oauthRefreshFailureMessage(error);
+  const reason = oauthRefreshFailureMessage(error);
+  if (reason) return reason;
+  if (connectionFailure(error)) return 'Check your connection and try again. OAuth token refresh failed.';
 }
 
 export function webFetchCredentialError(target: FavoriteModel, reason?: string): string {
@@ -50,7 +69,9 @@ export function webFetchFailure(
   if (!target) return { blockedRedirect, safeError };
   const reader = `WebFetch target ${target.providerId}:${target.modelId}`;
   const clientStatus = status === 401 || status === 403 ? 400 : status;
-  const cause = failure instanceof Error ? failure.cause : undefined;
+  const connection = connectionFailure(failure);
+  const adapterDeadline = failure instanceof Error && failure.name === 'Error'
+    && /^(?:no data received from provider for|provider (?:request|stream) exceeded) \d+s$/.test(failure.message);
   let reason = 'The provider could not complete the request.';
   if (refreshFailure) {
     return { blockedRedirect, safeError, clientStatus, clientMessage: webFetchCredentialError(target, refreshFailure) };
@@ -59,9 +80,17 @@ export function webFetchFailure(
       ? 'ChatGPT usage limit reached.' : `ChatGPT plan refused the request (${planErrorCode}).`;
   } else if (status === 401) {
     reason = oauth ? 'Sign in again with the provider in clodex.' : 'Check the provider API key.';
+  } else if (status === 402) {
+    reason = 'Payment required (HTTP 402). Check provider billing.';
   } else if (status === 403) {
     reason = 'Access denied. Check model permissions.';
-  } else if (cause instanceof Error && 'code' in cause && cause.code === 'ECONNREFUSED') {
+  } else if (status === 404) {
+    reason = 'Resource not found (HTTP 404). Check the provider URL and model.';
+  } else if (connection === 'dns') {
+    reason = 'Could not resolve the provider host. Check the provider URL and DNS.';
+  } else if (adapterDeadline || connection === 'timeout') {
+    reason = 'The provider request timed out. Check your connection and try again.';
+  } else if (connection === 'refused') {
     reason = 'Connection refused. Check that the provider is running.';
   } else if (transportCode) {
     reason = 'WebSocket connection failed.';

@@ -534,6 +534,41 @@ for (const command of ['claude', 'server']) {
     });
   });
 
+  it(`${command} reports stalled readers without retrying the page elsewhere`, async () => {
+    const total = process.env.CLODEX_UPSTREAM_TOTAL_TIMEOUT_MS;
+    const idle = process.env.CLODEX_UPSTREAM_IDLE_TIMEOUT_MS;
+    vi.stubEnv('CLODEX_UPSTREAM_TOTAL_TIMEOUT_MS', '60000');
+    vi.stubEnv('CLODEX_UPSTREAM_IDLE_TIMEOUT_MS', '10000');
+    try {
+      await launch(command, async () => {
+        for (const reader of [z, x]) {
+          if (reader === x) expect((await send(turn(claude))).status).toBe(200);
+          const controller = new AbortController();
+          const received = once(servers[favorites.indexOf(reader)]!, 'request', { signal: controller.signal });
+          holdNext = () => {};
+          vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+          try {
+            const pending = send({ ...page, stream: reader === x });
+            await Promise.race([received, pending]);
+            await vi.advanceTimersByTimeAsync(reader === x ? 10_000 : 60_000);
+            const reply = await pending;
+            expect(reply.status).toBe(502);
+            expect(reply.text).toContain(`${reader.providerId}:reader`);
+            expect(reply.text).toMatch(/timed out/i);
+          } finally {
+            controller.abort();
+            vi.useRealTimers();
+          }
+        }
+        expect((await send(turn(claude))).status).toBe(200);
+        expect(deliveries.map(d => d.provider)).toEqual([z.providerId, standard, x.providerId, standard]);
+      });
+    } finally {
+      vi.stubEnv('CLODEX_UPSTREAM_TOTAL_TIMEOUT_MS', total);
+      vi.stubEnv('CLODEX_UPSTREAM_IDLE_TIMEOUT_MS', idle);
+    }
+  });
+
   it(`${command} logs the actual reader without previewing pages or echoed errors`, async () => {
     await launch(command, async () => {
       const offset = readFileSync(logs[0]!, 'utf8').length;

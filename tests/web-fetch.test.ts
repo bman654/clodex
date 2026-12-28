@@ -747,48 +747,70 @@ async function serverGateway(target: ProxyRoute, check: (send: Send) => Promise<
 const endpoints = [{ name: 'private', start: gateway }, { name: 'server', start: serverGateway }];
 const processing = { ...page, model: a.providerId };
 
-it.each([401, 403])('distinguishes a reader %s from the usual route and gateway authentication', async status => {
+it.each([
+  [401, /API key/i], [403, /access denied/i],
+  [402, /payment required.*402/i], [404, /not found.*404/i],
+] as const)('distinguishes a reader %s from the usual route and gateway authentication', async (status, reason) => {
   await bothEndpoints(async send => {
     for (const reader of [z, x, a]) {
       if (reader !== z) expect((await send(turn(reader === x ? page.model : modelB))).status).toBe(200);
       const count = deliveries.length;
-      rejectNext = 'Page-marker Question-marker secret-marker';
+      rejectNext = reader === a ? 'ordinary error' : 'Page-marker Question-marker secret-marker';
       rejectionStatus = status;
       const reply = await send(page);
       expect(deliveries.slice(count).map(d => d.provider)).toEqual([reader.providerId]);
       if (reader === a) {
         expect(reply.status).toBe(status);
-        expect(reply.text).toContain('secret-marker');
+        expect(JSON.parse(reply.text).error.message).toBe(`ordinary error (HTTP ${status})`);
       } else {
-        expect(reply.status).toBe(400);
+        expect(reply.status).toBe(status === 401 || status === 403 ? 400 : status);
         expect(reply.text).toContain(`${reader.providerId}:reader`);
-        expect(reply.text).toMatch(status === 401 ? /API key/i : /access denied/i);
+        expect(reply.text).toMatch(reason);
         expect(reply.text).not.toMatch(/-marker|\/login/);
       }
     }
   }, { rules: rules.slice(0, 1), ...fallback });
 });
 
-it.each(endpoints)('$name identifies an offline page reader without inventing an HTTP response', async ({ start }) => {
+it.each(endpoints)('$name explains offline page reader and timeout errors without inventing an HTTP status', async ({ start }) => {
   const baseURL = 'http://127.0.0.1/offline/v1';
   const original = globalThis.fetch;
-  const offline = vi.fn(async () => {
-    const cause = Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' });
-    throw new TypeError('fetch failed', { cause });
-  });
+  const offline = vi.fn<typeof fetch>();
   const previous = process.env.CLODEX_UPSTREAM_MAX_RETRIES;
   vi.stubEnv('CLODEX_UPSTREAM_MAX_RETRIES', '0');
   try {
     vi.stubGlobal('fetch', (input: string | URL | Request, init?: RequestInit) => {
       const url = input instanceof Request ? input.url : String(input);
-      return url === `${baseURL}/chat/completions` ? offline() : original(input, init);
+      return url === `${baseURL}/chat/completions` ? offline(input, init) : original(input, init);
     });
     await start({ ...route(2), baseURL }, async send => {
-      const reply = await send(processing);
-      expect(offline).toHaveBeenCalledTimes(1);
-      expect(reply.status).toBe(502);
-      expect(reply.text).not.toMatch(/HTTP 500|\/login/);
-      expect(reply.text).toMatch(/custom-x:reader.*connection refused/i);
+      for (const [code, reason] of [
+        ['ECONNREFUSED', /connection refused/i], ['ENOTFOUND', /resolve.*host/i], ['EAI_AGAIN', /resolve.*host/i],
+        ['ETIMEDOUT', /timed out/i], ['UND_ERR_CONNECT_TIMEOUT', /timed out/i],
+        ['UND_ERR_HEADERS_TIMEOUT', /timed out/i], ['UND_ERR_BODY_TIMEOUT', /timed out/i],
+      ] as const) {
+        const cause = Object.assign(new Error(`connect ${code} https://secret-marker.invalid`), { code });
+        if (code === 'UND_ERR_BODY_TIMEOUT') {
+          const body = new ReadableStream({ start(controller) { controller.error(new TypeError('terminated', { cause })); } });
+          offline.mockResolvedValueOnce(new Response(body, { headers: { 'Content-Type': 'application/json' } }));
+        } else {
+          offline.mockRejectedValue(new TypeError('fetch failed', { cause }));
+        }
+        const reply = await send(processing);
+        expect(offline).toHaveBeenCalledTimes(1);
+        offline.mockClear();
+        expect(reply.status).toBe(code === 'UND_ERR_BODY_TIMEOUT' ? 200 : 502);
+        expect(reply.text).not.toMatch(/HTTP 500|\/login|secret-marker/);
+        expect(reply.text).toContain('custom-x:reader');
+        expect(reply.text, code).toMatch(reason);
+      }
+      vi.stubEnv('CLODEX_UPSTREAM_MAX_RETRIES', '1');
+      offline.mockResolvedValueOnce(new Response('unavailable', { status: 503, headers: { 'retry-after-ms': '1' } }))
+        .mockRejectedValueOnce(new TypeError('fetch failed', { cause: Object.assign(new Error(), { code: 'ETIMEDOUT' }) }));
+      const retried = await send(processing);
+      expect(offline).toHaveBeenCalledTimes(2);
+      expect(retried.status).toBe(502);
+      expect(retried.text).toMatch(/custom-x:reader.*timed out/i);
       expect(deliveries).toEqual([]);
       expect((await send(turn(a.providerId))).status).toBe(200);
     });

@@ -514,9 +514,12 @@ against its catalog without probing them or blocking launch. It warns about unav
 (fallback first) and groups any beyond the first three on one line. Long lists are truncated.
 A missing, denied or failing target returns an error instead of sending the page elsewhere.
 For assigned pages, clodex caps the requested reply at 32,000 tokens where the provider
-accepts an output limit. It leaves smaller limits and the conversation unchanged. If the
-reader rejects its credentials, the error names the connection and model. Check that
-connection in clodex rather than signing back into Claude Code.
+accepts an output limit. It leaves smaller limits and the conversation unchanged. When a
+reader request fails, clodex names the connection and model. When the cause is available,
+it distinguishes DNS failures, timeouts, payment required (402) and missing resources (404).
+If clodex cannot reach the provider to refresh OAuth credentials, check your connection
+first. If the provider rejects the credentials, check that connection in clodex rather
+than signing back into Claude Code.
 
 Clodex uses the last recognized conversation turn for each session and agent, including
 agents started by Workflow, not the model named by a background probe. The same rule applies
