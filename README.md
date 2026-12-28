@@ -477,14 +477,17 @@ is redirected. Other requests for Claude still go to Anthropic with their origin
 Claude Code credentials. A rule does not prevent other traffic to Anthropic.
 
 With active rules, `clodex claude --proxy` and `clodex-claude` using `clodex server --proxy`
-include `Agent(web-fetch)` in `permissions.deny` when passing their own `--settings`. This
-turns off the built-in agent for the whole launch, even for models without a rule. It does
-not disable WebFetch. Without this entry the agent may handle the page itself, leaving no
-separate request for clodex to route.
+set `CLAUDE_CODE_WEB_FETCH_AGENT=0` for the Claude Code process they start, even without the
+clodex mod. This asks Claude Code to turn off the built-in `web-fetch` agent for the whole
+launch, even for models without a rule. It does not disable WebFetch. The agent can otherwise
+handle the page itself, leaving no separate request for clodex to route.
 
-If you pass your own `--settings`, clodex does not add a second one. Append `Agent(web-fetch)`
-to your existing `permissions.deny` list, keeping your other settings and denials. For example,
-if you already deny `Read(./.env)`, the `permissions` section would look like this:
+The variable may not work in every version. Rather than rely on it alone, clodex also includes
+`Agent(web-fetch)` in `permissions.deny` when it supplies `--settings`. If you or your editor
+(such as T3 Code) supply `--settings`, clodex leaves it alone and does not add a second one.
+You can append `Agent(web-fetch)` to your existing `permissions.deny` in those settings or in
+`~/.claude/settings.json`. Clodex never writes that file. Keep your other settings and denials;
+for example, if you already deny `Read(./.env)`:
 
 ```json
 { "permissions": { "deny": ["Read(./.env)", "Agent(web-fetch)"] } }

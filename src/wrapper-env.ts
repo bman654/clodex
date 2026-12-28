@@ -179,6 +179,7 @@ export function computeWrapperEnv(
     delete env['ANTHROPIC_BASE_URL'];
     for (const name of PROXY_ENV_VARS) env[name] = proxyUrl;
     if (state.caPath) env['NODE_EXTRA_CA_CERTS'] = state.caPath;
+    if (state.webFetch) env['CLAUDE_CODE_WEB_FETCH_AGENT'] = '0';
     removeAnthropicProxyBypass(env);
     releaseGatewayHintHeaders(env);
     recordNetworkEnvMutation(baseline, env);

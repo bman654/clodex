@@ -299,6 +299,7 @@ it.each([false, true])('checks the saved or interactively selected direct model 
   const previous = Object.getOwnPropertyDescriptor(process.stdin, 'isTTY');
   try {
     Object.defineProperty(process.stdin, 'isTTY', { value: tty, configurable: true });
+    vi.stubEnv('CLAUDE_CODE_WEB_FETCH_AGENT', '1');
     vi.stubEnv('ANTHROPIC_API_KEY', 'env-secret-marker');
     vi.stubEnv('ANTHROPIC_BASE_URL', 'https://address-marker.invalid');
     const stdout = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
@@ -307,20 +308,35 @@ it.each([false, true])('checks the saved or interactively selected direct model 
       recentModelsByProvider: { [source.providerId]: [source.modelId] },
     });
     writeFileSync(getConfigPath(), prefs);
-    for (const ruleSource of [source, other]) {
+    const run = async (accept: boolean) => {
       if (tty) {
         vi.mocked(select).mockResolvedValueOnce(source.providerId).mockResolvedValueOnce(source.modelId);
-        vi.mocked(confirm).mockResolvedValueOnce(true);
+        vi.mocked(confirm).mockResolvedValueOnce(accept);
       }
-      writeFileSync(getWebToolsPath(), JSON.stringify({ rules: [{ source: ruleSource, webFetch }] }));
+      stdout.mockClear();
       const code = await main(['claude', '--endpoint', '--save-mode', '--trace']);
-      expect(stdout.mock.calls.map(([text]) => text).join('')).not.toMatch(/env-secret-marker|address-marker/);
+      const output = stdout.mock.calls.map(([text]) => text).join('');
+      if (!tty) expect(output).not.toMatch(/env-secret-marker|address-marker/);
+      return { code, panel: output.match(/Env overrides.*?╯/s)?.[0] };
+    };
+    // Cancel after the panel so the no-rules control sends no request.
+    const baseline = tty ? await run(false) : undefined;
+    if (baseline) {
+      expect(baseline.panel).toContain('ANTHROPIC_API_KEY');
+      expect(baseline.panel).toContain('ANTHROPIC_BASE_URL');
+      vi.mocked(confirm).mockClear();
+    }
+    for (const ruleSource of [source, other]) {
+      writeFileSync(getWebToolsPath(), JSON.stringify({ rules: [{ source: ruleSource, webFetch }] }));
+      const { code, panel } = await run(true);
+      if (baseline) expect(panel).toBe(baseline.panel);
       if (ruleSource === source) {
         expect(code).toBe(1);
         expect(console.error).toHaveBeenCalledWith(expect.stringMatching(/direct.*WebFetch.*gateway/i));
         expect(launchClaude).not.toHaveBeenCalled();
       } else {
         expect(code).toBe(0);
+        expect(vi.mocked(launchClaude).mock.calls[0]![0].CLAUDE_CODE_WEB_FETCH_AGENT).toBe('1');
         expect(direct.received).toEqual([{ model: source.modelId }]);
       }
     }

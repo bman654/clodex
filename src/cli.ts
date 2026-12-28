@@ -1431,6 +1431,7 @@ async function runClaudeHttpProxyCommand(
   }
 
   const childEnv = buildHttpProxyChildEnv(handle.port, handle.caCertPath, claudeModLaunchBase());
+  if (webFetch) childEnv['CLAUDE_CODE_WEB_FETCH_AGENT'] = '0';
   const debugLogPath = parsed.trace
     ? prepareClaudeTraceLog(getSessionLogPath('claude-debug'))
     : undefined;
@@ -1520,7 +1521,7 @@ export async function runClaudeCommand(parsed: ParsedArgs, rules?: WebFetchRules
   }
 
   const prefs = dryRun ? {} as ReturnType<typeof loadPreferences> : loadPreferences();
-  const conflicts = detectConflicts().map(item => rules ? { ...item, value: '[redacted]' } : item);
+  const conflicts = detectConflicts();
 
   const favorites = dryRun ? [] : (prefs.favoriteModels ?? []);
   const launchPlan = planLaunchWizard({

@@ -279,12 +279,16 @@ the mod cannot route it refuses with a reason; it never lets a tagged agent run 
   it (`src/claude-mod-picker.ts`). Every launch first removes what an earlier clodex launcher
   passed down (`scrubInheritedModEnv`; `clodex claude` does it before `buildChildEnv` writes the
   launch's own window, `claudeModLaunchBase`, so a fresh window equal to an inherited seed is
-  kept). Nothing is injected below the floor, with the switch off (`CLODEX_CLAUDE_MOD` or
+  kept). No mod or settings are injected below the floor, with the switch off (`CLODEX_CLAUDE_MOD` or
   `claudeMod` in config.json set to `0`, `false`, `no` or `off`, any case; the variable wins), or
   into a binary that carries a clodex patch (`clodex claude`: the manifest's binary by real path,
   version, size and hash, and a manifest without a hash is not patched; the
   wrapper: the VS Code selector's verdict where it settled the bytes, else size then hash of the
   file the spawn starts).
+- **WebFetch is independent of mod injection.** With active rules, `clodex claude --proxy` and
+  `clodex-claude` with a proxy server set `CLAUDE_CODE_WEB_FETCH_AGENT=0` in the child's environment,
+  even with the caller's own settings or no mod. The wrapper uses the selected server's `webFetch`
+  flag. Endpoint launches and launches without active proxy rules leave the variable alone.
 - **A forced subagent model.** While `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` is true (`1`/`true`/`yes`/
   `on`), Claude Code drops every agent's own model — the Agent tool's, a definition's, the one a
   hook sets, a Workflow `agent()`'s (that one before any hook sees it) — and runs the agent on
