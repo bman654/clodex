@@ -12,8 +12,10 @@ import {
   runHttpProxyServerCommand,
   type LoadedHttpProxyRoutes,
 } from '../src/http-proxy/index.js';
+import { installParentNoticeSink } from '../src/parent-notice.js';
 import type { ProxyRoute } from '../src/proxy.js';
 import { getInferenceRequestLogPath } from '../src/trace-log.js';
+import { readWebFetchRules } from '../src/web-tools.js';
 
 describe('HTTP proxy startup model list', () => {
   it('prints the available context beside the full model name', () => {
@@ -129,7 +131,7 @@ describe('HTTP proxy startup model list', () => {
     }
   }, 20_000);
 
-  it('leaves the banner clean when no extra CA is configured', async () => {
+  it.each([false, true])('prints manual proxy settings without an extra CA warning (WebFetch: %s)', async active => {
     const home = mkdtempSync(join(tmpdir(), 'clodex-proxy-ca-quiet-'));
     const previousHome = process.env['CLODEX_HOME'];
     const previousExtraCa = process.env['NODE_EXTRA_CA_CERTS'];
@@ -138,19 +140,31 @@ describe('HTTP proxy startup model list', () => {
     const printed: string[] = [];
     const consoleLog = vi.spyOn(console, 'log')
       .mockImplementation((...args: unknown[]) => { printed.push(args.map(String).join(' ')); });
-    const result = runHttpProxyServerCommand(false, false, 0, true);
-
+    const release = installParentNoticeSink(() => {});
+    let result: Promise<number> | undefined;
     try {
+      if (active) {
+        writeFileSync(join(home, 'web-tools.json'), JSON.stringify({
+          rules: [{ source: { anthropicModelId: 'claude-sonnet-5-5' }, webFetch: { providerId: 'custom', modelId: 'reader' } }],
+        }));
+      }
+      result = runHttpProxyServerCommand(false, false, 0, true, readWebFetchRules());
       await vi.waitFor(() => {
         expect(printed.join('\n')).toContain('clodex proxy-mode server running');
       });
+      expect(printed.filter(line => line.includes('CLAUDE_CODE_WEB_FETCH_AGENT'))).toEqual(
+        active ? ['  CLAUDE_CODE_WEB_FETCH_AGENT=0'] : [],
+      );
       // Assert on the shared warning MARKER, not one branch's sentence. Keyed
       // on a branch-specific phrase, this stayed green when a mutation emitted
       // a different branch's warning unconditionally.
       expect(printed.filter(line => line.includes('clodex: '))).toEqual([]);
     } finally {
-      process.emit('SIGTERM');
-      await result.catch(() => undefined);
+      release();
+      if (result) {
+        process.emit('SIGTERM');
+        await result.catch(() => undefined);
+      }
       consoleLog.mockRestore();
       if (previousHome === undefined) delete process.env['CLODEX_HOME'];
       else process.env['CLODEX_HOME'] = previousHome;
@@ -346,13 +360,13 @@ describe('HTTP proxy startup model list', () => {
   });
 
   it('prints proxy env values with the merged non-Anthropic bypass list', () => {
-    const lines = formatHttpProxyEnvironmentLines({
-      port: 17645,
-      caCertPath: '/tmp/clodex-ca.pem',
-    }, {
+    const handle = { port: 17645, caCertPath: '/tmp/clodex-ca.pem' };
+    const env = {
       NO_PROXY: 'localhost,api.anthropic.com',
       no_proxy: 'corp.internal,*',
-    });
+      CLAUDE_CODE_WEB_FETCH_AGENT: '1',
+    };
+    const lines = formatHttpProxyEnvironmentLines(handle, env);
 
     expect(lines).toEqual([
       '  HTTPS_PROXY=http://127.0.0.1:17645',
@@ -362,10 +376,13 @@ describe('HTTP proxy startup model list', () => {
       '  no_proxy=localhost,corp.internal',
     ]);
 
-    expect(formatHttpProxyEnvironmentLines({
-      port: 17645,
-      caCertPath: '/tmp/clodex-ca.pem',
-    }, { NO_PROXY: '*' })).toEqual([
+    expect(formatHttpProxyEnvironmentLines(handle, env, true)).toEqual([
+      ...lines,
+      '  CLAUDE_CODE_WEB_FETCH_AGENT=0',
+    ]);
+    expect(env.CLAUDE_CODE_WEB_FETCH_AGENT).toBe('1');
+
+    expect(formatHttpProxyEnvironmentLines(handle, { NO_PROXY: '*' })).toEqual([
       '  HTTPS_PROXY=http://127.0.0.1:17645',
       '  HTTP_PROXY=http://127.0.0.1:17645',
       '  NODE_EXTRA_CA_CERTS=/tmp/clodex-ca.pem',

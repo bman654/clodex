@@ -38,6 +38,10 @@ export function getConfigPath(env: HomeEnv = process.env): string {
   return join(getAppHome(env), 'config.json');
 }
 
+export function getWebToolsPath(env: HomeEnv = process.env): string {
+  return join(getAppHome(env), 'web-tools.json');
+}
+
 export function getLocalPatchesPath(env: HomeEnv = process.env): string {
   return join(getAppHome(env), 'local-patches.mjs');
 }

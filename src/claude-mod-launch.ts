@@ -169,9 +169,10 @@ export function proxyLaunchPickerArg(
   bridge: BridgeRead | undefined,
   childEnv: NodeJS.ProcessEnv,
   trace: (message: string) => void = () => {},
+  webFetch = false,
 ): (launch: PickerLaunch) => string | undefined {
   return launch => {
-    const picker = modelPickerSettings(bridge, childEnv, launch);
+    const picker = modelPickerSettings(bridge, childEnv, launch, webFetch);
     if (picker.note !== null) {
       try {
         trace(picker.note);

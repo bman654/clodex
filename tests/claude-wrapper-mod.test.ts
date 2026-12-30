@@ -57,6 +57,7 @@ const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 /** Every variable the mod or the bridge touches; the test runner's own values never leak in. */
 const RECORDED_ENV = [
   'CLAUDE_CODE_PLUGIN_DIRS',
+  'CLAUDE_CODE_WEB_FETCH_AGENT',
   'CLODEX_MOD_ID',
   'CLODEX_MOD_DATA',
   'CLODEX_MOD_LOADED',
@@ -201,6 +202,7 @@ async function launch(
 async function startServer(
   mode: 'proxy' | 'endpoint',
   bridge: { baseWindow: number; legacy?: boolean; pid?: number; port?: number; routes?: Record<string, unknown> } | null,
+  webFetch?: boolean,
 ): Promise<number> {
   const server = createServer(socket => socket.end());
   await new Promise<void>(done => server.listen({ port: 0, host: '127.0.0.1' }, () => done()));
@@ -212,7 +214,7 @@ async function startServer(
     mode,
     port,
     pid: process.pid,
-    ...(mode === 'proxy' ? { caPath } : {}),
+    ...(mode === 'proxy' ? { caPath, webFetch } : {}),
     startedAt: new Date().toISOString(),
   }])}\n`);
   if (bridge) {
@@ -234,7 +236,7 @@ async function startServer(
 
 const noMod = { CLAUDE_CODE_PLUGIN_DIRS: null, CLODEX_MOD_ID: null, CLODEX_MOD_DATA: null, CLODEX_MOD_LOADED: null } as const;
 const noSeed = { CLAUDE_CODE_MAX_CONTEXT_TOKENS: null, CLODEX_MOD_SEED: null } as const;
-const noNetwork = { HTTPS_PROXY: null, ANTHROPIC_BASE_URL: null, CLAUDE_ENV_FILE: null } as const;
+const noNetwork = { HTTPS_PROXY: null, ANTHROPIC_BASE_URL: null, CLAUDE_ENV_FILE: null, CLAUDE_CODE_WEB_FETCH_AGENT: null } as const;
 
 /** The mod folder's Bash env script, which a test that expects it also expects to be there. */
 function envFile(): string {
@@ -763,6 +765,35 @@ describe('clodex-claude gives a proxy-mode launch /model picker rows', () => {
     const args = ['--setting-sources', 'project,local', '-p', 'hi'];
     const { launched } = await launch(fakeClaude('claude', '2.1.341'), args);
     expect(decoded(launched.args)).toEqual(['--plugin-dir', modFolder(), '--settings', { modelPicker: { options: [SOL_ROW] } }, ...args]);
+  });
+
+  it('uses the running proxy\'s WebFetch setting without overriding caller settings', async () => {
+    await startServer('proxy', { baseWindow: 500_000, routes: ROUTES }, true);
+    const claude = fakeClaude('claude', '2.1.341');
+    const { launched } = await launch(claude, ['-p', 'hi']);
+    expect(decoded(launched.args)).toEqual(['--plugin-dir', modFolder(), '--settings', {
+      modelPicker: { options: [SOL_ROW] }, permissions: { deny: ['Agent(web-fetch)'] },
+    }, '-p', 'hi']);
+    expect(launched.env.CLAUDE_CODE_WEB_FETCH_AGENT).toBe('0');
+    for (const args of [
+      ['--settings', '{"showThinkingSummaries":true}'], ['--settings', 'mine.json'],
+      ['--settings={}'], ['--initialize-fields', 'settings'],
+    ]) {
+      const own = await launch(claude, args, { CLAUDE_CODE_WEB_FETCH_AGENT: '1' });
+      expect(own.launched.args).toEqual(['--plugin-dir', modFolder(), ...args]);
+      expect(own.launched.env.CLAUDE_CODE_WEB_FETCH_AGENT).toBe('0');
+    }
+  });
+
+  it('passes the proxy WebFetch switch even when the mod is unavailable or off', async () => {
+    await startServer('proxy', { baseWindow: 500_000, routes: ROUTES }, true);
+    const args = ['-p', 'hi'];
+    const old = await launch(fakeClaude('old', '2.1.323'), args);
+    const off = await launch(fakeClaude('current', '2.1.341'), args, { CLODEX_CLAUDE_MOD: 'off' });
+    for (const { launched } of [old, off]) {
+      expect(launched.args).toEqual(args);
+      expect(launched.env).toMatchObject({ ...noMod, CLAUDE_CODE_WEB_FETCH_AGENT: '0' });
+    }
   });
 
   it('passes no rows to an endpoint-mode launch, which gets them through model discovery', async () => {

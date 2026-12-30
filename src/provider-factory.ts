@@ -134,6 +134,7 @@ export interface ProviderModelSpec {
   compatibility?: ModelRuntimeCompatibility;
   /** Responses `access_programs` for ChatGPT/Codex OAuth requests (a Daybreak alias). */
   accessPrograms?: AccessPrograms;
+  refuseRedirects?: boolean;
   /** Optional debug logger (wired to the proxy trace log) for transport-level diagnostics. */
   onDebug?: (msg: string) => void;
   /** Optional privacy-safe structured WebSocket diagnostics. */
@@ -252,6 +253,11 @@ async function createChatGptSiwcLanguageModel(
 
 export async function createLanguageModel(spec: ProviderModelSpec): Promise<LanguageModel> {
   const { npm, modelId, apiKey, baseURL } = spec;
+  const httpOptions: { fetch?: typeof fetch } = spec.authType === 'none' ? { fetch: fetchWithoutCredentialHeaders } : {};
+  if (spec.refuseRedirects) {
+    const send = httpOptions.fetch ?? fetch;
+    httpOptions.fetch = (input, init) => send(input, { ...init, redirect: 'manual' });
+  }
 
   if (npm === '@ai-sdk/openai') {
     const { createOpenAI } = await import('@ai-sdk/openai');
@@ -300,14 +306,13 @@ export async function createLanguageModel(spec: ProviderModelSpec): Promise<Lang
         ? {
             apiKey: '',
             ...(spec.headers ? { headers: spec.headers } : {}),
-            fetch: fetchWithoutCredentialHeaders,
           }
         // An API-key route to a third-party Responses host (OpenCode Go serves
         // Muse Spark and GPT-6 Luna on /v1/responses) must reach THAT host.
         // Without the base URL the SDK defaults to api.openai.com and sends
         // the provider's key there.
         : { apiKey, ...(baseURL ? { baseURL } : {}), ...(spec.headers ? { headers: spec.headers } : {}) };
-    const openai = createOpenAI(oauthOptions);
+    const openai = createOpenAI({ ...httpOptions, ...oauthOptions });
     return useResponsesEndpoint ? openai.responses(modelId) : openai.chat(modelId);
   }
   // Registry stores root URL (no /v1) for GET /v1/models discovery — passing it here
@@ -352,7 +357,7 @@ export async function createLanguageModel(spec: ProviderModelSpec): Promise<Lang
       name: spec.providerId ?? 'openai-compatible',
       baseURL: baseURL ?? '',
       ...(spec.authType !== 'none' && apiKey.trim() ? { apiKey } : {}),
-      ...(spec.authType === 'none' ? { fetch: fetchWithoutCredentialHeaders } : {}),
+      ...httpOptions,
       ...(spec.headers ? { headers: spec.headers } : {}),
       // ollama.com sends a streamed usage chunk only when the request carries
       // stream_options.include_usage (observed 2026-10-13); without it every
@@ -372,7 +377,7 @@ export async function createLanguageModel(spec: ProviderModelSpec): Promise<Lang
     const create = await loadSdkProviderFactory(npm);
     const provider = create({
       apiKey: spec.authType === 'none' ? '' : apiKey,
-      ...(spec.authType === 'none' ? { fetch: fetchWithoutCredentialHeaders } : {}),
+      ...httpOptions,
       ...(baseURL ? { baseURL } : {}),
       ...(spec.headers ? { headers: spec.headers } : {}),
     });

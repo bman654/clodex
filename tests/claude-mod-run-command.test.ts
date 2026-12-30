@@ -12,7 +12,7 @@ import { buildFakeNativeClaude } from './bun-blob-fixture.js';
 import { probeClaudeVersion } from '../src/claude-binary.js';
 import { spawnSync } from 'node:child_process';
 import { bridgeFilePath } from '../src/claude-mod-bridge.js';
-import { parseArgs, runClaudeCommand } from '../src/cli.js';
+import { main, parseArgs, runClaudeCommand } from '../src/cli.js';
 import { loadHttpProxyRoutes, startConfiguredHttpProxy } from '../src/http-proxy/index.js';
 import { findClaudeBinary, launchClaude } from '../src/launch.js';
 import { runLaunchPatchCheck } from '../src/patcher.js';
@@ -86,7 +86,7 @@ beforeEach(() => {
   vi.mocked(probeClaudeVersion).mockResolvedValue('2.1.340');
   for (const name of ['CLODEX_MOD_ID', 'CLODEX_MOD_DATA', 'CLODEX_MOD_LOADED', 'CLODEX_MOD_SEED',
     'CLAUDE_CODE_PLUGIN_DIRS', 'CLAUDE_CODE_MAX_CONTEXT_TOKENS', 'CLODEX_CLAUDE_MOD', 'CLAUDE_ENV_FILE',
-    'HTTPS_PROXY', 'HTTP_PROXY', 'https_proxy', 'http_proxy']) delete process.env[name];
+    'CLAUDE_CODE_WEB_FETCH_AGENT', 'HTTPS_PROXY', 'HTTP_PROXY', 'https_proxy', 'http_proxy']) delete process.env[name];
   hoisted.selections = [];
 });
 
@@ -162,6 +162,7 @@ describe('clodex claude --proxy', () => {
     expect(await runClaudeCommand(parseArgs(['claude', '--proxy', '--', '-p', 'hi']))).toBe(0);
     const { env, model, args, options } = launched();
     expect(env).not.toHaveProperty('CLODEX_MOD_LOADED');
+    expect(env).not.toHaveProperty('CLAUDE_CODE_WEB_FETCH_AGENT');
     expect(model).toBeUndefined();
     expect(args).toEqual(['-p', 'hi']);
     expect(options).toEqual({ modFolder: modFolder(), settings: expect.any(Function) });
@@ -198,6 +199,44 @@ describe('clodex claude --proxy', () => {
       else process.env.CLAUDE_CONFIG_DIR = previous;
       rmSync(config, { recursive: true, force: true });
     }
+  });
+
+  const reader = { providerId: 'custom-reader', modelId: 'reader' };
+  const rules = { rules: [{ source: reader, webFetch: reader }] };
+
+  it.each([
+    ['active rules', rules, '0'],
+    ['no file', undefined, '1'],
+    ['an empty file object', {}, '1'],
+    ['no rules', { rules: [] }, '1'],
+  ] as const)('handles the web-fetch agent switch without the mod: %s', async (_label, config, expected) => {
+    await withFreshHome(async home => {
+      if (config) writeFileSync(join(home, 'web-tools.json'), JSON.stringify(config));
+      stubProxyMode();
+      process.env.CLAUDE_CODE_WEB_FETCH_AGENT = '1';
+      process.env.CLODEX_CLAUDE_MOD = 'off';
+      const args = ['--settings', '{"showThinkingSummaries":true}'];
+      expect(await main(['claude', '--proxy', '--', ...args])).toBe(0);
+      const child = launched();
+      expect(child.args).toEqual(args);
+      expect(child.options).toEqual({ modFolder: undefined });
+      expect(child.env.CLAUDE_CODE_WEB_FETCH_AGENT).toBe(expected);
+      expect(process.env.CLAUDE_CODE_WEB_FETCH_AGENT).toBe('1');
+    });
+  });
+
+  it('disables only the web-fetch agent alongside proxy picker rows when rules are active', async () => {
+    await withFreshHome(async home => {
+      writeFileSync(join(home, 'web-tools.json'), JSON.stringify(rules));
+      stubProxyMode();
+      expect(await main(['claude', '--proxy', '--', '-p', 'hi'])).toBe(0);
+      expect(launched().env.CLAUDE_CODE_WEB_FETCH_AGENT).toBe('0');
+      const settings = launched().options?.settings;
+      expect(JSON.parse(settings!({ userSettings: true })!)).toEqual({
+        modelPicker: { options: [{ model: 'sol', label: 'Sol', description: 'sol · via clodex · 500K context' }] },
+        permissions: { deny: ['Agent(web-fetch)'] },
+      });
+    });
   });
 
   it('passes no /model picker rows when the binary gave no Claude Code version', async () => {

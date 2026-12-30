@@ -141,8 +141,9 @@ side effects at import time.
 
 - **endpoint** — a local Anthropic-format gateway; the child gets `ANTHROPIC_BASE_URL`.
 - **proxy** — selective MITM of `api.anthropic.com`; Claude Code keeps its normal Anthropic auth and
-  only `clodex:{provider}:{model}` ids and saved aliases route to their configured providers. **This
-  is the default.**
+  `clodex:{provider}:{model}` ids and saved aliases route to their configured providers. Optional
+  WebFetch rules can route separate page processing by the initiating model instead of the request
+  model. **Proxy is the default.**
 
 Details, including bridge-mode persistence rules, are in `.claude/docs/launch-and-wrapper.md`.
 

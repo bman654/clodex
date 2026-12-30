@@ -81,6 +81,18 @@ describe('wrapperInvocationIsChat', () => {
 });
 
 describe('computeWrapperEnv', () => {
+  it('overrides the web-fetch agent switch only for the child of a proxy with rules', () => {
+    const server = { port: 17645, pid: process.pid, startedAt: '2026-07-20T00:00:00.000Z' };
+    const proxy: ServerRuntimeState = { ...server, mode: 'proxy', caPath: '/tmp/clodex-ca.pem' };
+    const parent = { CLAUDE_CODE_WEB_FETCH_AGENT: '1' };
+    expect(computeWrapperEnv(parent, { ...proxy, webFetch: true }).CLAUDE_CODE_WEB_FETCH_AGENT).toBe('0');
+    expect(parent.CLAUDE_CODE_WEB_FETCH_AGENT).toBe('1');
+    for (const state of [null, proxy, { ...server, mode: 'endpoint' as const }]) {
+      expect(computeWrapperEnv(parent, state).CLAUDE_CODE_WEB_FETCH_AGENT).toBe('1');
+      expect(computeWrapperEnv({}, state)).not.toHaveProperty('CLAUDE_CODE_WEB_FETCH_AGENT');
+    }
+  });
+
   it('proxy-mode server: injects proxy vars + CA and removes ANTHROPIC_BASE_URL', () => {
     const state: ServerRuntimeState = {
       mode: 'proxy',

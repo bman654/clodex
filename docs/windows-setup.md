@@ -60,6 +60,10 @@ using the values your server printed:
 ]
 ```
 
+With WebFetch rules active, the server also prints `CLAUDE_CODE_WEB_FETCH_AGENT=0`; add
+`{ "name": "CLAUDE_CODE_WEB_FETCH_AGENT", "value": "0" }` to `claudeCode.environmentVariables`
+alongside the proxy entries above.
+
 Reload the window (`Ctrl+Shift+P` → `Developer: Reload Window`). The extension reads these only when
 it launches Claude, so editing them without reloading changes nothing.
 
@@ -189,10 +193,10 @@ Framework 4.x runtime it normally ships with; install .NET Framework 4.8 from Mi
 ### Add the setting
 
 Paste the printed line into your user settings and **remove** the `HTTPS_PROXY`, `HTTP_PROXY` and
-`NODE_EXTRA_CA_CERTS` entries from step 1: `clodex-claude` injects the equivalent values itself
-from the server it discovers, and static entries pointing at a fixed port would keep failing while
-the server is down, whereas the wrapper leaves the environment alone and lets Claude Code start
-unbridged.
+`NODE_EXTRA_CA_CERTS` entries from step 1, along with `CLAUDE_CODE_WEB_FETCH_AGENT` if you added it.
+`clodex-claude` injects the values for the server it discovers. If the server is down, static
+entries pointing at a fixed port would keep failing, whereas the wrapper leaves the environment
+alone and lets Claude Code start unbridged.
 
 ```json
 "claudeCode.claudeProcessWrapper": "C:\\Users\\<you>\\.clodex\\bin\\clodex-claude.exe"
@@ -365,9 +369,10 @@ Windows on ARM.
 # 1. Build, and note the three paths it prints.
 clodex install-vscode-launcher
 
-# 2. Paste the printed "claudeCode.claudeProcessWrapper" line into user settings, remove the
-#    HTTPS_PROXY/HTTP_PROXY/NODE_EXTRA_CA_CERTS entries, keep `clodex server --proxy` running,
-#    Developer: Reload Window. Then, with a chat open and a reply streaming:
+# 2. Paste the printed "claudeCode.claudeProcessWrapper" line into user settings. Remove
+#    HTTPS_PROXY, HTTP_PROXY, NODE_EXTRA_CA_CERTS and (if added) CLAUDE_CODE_WEB_FETCH_AGENT.
+#    Keep `clodex server --proxy` running and run Developer: Reload Window.
+#    Then, with a chat open and a reply streaming:
 Get-Process node, claude -ErrorAction SilentlyContinue | Select-Object Id, ProcessName, StartTime
 # Press the stop button in the chat, wait five seconds, run the same line again: the node/claude
 # processes started when the chat began (their StartTime) must be gone. Paste both listings.

@@ -40,6 +40,7 @@ import {
 } from './catalog.js';
 import { endpointServerAnswersModelId, runServerCommand } from './server/index.js';
 import { loadPreferences, savePreferences, recordLaunchSelection, resolveBridgeMode } from './config.js';
+import { directWebFetchError, readWebFetchRules, WebToolsConfigError, type WebFetchRules } from './web-tools.js';
 import { pickLocalModel } from './prompts.js';
 import {
   fetchProviderCatalog,
@@ -451,8 +452,8 @@ ${pc.bold('Commands:')}
               needs to launch Claude through clodex
 
 ${pc.bold('Bridge modes (claude and server):')}
-  --endpoint   Local Anthropic-format gateway; Claude Code launches with
-               ANTHROPIC_BASE_URL pointed at it
+  --endpoint   Local Anthropic-format gateway; some single-model claude
+               launches point ANTHROPIC_BASE_URL directly at the provider
   --proxy      Selective MITM of api.anthropic.com; Claude Code keeps its
                normal Anthropic auth, clodex: models route to configured providers
                (default when nothing is saved)
@@ -479,7 +480,8 @@ ${pc.bold('Usage:')}
   clodex claude --version
 
 ${pc.bold('Options:')}
-  --endpoint   Endpoint bridge mode for this run: local gateway + ANTHROPIC_BASE_URL
+  --endpoint   Set ANTHROPIC_BASE_URL to a local gateway or, for some
+               single-model launches, the provider directly
   --proxy      Proxy bridge mode for this run: keep Claude Code's Anthropic auth;
                route clodex: models to configured providers (default when nothing is saved)
   --save-mode  With --endpoint/--proxy: save that mode as the claude default
@@ -513,9 +515,9 @@ ${pc.bold('Providers:')}
 
 ${pc.bold('Model switching:')}
   Run clodex models to save favorites (max ${MAX_MODEL_CATALOG}).
-  When favorites exist, endpoint mode starts a multi-route proxy and Claude
-  Code /model lists your starting model plus favorites for live switching.
-  With no favorites, launch uses a single model.
+  With favorites, the interactive endpoint picker starts a local gateway
+  with your starting model and favorites in /model. Skipping the picker
+  or launching without favorites selects a single model.
 
 ${pc.bold('Proxy mode:')}
   clodex claude --proxy leaves ANTHROPIC_BASE_URL unset and launches
@@ -823,15 +825,17 @@ function startSingleModelGateway(
   providerId: string,
   modelId: string,
   trace: boolean,
+  webFetch?: WebFetchRules,
 ): Promise<ProxyHandle> {
   return startProxyCatalog(
-    [route],
+    [webFetch ? { ...route, catalogModelId: modelId } : route],
     route.aliasId,
     trace,
     undefined,
     undefined,
     undefined,
     singleModelAliases(savedAliases, route, { providerId, modelId }),
+    ...(webFetch ? [{ webFetch }] : []),
   );
 }
 
@@ -851,6 +855,7 @@ async function launchClaudeViaCatalog(
   trace: boolean,
   claudeArgs: string[],
   mod: MaterialisedClaudeMod | null,
+  webFetch?: WebFetchRules,
 ): Promise<number> {
   reportInactiveCatalogAliases(modelAliases);
   let proxyHandle: ProxyHandle;
@@ -863,6 +868,7 @@ async function launchClaudeViaCatalog(
       undefined,
       undefined,
       modelAliases,
+      ...(webFetch ? [{ webFetch }] : []),
     );
     p.log.info(
       `Switch menu active — proxy on port ${proxyHandle.port} ` +
@@ -1334,6 +1340,7 @@ async function runClaudeHttpProxyCommand(
   mod: MaterialisedClaudeMod | null,
   /** The binary answered with a Claude Code version: only then does it get `/model` picker rows. */
   versionKnown: boolean,
+  webFetch?: WebFetchRules,
 ): Promise<number> {
   if (parsed.launchProvider || parsed.launchModel) {
     p.log.error('--provider/--model select endpoint-mode routes and cannot be combined with --proxy.');
@@ -1366,7 +1373,7 @@ async function runClaudeHttpProxyCommand(
   const proxyDebugLogPath = parsed.trace ? getSessionLogPath('claude-proxy-debug') : undefined;
   let started: Awaited<ReturnType<typeof startConfiguredHttpProxy>>;
   try {
-    started = await startConfiguredHttpProxy(0, parsed.trace, inferenceLogPath, proxyDebugLogPath);
+    started = await startConfiguredHttpProxy(0, parsed.trace, inferenceLogPath, proxyDebugLogPath, undefined, webFetch);
   } catch (err) {
     p.log.error(`Failed to start proxy: ${err instanceof Error ? err.message : String(err)}`);
     return 1;
@@ -1424,6 +1431,7 @@ async function runClaudeHttpProxyCommand(
   }
 
   const childEnv = buildHttpProxyChildEnv(handle.port, handle.caCertPath, claudeModLaunchBase());
+  if (webFetch) childEnv['CLAUDE_CODE_WEB_FETCH_AGENT'] = '0';
   const debugLogPath = parsed.trace
     ? prepareClaudeTraceLog(getSessionLogPath('claude-debug'))
     : undefined;
@@ -1443,7 +1451,7 @@ async function runClaudeHttpProxyCommand(
       claudeModLaunchEnv(childEnv, mod, { path: bridgePath, seed: proxyLaunchSeed(bridge, claudeArgs) }, true),
       undefined,
       [...traceArgs, ...claudeArgs],
-      { modFolder: mod?.folder, ...(mod && versionKnown ? { settings: proxyLaunchPickerArg(bridge, childEnv, traceLaunch) } : {}) },
+      { modFolder: mod?.folder, ...(mod && versionKnown ? { settings: proxyLaunchPickerArg(bridge, childEnv, traceLaunch, !!webFetch) } : {}) },
     );
     if (debugLogPath) printTraceLog(debugLogPath);
     return exitCode;
@@ -1467,7 +1475,7 @@ async function runClaudeHttpProxyCommand(
   }
 }
 
-export async function runClaudeCommand(parsed: ParsedArgs): Promise<number> {
+export async function runClaudeCommand(parsed: ParsedArgs, rules?: WebFetchRules): Promise<number> {
   const { dryRun, trace, launchProvider, launchModel } = parsed;
   // --fast: Codex fast mode for this launch. The proxy runs in this process
   // and the env inherits into every request; an explicit flag outranks any
@@ -1509,7 +1517,7 @@ export async function runClaudeCommand(parsed: ParsedArgs): Promise<number> {
   });
 
   if (bridgeMode === 'proxy') {
-    return runClaudeHttpProxyCommand(parsed, claudeArgs, agentStdout, mod, claudeVersion !== null);
+    return runClaudeHttpProxyCommand(parsed, claudeArgs, agentStdout, mod, claudeVersion !== null, rules);
   }
 
   const prefs = dryRun ? {} as ReturnType<typeof loadPreferences> : loadPreferences();
@@ -1725,6 +1733,7 @@ export async function runClaudeCommand(parsed: ParsedArgs): Promise<number> {
       trace,
       claudeArgs,
       mod,
+      rules,
     );
   }
 
@@ -1736,6 +1745,14 @@ export async function runClaudeCommand(parsed: ParsedArgs): Promise<number> {
     && selectedModel.compatibility?.supportsCountTokens === false;
   const usesAnthropicProxy = selectedModel.modelFormat === 'anthropic' &&
     (isOAuthAnthropic || anonymousProvider || requiresLocalCountEstimate);
+
+  if (rules && selectedModel.modelFormat === 'anthropic' && !usesAnthropicProxy) {
+    const error = directWebFetchError(rules, claudeArgs, { providerId: activeProvider.id, modelId: selectedModel.id });
+    if (error) {
+      console.error(pc.red(`\nError: ${error}\n`));
+      return 1;
+    }
+  }
 
   if (dryRun) {
     const formatDesc = usesAnthropicProxy
@@ -1795,7 +1812,7 @@ export async function runClaudeCommand(parsed: ParsedArgs): Promise<number> {
         },
         launchApiKey ?? '',
       );
-      proxyHandle = await startSingleModelGateway(route, prefs.modelAliases, activeProvider.id, selectedModel.id, trace);
+      proxyHandle = await startSingleModelGateway(route, prefs.modelAliases, activeProvider.id, selectedModel.id, trace, rules);
       if (!isAgentStdoutMode()) p.log.info(`Anthropic proxy started on port ${proxyHandle.port}`);
     } catch (err) {
       p.log.error(`Failed to start Anthropic proxy: ${err instanceof Error ? err.message : String(err)}`);
@@ -1823,7 +1840,7 @@ export async function runClaudeCommand(parsed: ParsedArgs): Promise<number> {
   } else {
     try {
       const route = singleModelSdkRoute(activeProvider, selectedModel, launchApiKey ?? '');
-      proxyHandle = await startSingleModelGateway(route, prefs.modelAliases, activeProvider.id, selectedModel.id, trace);
+      proxyHandle = await startSingleModelGateway(route, prefs.modelAliases, activeProvider.id, selectedModel.id, trace, rules);
       if (!isAgentStdoutMode()) {
         p.log.info(
           `SDK adapter proxy started on port ${proxyHandle.port}` +
@@ -1884,6 +1901,17 @@ export async function main(args: string[] = process.argv.slice(2)): Promise<numb
     return 1;
   }
 
+  let webFetch: WebFetchRules | undefined;
+  if ((parsed.command === 'claude' || parsed.command === 'server') && !parsed.showHelp && !parsed.showVersion) {
+    try {
+      webFetch = readWebFetchRules();
+    } catch (error) {
+      if (!(error instanceof WebToolsConfigError)) throw error;
+      console.error(pc.red(`\nError: ${error.message}\n`));
+      return 1;
+    }
+  }
+
   // The registry layer does not read configuration, so saved stops are handed to it
   // once here. Session overrides from --context are applied on top and never saved.
   const preferences = loadPreferences();
@@ -1928,6 +1956,7 @@ export async function main(args: string[] = process.argv.slice(2)): Promise<numb
     });
     return runServerCommand({
       httpProxy: bridgeMode === 'proxy',
+      ...(webFetch ? { webFetch } : {}),
       quick: parsed.serverQuick,
       listenMode: parsed.serverListenMode,
       providersMode: parsed.serverProvidersMode,
@@ -2027,7 +2056,7 @@ export async function main(args: string[] = process.argv.slice(2)): Promise<numb
     if (code !== 0) return code;
   }
 
-  return runClaudeCommand(parsed);
+  return runClaudeCommand(parsed, webFetch);
 }
 
 function isCliEntryPoint(): boolean {

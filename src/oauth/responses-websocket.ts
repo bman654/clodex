@@ -103,6 +103,7 @@ export interface ResponsesWebSocketDiagnosticEvent extends Record<string, unknow
 
 export interface ResponsesWebSocketDiagnosticContext {
   requestId?: string;
+  omitHistoryDump?: boolean;
   claudeSessionId?: string;
   /**
    * `x-claude-code-agent-id` from the inbound request: set only for an in-process
@@ -150,6 +151,7 @@ interface RequestContext {
   controller: ReadableStreamDefaultController<Uint8Array>;
   encoder: TextEncoder;
   originalPayload: JsonObject;
+  omitHistoryDump?: boolean;
   /**
    * Memoized canonical items of `originalPayload`, for comparing an arriving
    * request against the turn this response is generating. `originalPayload` is
@@ -205,6 +207,7 @@ interface ConnectionEntry {
   instructionsSnapshot?: string;
   responseId?: string;
   requestInput?: unknown[];
+  omitHistoryDump?: boolean;
   expectedAssistant?: unknown[];
   /**
    * The per-tool `required` sets that were in force when `expectedAssistant`
@@ -1023,7 +1026,7 @@ function continuationMismatchSummary(
       const full = inputArray(payload);
       const prefix = [...(entry.requestInput ?? []), ...(entry.expectedAssistant ?? [])];
       const index = details.firstMismatch as number;
-      log(`mismatch dump expected[${index}]: ${mismatchDumpLine(prefix, index, defaults)}`);
+      if (!entry.omitHistoryDump) log(`mismatch dump expected[${index}]: ${mismatchDumpLine(prefix, index, defaults)}`);
       log(`mismatch dump actual[${index}]: ${mismatchDumpLine(full, index, defaults)}`);
     }
   }
@@ -2357,6 +2360,8 @@ function handleSocketMessage(entry: ConnectionEntry, data: RawData): void {
       finishInFlightPeriod(entry, now);
       entry.responseId = ctx.responseId;
       entry.requestInput = inputArray(ctx.originalPayload);
+      // A later ordinary request can log this history even if the page itself had no logger.
+      entry.omitHistoryDump = ctx.omitHistoryDump;
       entry.expectedAssistant = expectedAssistantItems(ctx);
       entry.headRequiredToolProps = requiredToolProps(ctx.originalPayload);
       // The stored prefix just changed, so the memoized canonical form is stale.
@@ -3178,6 +3183,7 @@ export function createResponsesWebSocketFetch(
           controller,
           encoder: new TextEncoder(),
           originalPayload: payload,
+          omitHistoryDump: diagnosticCorrelation?.omitHistoryDump,
           sendPayload,
           promptFieldHashes,
           instructionsSnapshot,

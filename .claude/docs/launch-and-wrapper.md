@@ -15,8 +15,10 @@ Both `clodex claude` and `clodex server` support:
   normal Anthropic auth; request model ids matching `clodex:{provider}:{model}`
   (`HTTP_PROXY_MODEL_PREFIX` in `src/http-proxy/routes.ts`) or saved aliases
   (`src/model-aliases.ts`) route to OpenAI; any other `claude-…` id or Claude model word passes
-  through untouched, and any other id is refused locally (below). Routed
-  requests go to the same per-launch gateway (`startProxyCatalog`) endpoint mode uses, and the MITM
+  through untouched, and any other id is refused locally (below). The exception is a separate
+  WebFetch page request with a selected target: the MITM chooses the reader before passthrough
+  and passes that decision to the adapter once, without changing `body.model`. Routed requests
+  go to the same per-launch gateway (`startProxyCatalog`) endpoint mode uses, and the MITM
   forwards the client's `User-Agent` with them: that gateway serves Sign in with ChatGPT (`chatgpt`)
   models to Claude Code only (`src/chatgpt-terms.ts`; see `registry-and-server.md`).
 
@@ -266,22 +268,27 @@ the mod cannot route it refuses with a reason; it never lets a tagged agent run 
   settings (`--setting-sources` without `user`, or `--restricted`) does not have their picker
   carried in. A user file that cannot be read or merged leaves clodex's rows alone; a value over
   `MAX_PICKER_SETTINGS_LENGTH` (16 KiB, measured as Windows quotes it) or one `JSON.stringify`
-  cannot write passes nothing, so the user's own picker still applies. Each says why on the trace
+  cannot write omits the picker, so the user's own picker still applies. Each says why on the trace
   log (`clodex claude --trace`'s proxy debug log, or stderr before exec under `CLODEX_TRACE=1` for
-  the wrapper). Nothing is passed when the bridge advertises nothing, when every row is already the
-  user's, when the argv carries a `--settings` of its own before `--` or names `settings` in
+  the wrapper). Active WebFetch rules add `permissions.deny: ["Agent(web-fetch)"]` to the same
+  argument, even when the picker is omitted or has no new rows. No settings are injected when
+  the argv carries a `--settings` of its own before `--` or names `settings` in
   `--initialize-fields` (2.1.341 refuses to start with both), or when the binary gave no Claude
   Code version. A shell spawn carries no clodex argument, so it gets no rows. The value is inline
   JSON: 2.1.341 reads a `--settings` value that parses as JSON as settings and writes no file for
   it (`src/claude-mod-picker.ts`). Every launch first removes what an earlier clodex launcher
   passed down (`scrubInheritedModEnv`; `clodex claude` does it before `buildChildEnv` writes the
   launch's own window, `claudeModLaunchBase`, so a fresh window equal to an inherited seed is
-  kept). Nothing is injected below the floor, with the switch off (`CLODEX_CLAUDE_MOD` or
+  kept). No mod or settings are injected below the floor, with the switch off (`CLODEX_CLAUDE_MOD` or
   `claudeMod` in config.json set to `0`, `false`, `no` or `off`, any case; the variable wins), or
   into a binary that carries a clodex patch (`clodex claude`: the manifest's binary by real path,
   version, size and hash, and a manifest without a hash is not patched; the
   wrapper: the VS Code selector's verdict where it settled the bytes, else size then hash of the
   file the spawn starts).
+- **WebFetch is independent of mod injection.** With active rules, `clodex claude --proxy` and
+  `clodex-claude` with a proxy server set `CLAUDE_CODE_WEB_FETCH_AGENT=0` in the child's environment,
+  even with the caller's own settings or no mod. The wrapper uses the selected server's `webFetch`
+  flag. Endpoint launches and launches without active proxy rules leave the variable alone.
 - **A forced subagent model.** While `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` is true (`1`/`true`/`yes`/
   `on`), Claude Code drops every agent's own model — the Agent tool's, a definition's, the one a
   hook sets, a Workflow `agent()`'s (that one before any hook sees it) — and runs the agent on
@@ -442,9 +449,10 @@ the mod cannot route it refuses with a reason; it never lets a tagged agent run 
 
 `clodex server` (both modes) registers itself in `~/.clodex/server-runtime.json` — an **array** of
 `{mode, port, pid, caPath (proxy only), startedAt}` records keyed by pid, so a proxy server and an
-endpoint server can be advertised simultaneously. Each server removes only its own record on
-SIGINT/SIGTERM. The legacy single-object file shape is tolerated on read, wrapped as a one-element
-list.
+endpoint server can be advertised simultaneously. A proxy with active WebFetch rules also records
+`webFetch: true` so the wrapper follows the selected server, not later edits to `web-tools.json`.
+Each server removes only its own record on SIGINT/SIGTERM. The legacy single-object file shape is
+tolerated on read, wrapped as a one-element list.
 
 - Read-modify-write is serialized by `~/.clodex/server-runtime.lock`, deliberately the **same pid +
   staleness + ESRCH-liveness pattern as the patcher's `patch.lock`** (10s staleness); after a bounded wait a writer proceeds lockless rather than losing its

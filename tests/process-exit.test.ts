@@ -484,11 +484,10 @@ describe('both bins end by draining the event loop', () => {
   it('clodex when a command fails with an unexpected error', () => {
     const scratch = mkdtempSync(join(tmpdir(), 'clodex-exit-error-'));
     try {
-      // A clodex home that cannot be created makes the server's log setup throw out of main().
-      const notADirectory = join(scratch, 'file');
-      writeFileSync(notADirectory, '');
+      // Fail log setup, not the earlier check for launch configuration.
+      writeFileSync(join(scratch, 'logs'), '');
       const run = runBin(BUILT_CLI, ['server', '--proxy', '--no-discovery'], {
-        CLODEX_HOME: join(notADirectory, 'home'),
+        CLODEX_HOME: scratch,
       });
       expect(run.status).toBe(1);
       expect(run.stderr).toContain('Unexpected error');
