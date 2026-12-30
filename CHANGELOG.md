@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.26.0](https://github.com/bman654/clodex/compare/v2.25.3...v2.26.0) (2026-12-30)
+
+
+### Features
+
+* **webfetch:** choose who reads a page without switching chat models ([#390](https://github.com/bman654/clodex/issues/390)) ([4bc6331](https://github.com/bman654/clodex/commit/4bc633151332604e3b30b7a4a12b8e0778f3d3b9))
+
 ## [2.25.3](https://github.com/bman654/clodex/compare/v2.25.2...v2.25.3) (2026-12-21)
 
 
