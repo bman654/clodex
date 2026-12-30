@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import http from 'node:http';
@@ -70,7 +70,7 @@ vi.mock('../src/env.js', async original => ({
 }));
 
 import { singleModelSdkRoute } from '../src/catalog.js';
-import { getWebToolsPath } from '../src/paths.js';
+import { getAppHome, getWebToolsPath } from '../src/paths.js';
 import { getProxyDebugLogPath } from '../src/trace-log.js';
 import { readWebFetchRules } from '../src/web-tools.js';
 import { startProxyCatalog } from '../src/proxy.js';
@@ -289,6 +289,7 @@ it.each([
 ])('keeps the plan hint and only replaces assigned page errors (fallback: %s, after output: %s)', async (fallback, partial) => {
   const dest = { providerId: siwcProvider.id, modelId: model.id };
   const route = { ...singleModelSdkRoute(siwcProvider, model, SIWC_TOKEN), catalogModelId: model.id };
+  mkdirSync(getAppHome(), { recursive: true });
   writeFileSync(getWebToolsPath(), JSON.stringify({
     rules: [{ source: dest, webFetch: dest }], unknownSource: fallback ? { webFetch: dest } : undefined,
   }));

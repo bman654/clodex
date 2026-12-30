@@ -81,6 +81,7 @@ class FakeWebSocket extends EventEmitter {
 vi.mock('ws', () => ({ WebSocket: FakeWebSocket, default: FakeWebSocket }));
 
 const chat = { providerId: 'chatgpt', modelId: 'gpt-6-sol' };
+const codex = { providerId: 'openai-oauth', modelId: 'gpt-5.4' };
 const local = (modelId: string) => ({ providerId: 'custom-local', modelId });
 const models = ['initiator', 'reader-x', 'reader-y', 'fallback', 'ordinary'];
 const headers = { 'user-agent': 'claude-cli/2', 'x-claude-code-session-id': '11111111-1111-4111-8111-111111111111' };
@@ -146,13 +147,17 @@ beforeAll(async () => {
     id: 'chatgpt', name: 'ChatGPT', enabled: true, addedAt: now, templateId: 'chatgpt',
     authType: 'oauth', authRef: 'keyring:oauth:provider:chatgpt', api: { npm: '@ai-sdk/openai', url: 'https://api.openai.com/v1' },
     modelsCache: { fetchedAt: now, models: [model(chat.modelId)] },
+  }, {
+    id: codex.providerId, name: 'OpenAI (ChatGPT)', enabled: true, addedAt: now, templateId: 'openai',
+    authType: 'oauth', authRef: 'keyring:oauth:provider:openai-oauth', api: { npm: '@ai-sdk/openai' },
+    modelsCache: { fetchedAt: now, models: [model(codex.modelId)] },
   });
   withRegistryWriteLockSync(() => saveRegistry(registry));
-  const favoriteModels = [...models.map(local), chat];
+  const favoriteModels = [...models.map(local), chat, codex];
   savePreferences({ favoriteModels, modelAliases: favoriteModels.map(entry => ({ ...entry, name: `wf-${entry.modelId}` })) });
   writeFileSync(getWebToolsPath(), JSON.stringify({ rules: [
     { source: local('initiator'), webFetch: local('reader-x') }, { source: chat, webFetch: local('reader-y') },
-    { source: local('reader-y'), webFetch: chat },
+    { source: local('reader-y'), webFetch: chat }, { source: local('reader-x'), webFetch: codex },
   ], unknownSource: { webFetch: local('fallback') } }));
 });
 
@@ -327,6 +332,51 @@ it.each(launches)('%s suggests checking the connection when reader token refresh
     if (command.startsWith('claude')) expect(readFileSync(path, 'utf8')).not.toMatch(/-marker/);
     expect((await send(turn('ordinary'))).status).toBe(200);
     expect(deliveries.map(d => d.model)).toEqual(['reader-y', 'ordinary']);
+  });
+});
+
+it.each(launches)('%s suggests trying later only for temporary OpenAI reader refresh failures', async command => {
+  await launch(command, async (send, path) => {
+    expect((await send(turn('reader-x'))).status).toBe(200);
+    for (const status of [429, 503, 401, 500]) {
+      for (const afterDispatch of [false, true]) {
+        const before = attempts.length;
+        const credential = vi.mocked(env.resolveProviderCredential);
+        if (afterDispatch) credential.mockResolvedValueOnce(expired);
+        credential.mockImplementationOnce(async id => {
+          const post = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response('secret-marker', { status }));
+          try {
+            return (await refreshStoredOAuthCredential(id, {
+              type: 'oauth', access: expired, refresh: 'refresh-marker', expires: 0,
+            })).access;
+          } finally {
+            post.mockRestore();
+          }
+        });
+        const reply = await send(page);
+        expect(reply.status).toBe(400);
+        expect(reply.text).toContain('openai-oauth:gpt-5.4');
+        expect(reply.text).not.toMatch(/-marker|\/login/i);
+        if (status === 429 || status === 503) {
+          expect(reply.text).toMatch(/try again later/i);
+          expect(reply.text).not.toMatch(/sign in|providers auth/i);
+        } else {
+          expect(reply.text).toMatch(/sign in again/i);
+          expect(reply.text).not.toMatch(/try again later/i);
+        }
+        expect(attempts).toHaveLength(before + Number(afterDispatch));
+        if (afterDispatch) expect(attempts.at(-1)).toMatchObject({ model: codex.modelId, authorization: `Bearer ${expired}` });
+      }
+    }
+    for (const message of ['127.0.0.1:42901', 'Other OpenAI token refresh failed (503)', 'OpenAI token refresh failed (429): secret-marker']) {
+      vi.mocked(env.resolveProviderCredential).mockRejectedValueOnce(new Error(message));
+      const reply = await send(page);
+      expect(reply.text).toMatch(/sign in again/i);
+      expect(reply.text).not.toMatch(/try again later|-marker/i);
+    }
+    if (command.startsWith('claude')) expect(readFileSync(path, 'utf8')).not.toMatch(/-marker/);
+    expect((await send(turn('ordinary'))).status).toBe(200);
+    expect(deliveries.map(d => d.model)).toEqual(['reader-x', 'ordinary']);
   });
 });
 

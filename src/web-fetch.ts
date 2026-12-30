@@ -49,6 +49,10 @@ export function webFetchRefreshReason(error: unknown): string | undefined {
   const reason = oauthRefreshFailureMessage(error);
   if (reason) return reason;
   if (connectionFailure(error)) return 'Check your connection and try again. OAuth token refresh failed.';
+  const failure = error instanceof Error && error.cause instanceof Error ? error.cause : error;
+  if (failure instanceof Error && /^OpenAI token refresh failed \((429|503)\)$/.test(failure.message)) {
+    return 'OpenAI token refresh failed. Try again later.';
+  }
 }
 
 export function webFetchCredentialError(target: FavoriteModel, reason?: string): string {

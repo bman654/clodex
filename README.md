@@ -520,8 +520,9 @@ accepts an output limit. It leaves smaller limits and the conversation unchanged
 reader request fails, clodex names the connection and model. When the cause is available,
 it distinguishes DNS failures, timeouts, payment required (402) and missing resources (404).
 If clodex cannot reach the provider to refresh OAuth credentials, check your connection
-first. If the provider rejects the credentials, check that connection in clodex rather
-than signing back into Claude Code.
+first. If OpenAI returns 429 or 503 while refreshing a Codex sign-in, try again later.
+If the provider rejects the credentials, check that connection in clodex rather than
+signing back into Claude Code.
 
 Clodex uses the last recognized conversation turn for each session and agent, including
 agents started by Workflow, not the model named by a background probe. The same rule applies
