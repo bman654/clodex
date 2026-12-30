@@ -213,6 +213,8 @@ OPENAI_BASE_URL=http://127.0.0.1:17645/openai/v1
 
 Use any API key locally; network mode requires the server password. Proxy mode prints `HTTPS_PROXY`, `HTTP_PROXY`, `NODE_EXTRA_CA_CERTS`, and adjusted `NO_PROXY` / `no_proxy` values to export. The adjusted bypass lists preserve unrelated hosts while ensuring `api.anthropic.com` reaches the selective proxy. Do **not** set `ANTHROPIC_BASE_URL` in that mode.
 
+If you start Claude Code yourself with [WebFetch rules](#webfetch-rules-and-safe-startup) active, set `CLAUDE_CODE_WEB_FETCH_AGENT=0` along with the other proxy variables printed by `clodex server --proxy`.
+
 Several `clodex server` instances can run at once — each advertises itself in `~/.clodex/server-runtime.json`, and `clodex-claude` prefers a proxy-mode server (newest first) when bridging (see [docs/background-agents.md](docs/background-agents.md)). Pass `--no-discovery` to keep a server out of that file, e.g. a dedicated endpoint you point another tool at.
 
 Examples:
@@ -533,6 +535,8 @@ requests follow the usual route.
 
 If an `agent` hook runs inside a subagent before WebFetch, it can replace the model clodex
 remembers for that subagent. The page may then follow the hook model's rule instead.
+If an `agent` hook runs in the main conversation, later pages in that session stop following
+model rules and use `unknownSource.webFetch` if set, otherwise the usual route.
 
 **Direct connections.** Some single-model `clodex claude --endpoint` launches send requests
 straight to an Anthropic-compatible provider. Clodex cannot see the page processing request

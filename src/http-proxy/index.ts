@@ -171,6 +171,7 @@ export function buildConfiguredHttpProxyOptions(
 export function formatHttpProxyEnvironmentLines(
   handle: Pick<HttpProxyHandle, 'port' | 'caCertPath'>,
   baseEnv: NodeJS.ProcessEnv = process.env,
+  webFetch = false,
 ): string[] {
   const env = { ...baseEnv };
   const hadNoProxy = env['NO_PROXY'] !== undefined || env['no_proxy'] !== undefined;
@@ -182,6 +183,7 @@ export function formatHttpProxyEnvironmentLines(
     ...(hadNoProxy
       ? [`  NO_PROXY=${env['NO_PROXY'] ?? ''}`, `  no_proxy=${env['no_proxy'] ?? ''}`]
       : []),
+    ...(webFetch ? ['  CLAUDE_CODE_WEB_FETCH_AGENT=0'] : []),
   ];
 }
 
@@ -259,7 +261,7 @@ export async function runHttpProxyServerCommand(
   });
   console.log('');
   console.log(pc.bold(pc.green('clodex proxy-mode server running')));
-  for (const line of formatHttpProxyEnvironmentLines(handle)) console.log(line);
+  for (const line of formatHttpProxyEnvironmentLines(handle, process.env, !!webFetch)) console.log(line);
   console.log(`  Request log: ${handle.inferenceLogPath}`);
   if (caWarning) {
     console.log('');
